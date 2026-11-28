@@ -3,13 +3,14 @@ import pg from 'pg';
 
 // Keep one row per business record. The index preserves the order of legacy
 // arrays and any additional fields from older installations.
-const collections = ['users', 'localOrders', 'transactions', 'orderIntents', 'auditLog'];
+const collections = ['users', 'localOrders', 'transactions', 'orderIntents', 'auditLog', 'weeklyArchives'];
 
 function encode(state) {
   const index = { ...state };
   const rows = new Map();
   for (const name of collections) {
-    index[name] = state[name].map(record => {
+    const items = Array.isArray(state[name]) ? state[name] : [];
+    index[name] = items.map(record => {
       if (!record?.id) throw new Error('Bản ghi thiếu mã định danh.');
       const key = name + '/' + record.id;
       if (rows.has(key)) throw new Error('Có mã bản ghi bị trùng.');
@@ -26,6 +27,10 @@ function decode(rows) {
   const state = values.get('index');
   if (!state) throw new Error('Thiếu chỉ mục PostgreSQL.');
   for (const name of collections) {
+    if (!Array.isArray(state[name])) {
+      state[name] = [];
+      continue;
+    }
     state[name] = state[name].map(id => {
       const record = values.get(name + '/' + id);
       if (!record || record.id !== id) throw new Error('Bản ghi PostgreSQL không khớp chỉ mục.');

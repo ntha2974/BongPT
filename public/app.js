@@ -3463,12 +3463,101 @@ function bindDashboardEvents() {
 // ============================================================================
 // 5. ĐỐI SOÁT TUẦN & LỊCH SỬ ĐƠN HÀNG & KHÁCH HÀNG
 // ============================================================================
+function openWeeklyArchiveDetailModal(archive) {
+  if (!archive) return;
+  const overlay = document.getElementById('appModalOverlay');
+  const box = document.getElementById('appModalBox');
+  const title = document.getElementById('appModalTitle');
+  const body = document.getElementById('appModalBody');
+  if (!overlay || !box || !title || !body) return;
+
+  box.className = 'modal-box wide';
+  title.textContent = `🛡️ Chi tiết chốt tuần ${archive.weekStart || ''} → ${archive.weekEnd || ''}`;
+  const allCtvs = Array.isArray(archive.ctvs) ? archive.ctvs : [];
+  const totals = archive.totals || {};
+  let shown = 10;
+
+  const draw = () => {
+    const visible = allCtvs.slice(0, shown);
+    body.innerHTML = `
+      <div class="stats-three-grid" style="margin-bottom:12px;">
+        <div class="stat-subcard">
+          <div style="font-size:11.5px;color:var(--color-moon-mist);">Tổng ví CTV tại thời điểm chốt</div>
+          <div style="font-size:19px;font-weight:700;color:#28754e;">${formatVnd(totals.totalCtvBalance || 0)}</div>
+          <div style="font-size:11px;color:var(--color-fog-veil);">${totals.ctvCount || allCtvs.length} tài khoản CTV</div>
+        </div>
+        <div class="stat-subcard">
+          <div style="font-size:11.5px;color:var(--color-moon-mist);">Đơn &amp; doanh thu trong tuần</div>
+          <div style="font-size:19px;font-weight:700;color:#895d0a;">${formatVnd(totals.weekSell || 0)}</div>
+          <div style="font-size:11px;color:var(--color-fog-veil);">${totals.weekCompletedOrders || 0}/${totals.weekOrders || 0} đơn hoàn thành · Lãi ${formatVnd(totals.weekProfit || 0)}</div>
+        </div>
+        <div class="stat-subcard">
+          <div style="font-size:11.5px;color:var(--color-moon-mist);">Hạn mức nguồn đã dùng (Peak)</div>
+          <div style="font-size:19px;font-weight:700;color:var(--color-pure-white);">${archive.sourceWeeklySpent != null ? formatVnd(archive.sourceWeeklySpent) : '—'}</div>
+          <div style="font-size:11px;color:var(--color-fog-veil);">${archive.frozen ? '🔒 Đã chốt khóa chu kỳ' : '🟢 Đang tự động cập nhật'} · Lưu lúc ${formatDateVi(archive.capturedAt)}</div>
+        </div>
+      </div>
+      <div class="table-wrap" style="max-height:380px;overflow-y:auto;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>CTV</th>
+              <th>SỐ DƯ VÍ CHỐT</th>
+              <th>ĐƠN TUẦN NÀY</th>
+              <th>DOANH THU TUẦN</th>
+              <th>LÃI ADMIN TUẦN</th>
+              <th>TÍCH LŨY TỔNG</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              visible.length === 0
+                ? '<tr><td colspan="6" style="text-align:center;padding:20px;color:var(--color-fog-veil);">Chưa có tài khoản CTV nào trong bản chốt này.</td></tr>'
+                : visible
+                    .map(
+                      (c) => `
+                  <tr>
+                    <td>
+                      <strong style="color:var(--color-pure-white);">${escapeHtml(c.name || c.username)}</strong>
+                      <div style="font-size:11px;color:var(--color-fog-veil);">@${escapeHtml(c.username || '')}${c.isLocked ? ' · Đã khóa' : ''}</div>
+                    </td>
+                    <td><strong style="color:#28754e;">${formatVnd(c.balance || 0)}</strong></td>
+                    <td>${c.weekCompletedOrders || 0}/${c.weekOrders || 0} đơn</td>
+                    <td>${formatVnd(c.weekSell || 0)}</td>
+                    <td style="color:${Number(c.weekProfit || 0) < 0 ? '#ab334a' : '#28754e'};font-weight:700;">${Number(c.weekProfit || 0) > 0 ? '+' : ''}${formatVnd(c.weekProfit || 0)}</td>
+                    <td>${c.totalOrders || 0} đơn · ${formatVnd(c.totalSell || 0)}</td>
+                  </tr>
+                `
+                    )
+                    .join('')
+            }
+          </tbody>
+        </table>
+      </div>
+      ${shown < allCtvs.length ? `<div style="margin-top:10px;text-align:center;"><button type="button" class="btn-frost list-more" id="btnArchiveMoreCtvs">Xem thêm CTV (${visible.length}/${allCtvs.length})</button></div>` : ''}
+      <div class="action-row align-end" style="margin-top:12px;">
+        <button type="button" class="btn-frost" id="btnCloseArchiveDetail">Đóng</button>
+      </div>
+    `;
+    body.querySelector('#btnArchiveMoreCtvs')?.addEventListener('click', () => {
+      shown += 10;
+      draw();
+    });
+    body.querySelector('#btnCloseArchiveDetail')?.addEventListener('click', () => {
+      overlay.style.display = 'none';
+    });
+  };
+  draw();
+  overlay.style.display = 'flex';
+}
+
 async function renderWeeklySettlementsView(container, zeroBannerHtml, previous = null) {
   try {
     const r = previous || await apiFetch('/api/settlements?paged=1');
     if (state.currentView !== 'weekly_settlements') return;
     const isAdmin = state.user.role === 'admin';
     const trxList = r.transactions || [];
+    const archiveList = r.weeklyArchives || [];
 
     let summaryHtml = '';
     if (isAdmin) {
@@ -3509,6 +3598,81 @@ async function renderWeeklySettlementsView(container, zeroBannerHtml, previous =
       `;
     }
 
+    const cycle = r.currentCycle || null;
+    const weeklyArchivesPanelHtml = isAdmin
+      ? `
+      <div class="glass-panel" id="weeklyArchivesPanel">
+        <div class="panel-title-row">
+          <div>
+            <span class="panel-title-text">🛡️ Lưu trữ chốt tuần &amp; Chống mất dữ liệu reset Chủ nhật 00:00 (${r.weeklyArchivesCount ?? archiveList.length} tuần)</span>
+            <div style="font-size:12px;color:var(--color-fog-veil);margin-top:4px;">
+              Hệ thống tự động đồng bộ tiến độ đơn CTV &amp; khóa sổ mỗi 15 phút để bảo toàn số dư ví, đơn hoàn thành và doanh số ngay cả khi nguồn reset Chủ nhật 00:00${cycle?.nextResetAt ? ` (reset kế tiếp: <strong>${escapeHtml(formatDateVi(cycle.nextResetAt))}</strong>)` : ''}.
+            </div>
+          </div>
+          <button type="button" class="btn-violet" id="btnCaptureWeeklyArchive" style="padding:8px 14px;font-size:12.5px;">
+            📸 Chụp chốt tuần &amp; Đồng bộ đơn ngay
+          </button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>CHU KỲ TUẦN (CN → T7)</th>
+                <th>TRẠNG THÁI</th>
+                <th>SỐ CTV / TỔNG VÍ</th>
+                <th>ĐƠN &amp; DOANH THU TUẦN</th>
+                <th>LÃI ADMIN TUẦN</th>
+                <th>CHI PHÍ NGUỒN (PEAK)</th>
+                <th>CẬP NHẬT LÚC</th>
+                <th>CHI TIẾT</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                archiveList.length === 0
+                  ? '<tr><td colspan="8" style="text-align:center;padding:20px;color:var(--color-fog-veil);">Chưa có bản chốt tuần nào. Bấm "Chụp chốt tuần" để lưu ngay.</td></tr>'
+                  : archiveList
+                      .map((a) => {
+                        const t = a.totals || {};
+                        return `
+                    <tr>
+                      <td><strong>${escapeHtml(a.weekStart || a.id)} → ${escapeHtml(a.weekEnd || '')}</strong></td>
+                      <td>
+                        <span class="badge-tag ${a.frozen ? 'violet' : 'green'}">
+                          ${a.frozen ? '🔒 Đã chốt khóa' : '● Tuần hiện tại'}
+                        </span>
+                      </td>
+                      <td>
+                        <strong>${t.ctvCount || 0} CTV</strong>
+                        <div style="font-size:11px;color:#28754e;">Ví: ${formatVnd(t.totalCtvBalance || 0)}</div>
+                      </td>
+                      <td>
+                        <strong>${formatVnd(t.weekSell || 0)}</strong>
+                        <div style="font-size:11px;color:var(--color-fog-veil);">${t.weekCompletedOrders || 0}/${t.weekOrders || 0} đơn hoàn thành</div>
+                      </td>
+                      <td style="font-weight:700;color:${Number(t.weekProfit || 0) < 0 ? '#ab334a' : '#28754e'};">
+                        ${Number(t.weekProfit || 0) > 0 ? '+' : ''}${formatVnd(t.weekProfit || 0)}
+                      </td>
+                      <td><strong>${a.sourceWeeklySpent != null ? formatVnd(a.sourceWeeklySpent) : '—'}</strong></td>
+                      <td>${formatDateVi(a.capturedAt)}</td>
+                      <td>
+                        <button type="button" class="btn-frost" style="padding:4px 10px;font-size:11.5px;" data-view-archive="${escapeHtml(a.id)}">
+                          Xem CTV
+                        </button>
+                      </td>
+                    </tr>
+                  `;
+                      })
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
+        ${moreButton(r, 'weeklyArchives', 'Xem thêm lịch sử chốt tuần')}
+      </div>
+    `
+      : '';
+
     container.innerHTML = `
       ${zeroBannerHtml}
       <div class="glass-panel">
@@ -3518,7 +3682,9 @@ async function renderWeeklySettlementsView(container, zeroBannerHtml, previous =
         ${summaryHtml}
       </div>
 
-      <div class="glass-panel">
+      ${weeklyArchivesPanelHtml}
+
+      <div class="glass-panel" id="weeklyTransactionsPanel">
         <div class="panel-title-row">
           <span class="panel-title-text">Lịch sử giao dịch & Trừ ví</span>
         </div>
@@ -3558,10 +3724,32 @@ async function renderWeeklySettlementsView(container, zeroBannerHtml, previous =
             </tbody>
           </table>
         </div>
+        ${moreButton(r, 'transactions', 'Xem thêm giao dịch')}
       </div>
     `;
-    container.lastElementChild.insertAdjacentHTML('beforeend', moreButton(r, 'transactions'));
     bindMore(container, r, () => renderWeeklySettlementsView(container, zeroBannerHtml, r));
+    container.querySelectorAll('[data-view-archive]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const arch = (r.weeklyArchives || []).find(a => String(a.id) === String(btn.dataset.viewArchive));
+        openWeeklyArchiveDetailModal(arch);
+      });
+    });
+    container.querySelector('#btnCaptureWeeklyArchive')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      if (btn.disabled) return;
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '⏳ Đang đồng bộ & chốt tuần...';
+      try {
+        const res = await apiFetch('/api/admin/weekly-archive/snapshot', 'POST');
+        showToast(res.message || 'Đã lưu bản chốt tuần thành công!');
+        await renderWeeklySettlementsView(container, zeroBannerHtml, null);
+      } catch (err) {
+        showToast(`Lỗi chốt tuần: ${err.message}`);
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
   } catch (err) {
     if (state.currentView !== 'weekly_settlements' || !state.user) return;
     container.innerHTML = `<div class="glass-panel">Lỗi tải đối soát: ${escapeHtml(err.message)}</div>`;
@@ -4680,38 +4868,14 @@ function openAdminMutationPricingModal(fruitId) {
   const ctv = state.adminOverview?.ctvs?.find(u => u.id === state.pricingCtvId);
   title.textContent = `Chỉnh giá 19 Hệ Đột Biến: ${f.name}${ctv ? ' · @' + ctv.username : ''}`;
   const muts = f.mutation_prices || [];
-
-  body.innerHTML = `
-    <div style="background:rgba(102,58,243,0.12);padding:12px 14px;border-radius:10px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <span style="font-size:12px;color:var(--color-pure-white);font-weight:600;">Áp nhanh cả 19 hệ:</span>
-        <input type="number" id="mutBulkPctInput" class="input-box" style="width:90px;padding:6px 8px;" placeholder="%" value="20" min="0" max="500" />
-        <button type="button" class="btn-frost" id="btnApplyMutBulkPct" style="padding:6px 10px;font-size:12px;">Áp dụng +%</button>
-        <input type="number" id="mutBulkVndInput" class="input-box" style="width:110px;padding:6px 8px;" placeholder="VNĐ" value="500" step="100" min="0" />
-        <button type="button" class="btn-frost" id="btnApplyMutBulkVnd" style="padding:6px 10px;font-size:12px;">Áp dụng +VNĐ</button>
-      </div>
-      <button type="button" class="btn-frost" id="btnResetAllMutAuto" style="padding:6px 10px;font-size:11.5px;color:#ab334a;">↺ Đặt lại tất cả về tự động</button>
-    </div>
-
-    <div class="table-wrap" style="max-height:400px;overflow-y:auto;">
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>HỆ ĐỘT BIẾN</th>
-            <th>GIÁ GỐC NGUỒN</th>
-            <th>GIÁ BÁN CHO CTV (VNĐ)</th>
-            <th>LÃI / TRÁI</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${muts
-            .map((m) => {
-              const cost = m._admin?.cost_unit_price ?? m.unit_price;
-              const prof = m.unit_price - cost;
-              const pctProf = cost > 0 ? Math.round((prof / cost) * 100) : 0;
-              const hasOvr = !!m._admin?.has_custom_override;
-              return `
-            <tr>
+  let visibleMutCount = 10;
+  const renderMutRow = (m) => {
+    const cost = m._admin?.cost_unit_price ?? m.unit_price;
+    const prof = m.unit_price - cost;
+    const pctProf = cost > 0 ? Math.round((prof / cost) * 100) : 0;
+    const hasOvr = !!m._admin?.has_custom_override;
+    return `
+            <tr data-mut-row-key="${f.id}:${m.mutation_key}">
               <td>
                 <span style="display:inline-flex;align-items:center;gap:6px;">
                   <span style="width:10px;height:10px;border-radius:999px;background:${m.mutation_color};"></span>
@@ -4738,11 +4902,36 @@ function openAdminMutationPricingModal(fruitId) {
               </td>
             </tr>
           `;
-            })
-            .join('')}
+  };
+
+  body.innerHTML = `
+    <div style="background:rgba(102,58,243,0.12);padding:12px 14px;border-radius:10px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span style="font-size:12px;color:var(--color-pure-white);font-weight:600;">Áp nhanh cả 19 hệ:</span>
+        <input type="number" id="mutBulkPctInput" class="input-box" style="width:90px;padding:6px 8px;" placeholder="%" value="20" min="0" max="500" />
+        <button type="button" class="btn-frost" id="btnApplyMutBulkPct" style="padding:6px 10px;font-size:12px;">Áp dụng +%</button>
+        <input type="number" id="mutBulkVndInput" class="input-box" style="width:110px;padding:6px 8px;" placeholder="VNĐ" value="500" step="100" min="0" />
+        <button type="button" class="btn-frost" id="btnApplyMutBulkVnd" style="padding:6px 10px;font-size:12px;">Áp dụng +VNĐ</button>
+      </div>
+      <button type="button" class="btn-frost" id="btnResetAllMutAuto" style="padding:6px 10px;font-size:11.5px;color:#ab334a;">↺ Đặt lại tất cả về tự động</button>
+    </div>
+
+    <div class="table-wrap" style="max-height:400px;overflow-y:auto;">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>HỆ ĐỘT BIẾN</th>
+            <th>GIÁ GỐC NGUỒN</th>
+            <th>GIÁ BÁN CHO CTV (VNĐ)</th>
+            <th>LÃI / TRÁI</th>
+          </tr>
+        </thead>
+        <tbody id="admMutModalTbody">
+          ${muts.slice(0, visibleMutCount).map(renderMutRow).join('')}
         </tbody>
       </table>
     </div>
+    ${muts.length > visibleMutCount ? `<div id="admMutMoreWrap" style="text-align:center;"><button type="button" class="btn-frost list-more" id="btnMoreMutRows">Xem thêm đột biến (${visibleMutCount}/${muts.length})</button></div>` : ''}
     <div class="action-row align-end">
       <button type="button" class="btn-frost" id="btnCloseMutModal">Đóng</button>
       <button type="button" class="btn-violet" id="btnSaveMutPrices">✓ Cập nhật giá đột biến</button>
@@ -4761,14 +4950,32 @@ function openAdminMutationPricingModal(fruitId) {
     }
   };
 
-  body.querySelectorAll('.adm-mut-price-input').forEach((inp) => {
-    inp.addEventListener('input', () => {
-      inp.dataset.dirty = '1';
-      updateMutRowBadge(inp);
+  const bindMutInputs = (scope) => {
+    scope.querySelectorAll('.adm-mut-price-input').forEach((inp) => {
+      if (inp.dataset.boundMut) return;
+      inp.dataset.boundMut = '1';
+      inp.addEventListener('input', () => {
+        inp.dataset.dirty = '1';
+        updateMutRowBadge(inp);
+      });
     });
-  });
+  };
+  bindMutInputs(body);
+
+  const expandAllMutRows = () => {
+    if (visibleMutCount >= muts.length) return;
+    const tbody = body.querySelector('#admMutModalTbody');
+    if (tbody) {
+      tbody.insertAdjacentHTML('beforeend', muts.slice(visibleMutCount).map(renderMutRow).join(''));
+      visibleMutCount = muts.length;
+      bindMutInputs(tbody);
+    }
+    body.querySelector('#admMutMoreWrap')?.remove();
+  };
+  body.querySelector('#btnMoreMutRows')?.addEventListener('click', expandAllMutRows);
 
   body.querySelector('#btnApplyMutBulkPct')?.addEventListener('click', () => {
+    expandAllMutRows();
     const pct = Math.max(0, Math.min(500, Number(body.querySelector('#mutBulkPctInput')?.value || 0)));
     body.querySelectorAll('.adm-mut-price-input').forEach((inp) => {
       const cost = Number(inp.dataset.cost || 0);
@@ -4780,6 +4987,7 @@ function openAdminMutationPricingModal(fruitId) {
   });
 
   body.querySelector('#btnApplyMutBulkVnd')?.addEventListener('click', () => {
+    expandAllMutRows();
     const add = Math.max(0, Math.round(Number(body.querySelector('#mutBulkVndInput')?.value || 0)));
     body.querySelectorAll('.adm-mut-price-input').forEach((inp) => {
       const cost = Number(inp.dataset.cost || 0);
@@ -4791,6 +4999,7 @@ function openAdminMutationPricingModal(fruitId) {
   });
 
   body.querySelector('#btnResetAllMutAuto')?.addEventListener('click', async () => {
+    expandAllMutRows();
     const fruitMutationPrices = {};
     body.querySelectorAll('.adm-mut-price-input').forEach((inp) => {
       fruitMutationPrices[inp.dataset.mutKey] = null;
@@ -5210,6 +5419,10 @@ function renderAdminSystemPageHtml() {
           <div class="stat-subcard" style="padding:12px 14px;">
             <div style="font-size:11px;color:var(--color-fog-veil);">Đơn hàng / Giao dịch</div>
             <strong style="font-size:18px;color:#895d0a;">${stats.totalLocalOrders || 0} / ${stats.totalTransactions || 0}</strong>
+          </div>
+          <div class="stat-subcard" style="padding:12px 14px;">
+            <div style="font-size:11px;color:var(--color-fog-veil);">Bản chốt tuần (CN 00:00)</div>
+            <strong style="font-size:18px;color:#be185d;">${stats.weeklyArchivesCount || 0} tuần</strong>
           </div>
         </div>
 

@@ -160,12 +160,16 @@ app.use((req, res, next) => {
 
   // Block cross-origin browser state-changing API requests (CSRF / automated cross-site abuse)
   if (req.path.startsWith('/api/') && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const reqHost = String((process.env.RENDER === 'true' ? req.headers['x-forwarded-host'] : '') || req.headers.host || '').split(',')[0].trim().toLowerCase();
     const origin = req.headers.origin;
-    if (typeof origin === 'string' && origin.trim() && origin !== 'null') {
+    const referer = req.headers.referer;
+    const sourceUrl = (typeof origin === 'string' && origin.trim() && origin !== 'null')
+      ? origin.trim()
+      : (typeof referer === 'string' && referer.trim() ? referer.trim() : '');
+    if (sourceUrl) {
       try {
-        const originHost = new URL(origin).host.toLowerCase();
-        const reqHost = String((process.env.RENDER === 'true' ? req.headers['x-forwarded-host'] : '') || req.headers.host || '').split(',')[0].trim().toLowerCase();
-        if (reqHost && originHost !== reqHost) {
+        const sourceHost = new URL(sourceUrl).host.toLowerCase();
+        if (reqHost && sourceHost !== reqHost) {
           recordAbuseStrike(ip, 5);
           return res.status(403).json({ success: false, message: 'Nguồn gốc yêu cầu không hợp lệ.' });
         }
@@ -492,6 +496,7 @@ const DEFAULT_DB = {
   transactions: [],
   orderIntents: [],
   auditLog: [],
+  weeklyArchives: [],
 };
 
 function createInitialDb() {
@@ -554,42 +559,56 @@ async function saveDb(data) {
   }
 }
 
+const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function stripDangerousKeys(value, depth = 0) {
+  if (depth > 20 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(item => stripDangerousKeys(item, depth + 1));
+  const clean = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (DANGEROUS_OBJECT_KEYS.has(k)) continue;
+    clean[k] = stripDangerousKeys(v, depth + 1);
+  }
+  return clean;
+}
+
 function normalizeDb(raw) {
+  const safeRaw = stripDangerousKeys(raw && typeof raw === 'object' ? raw : {});
   const merged = {
     ...DEFAULT_DB,
-    ...raw,
+    ...safeRaw,
     settings: {
       ...DEFAULT_DB.settings,
-      ...(raw.settings || {}),
+      ...(safeRaw.settings || {}),
       categoryMarkups: {
         ...DEFAULT_DB.settings.categoryMarkups,
-        ...(raw.settings?.categoryMarkups || {}),
+        ...(safeRaw.settings?.categoryMarkups || {}),
       },
       categoryMarkupModes: {
         ...DEFAULT_DB.settings.categoryMarkupModes,
-        ...(raw.settings?.categoryMarkupModes || {}),
+        ...(safeRaw.settings?.categoryMarkupModes || {}),
       },
       categoryMarkupPercents: {
         ...DEFAULT_DB.settings.categoryMarkupPercents,
-        ...(raw.settings?.categoryMarkupPercents || {}),
+        ...(safeRaw.settings?.categoryMarkupPercents || {}),
       },
       packagePriceOverrides: {
         ...DEFAULT_DB.settings.packagePriceOverrides,
-        ...(raw.settings?.packagePriceOverrides || {}),
+        ...(safeRaw.settings?.packagePriceOverrides || {}),
       },
       fruitUnitPrices: {
         ...DEFAULT_DB.settings.fruitUnitPrices,
-        ...(raw.settings?.fruitUnitPrices || {}),
+        ...(safeRaw.settings?.fruitUnitPrices || {}),
       },
       fruitMutationPrices: {
         ...DEFAULT_DB.settings.fruitMutationPrices,
-        ...(raw.settings?.fruitMutationPrices || {}),
+        ...(safeRaw.settings?.fruitMutationPrices || {}),
       },
       hoanNguyen: {
         ...DEFAULT_DB.settings.hoanNguyen,
-        ...(raw.settings?.hoanNguyen || {}),
+        ...(safeRaw.settings?.hoanNguyen || {}),
       },
     },
+    weeklyArchives: Array.isArray(safeRaw.weeklyArchives) ? safeRaw.weeklyArchives.slice(0, 52) : [],
   };
   if (!Array.isArray(merged.users) || !merged.users.some(user => user.role === 'admin')) {
     throw new Error('Database has no administrator');
@@ -649,6 +668,409 @@ function pushAuditRecord(actor, action, details = {}) {
     createdAt: new Date().toISOString(),
   });
   if (db.auditLog.length > 5000) db.auditLog = db.auditLog.slice(0, 5000);
+}
+
+const POSITIVE_ID_RE = /^[1-9]\d{0,15}$/;
+function isPositiveNumericId(value) {
+  return POSITIVE_ID_RE.test(String(value ?? '').trim());
+}
+
+const MAX_TERMINAL_ORDER_INTENTS = 1000;
+const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+let lastOrderSyncSaveAt = 0;
+
+function pruneRuntimeState(nowMs = Date.now()) {
+  let changed = false;
+  if (db?.sessions && typeof db.sessions === 'object') {
+    for (const [token, session] of Object.entries(db.sessions)) {
+      const created = Number(session?.createdAt || 0);
+      if (!Number.isFinite(created) || nowMs - created > SESSION_TTL_MS) {
+        delete db.sessions[token];
+        changed = true;
+      }
+    }
+  }
+  if (Array.isArray(db?.orderIntents) && db.orderIntents.length > MAX_TERMINAL_ORDER_INTENTS) {
+    let terminalKept = 0;
+    const nextIntents = [];
+    for (const intent of db.orderIntents) {
+      const isTerminalSafe = ['completed', 'rejected', 'confirmation_required'].includes(intent?.status) && !intent?.requiresReview;
+      if (!isTerminalSafe) {
+        nextIntents.push(intent);
+      } else if (terminalKept < MAX_TERMINAL_ORDER_INTENTS) {
+        terminalKept += 1;
+        nextIntents.push(intent);
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) db.orderIntents = nextIntents;
+  }
+  return changed;
+}
+
+// Vietnam (UTC+7) Sunday 00:00 reset cycle — matches upstream weekly reset schedule.
+function getVnSundayWeekRange(nowMs = Date.now()) {
+  const vnNow = new Date(nowMs + VN_OFFSET_MS);
+  const dayOfWeek = vnNow.getUTCDay(); // 0 = Sunday .. 6 = Saturday
+  const startVnMs = Date.UTC(vnNow.getUTCFullYear(), vnNow.getUTCMonth(), vnNow.getUTCDate() - dayOfWeek);
+  const endVnMs = startVnMs + 6 * 86400 * 1000;
+  const startUtcMs = startVnMs - VN_OFFSET_MS;
+  const nextResetUtcMs = startUtcMs + 7 * 86400 * 1000;
+  const weekStart = new Date(startVnMs).toISOString().slice(0, 10);
+  const weekEnd = new Date(endVnMs).toISOString().slice(0, 10);
+  return {
+    id: weekStart,
+    weekStart,
+    weekEnd,
+    startIso: new Date(startUtcMs).toISOString(),
+    endIso: new Date(nextResetUtcMs).toISOString(),
+    nextResetAt: new Date(nextResetUtcMs).toISOString(),
+  };
+}
+
+function parseNonNegInt(value) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const n = Number(value.trim());
+    if (Number.isSafeInteger(n) && n >= 0) return n;
+  }
+  return null;
+}
+
+function recordWeeklyArchiveSnapshot({ sourceWeeklyLimit = null, reason = 'auto', nowMs = Date.now(), freezePrevious = true, force = false } = {}) {
+  if (!Array.isArray(db.weeklyArchives)) db.weeklyArchives = [];
+  const cycle = getVnSundayWeekRange(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  let changed = false;
+
+  if (freezePrevious) {
+    for (const arch of db.weeklyArchives) {
+      if (arch && !arch.frozen && String(arch.id) < cycle.id) {
+        arch.frozen = true;
+        arch.frozenAt = arch.frozenAt || nowIso;
+        changed = true;
+      }
+    }
+  }
+
+  const ctvMap = new Map();
+  for (const u of db.users) {
+    if (u.role !== 'ctv') continue;
+    ctvMap.set(u.id, {
+      id: u.id,
+      username: u.username || '',
+      name: u.name || u.username || u.id,
+      balance: Number(u.balance || 0),
+      isLocked: !!u.isLocked,
+      weekOrders: 0,
+      weekCompletedOrders: 0,
+      weekSell: 0,
+      weekCost: 0,
+      weekProfit: 0,
+      totalOrders: 0,
+      totalSell: 0,
+      totalProfit: 0,
+    });
+  }
+
+  let weekOrders = 0;
+  let weekCompletedOrders = 0;
+  let weekSell = 0;
+  let weekCost = 0;
+  let weekProfit = 0;
+  let allOrders = 0;
+  let allCompletedOrders = 0;
+  let allSell = 0;
+  let allCost = 0;
+  let allProfit = 0;
+
+  for (const o of db.localOrders) {
+    if (o.status === 'cancelled') continue;
+    const { revenue, cost, profit } = netOrderAmounts(o);
+    const createdStr = String(o.createdAt || '');
+    const inWeek = createdStr >= cycle.startIso && createdStr < cycle.endIso;
+    const isCompleted = o.status === 'completed';
+
+    allOrders += 1;
+    if (isCompleted) allCompletedOrders += 1;
+    allSell += revenue;
+    allCost += cost;
+    allProfit += profit;
+
+    if (inWeek) {
+      weekOrders += 1;
+      if (isCompleted) weekCompletedOrders += 1;
+      weekSell += revenue;
+      weekCost += cost;
+      weekProfit += profit;
+    }
+
+    const ctvEntry = ctvMap.get(o.placedBy?.id);
+    if (ctvEntry) {
+      ctvEntry.totalOrders += 1;
+      ctvEntry.totalSell += revenue;
+      ctvEntry.totalProfit += profit;
+      if (inWeek) {
+        ctvEntry.weekOrders += 1;
+        if (isCompleted) ctvEntry.weekCompletedOrders += 1;
+        ctvEntry.weekSell += revenue;
+        ctvEntry.weekCost += cost;
+        ctvEntry.weekProfit += profit;
+      }
+    }
+  }
+
+  const ctvs = Array.from(ctvMap.values()).sort((a, b) => b.weekSell - a.weekSell || b.balance - a.balance || a.username.localeCompare(b.username));
+  const totalCtvBalance = ctvs.reduce((sum, c) => sum + Number(c.balance || 0), 0);
+  const incomingSpent = parseNonNegInt(sourceWeeklyLimit?.spent);
+  const incomingLimit = parseNonNegInt(sourceWeeklyLimit?.limit);
+
+  const existing = db.weeklyArchives.find(a => a && a.id === cycle.id);
+  // Preserve peak sourceWeeklySpent within the week so Sunday 00:00 upstream reset to 0 never wipes recorded spent!
+  const prevSpent = parseNonNegInt(existing?.sourceWeeklySpent);
+  const prevLimit = parseNonNegInt(existing?.sourceWeeklyLimit);
+  const nextSourceSpent = incomingSpent !== null && prevSpent !== null
+    ? Math.max(prevSpent, incomingSpent)
+    : (incomingSpent !== null ? incomingSpent : prevSpent);
+  const nextSourceLimit = incomingLimit !== null ? incomingLimit : prevLimit;
+
+  const totals = {
+    ctvCount: ctvs.length,
+    totalCtvBalance,
+    weekOrders,
+    weekCompletedOrders,
+    weekSell,
+    weekCost,
+    weekProfit,
+    allOrders,
+    allCompletedOrders,
+    allSell,
+    allCost,
+    allProfit,
+    totalTransactions: db.transactions.length,
+  };
+
+  const nextSignature = JSON.stringify({
+    totals,
+    sourceWeeklySpent: nextSourceSpent,
+    sourceWeeklyLimit: nextSourceLimit,
+    ctvs,
+  });
+  const prevSignature = existing ? JSON.stringify({
+    totals: existing.totals,
+    sourceWeeklySpent: existing.sourceWeeklySpent ?? null,
+    sourceWeeklyLimit: existing.sourceWeeklyLimit ?? null,
+    ctvs: existing.ctvs || [],
+  }) : '';
+
+  let archive = existing;
+  if (!existing) {
+    archive = {
+      id: cycle.id,
+      weekStart: cycle.weekStart,
+      weekEnd: cycle.weekEnd,
+      startIso: cycle.startIso,
+      endIso: cycle.endIso,
+      frozen: false,
+      frozenAt: null,
+      capturedAt: nowIso,
+      reason,
+      sourceWeeklySpent: nextSourceSpent,
+      sourceWeeklyLimit: nextSourceLimit,
+      totals,
+      ctvs,
+    };
+    db.weeklyArchives.unshift(archive);
+    changed = true;
+  } else if (!existing.frozen && (force || nextSignature !== prevSignature)) {
+    existing.weekStart = cycle.weekStart;
+    existing.weekEnd = cycle.weekEnd;
+    existing.startIso = cycle.startIso;
+    existing.endIso = cycle.endIso;
+    existing.capturedAt = nowIso;
+    existing.reason = reason;
+    existing.sourceWeeklySpent = nextSourceSpent;
+    existing.sourceWeeklyLimit = nextSourceLimit;
+    existing.totals = totals;
+    existing.ctvs = ctvs;
+    changed = true;
+  }
+
+  db.weeklyArchives.sort((a, b) => String(b.id || '').localeCompare(String(a.id || '')));
+  if (db.weeklyArchives.length > 52) {
+    db.weeklyArchives = db.weeklyArchives.slice(0, 52);
+    changed = true;
+  }
+  return { archive, changed, cycle };
+}
+
+function syncLocalOrdersFromRemotePages(pages) {
+  const [
+    fruitActiveRes,
+    fruitCompRes,
+    timActiveRes,
+    timCompRes,
+    saoActiveRes,
+    saoCompRes,
+    bookRes,
+    farmGiftRes,
+    mailGiftRes,
+    weatherRes,
+    weatherCompRes,
+    viewsActiveRes,
+    viewsCompRes,
+  ] = Array.isArray(pages) ? pages : [];
+
+  const remoteMap = new Map();
+  const collectRemote = (arr, catKey) => {
+    const list = Array.isArray(arr?.data?.data) ? arr.data.data : [];
+    for (const item of list) {
+      const actualCat =
+        catKey === 'fruit_coin' && item.type === 'by_fruit' ? 'fruit_by_fruit' : catKey;
+      remoteMap.set(`${actualCat}:${item.id}`, { ...item, _category: actualCat });
+    }
+  };
+
+  collectRemote(fruitActiveRes, 'fruit_coin');
+  collectRemote(fruitCompRes, 'fruit_coin');
+  collectRemote(timActiveRes, 'buff_tim');
+  collectRemote(timCompRes, 'buff_tim');
+  collectRemote(saoActiveRes, 'buff_sao');
+  collectRemote(saoCompRes, 'buff_sao');
+  collectRemote(bookRes, 'guestbook');
+  collectRemote(farmGiftRes, 'farm_gift');
+  collectRemote(mailGiftRes, 'mail_gift');
+  collectRemote(weatherRes, 'weather_buff');
+  collectRemote(weatherCompRes, 'weather_buff');
+  collectRemote(viewsActiveRes, 'buff_luot_xem');
+  collectRemote(viewsCompRes, 'buff_luot_xem');
+
+  const matchedRemoteKeys = new Set();
+  const nowIso = new Date().toISOString();
+  let changed = false;
+  let importantChanged = false;
+  let syncedCount = 0;
+
+  for (const lo of db.localOrders) {
+    if (!lo.remoteOrderId) continue;
+    const rem = remoteMap.get(`${lo.category}:${lo.remoteOrderId}`);
+    if (!rem || lo.status === 'cancelled') continue;
+
+    const prevStatus = lo.status;
+    const prevActive = lo.isActive;
+    const prevTotal = Number(lo.totalCnt || 0);
+    const prevCompleted = Number(lo.completedCnt || 0);
+    const prevSending = Number(lo.sendingCnt || 0);
+    const prevFailed = Number(lo.failedCnt || 0);
+    const prevLastAssigned = lo.lastAssignedAt || null;
+    const prevNote = lo.note || null;
+    const prevSummary = lo.summary;
+    const prevNick = lo.customer?.nickname || '';
+    const prevSuid = lo.customer?.suid || '';
+    const prevWeatherJson = lo.category === 'weather_buff' ? JSON.stringify(lo.weather || null) : '';
+
+    // Never allow a completed order's progress to regress if upstream resets.
+    const nextStatus = rem.status || lo.status;
+    if (!(lo.status === 'completed' && nextStatus !== 'cancelled' && nextStatus !== 'completed')) {
+      lo.status = nextStatus;
+    }
+    lo.isActive = rem.is_active ?? lo.isActive;
+    lo.totalCnt = rem.total_cnt ?? rem.package_quantity ?? lo.totalCnt;
+    lo.sendingCnt = rem.sending_cnt ?? 0;
+    const remCompleted = rem.completed_cnt ?? lo.completedCnt;
+    lo.completedCnt = nextStatus === 'cancelled'
+      ? Number(remCompleted || 0)
+      : Math.max(prevCompleted, Number(remCompleted || 0));
+    lo.failedCnt = rem.failed_cnt ?? 0;
+    lo.lastAssignedAt = rem.last_assigned_at || null;
+    lo.note = rem.price_adjustment_note || rem.note || lo.note || null;
+
+    if (lo.category === 'weather_buff') {
+      lo.weather = normalizeWeatherMeta(rem, lo.weather);
+      lo.summary = formatWeatherOrderSummary(lo.weather, lo.summary);
+      const assignedCust = lo.weather.slots.find(s => s.customer)?.customer || null;
+      lo.customer = assignedCust
+        ? {
+            customerId: assignedCust.id,
+            gameProfileId: lo.customer?.gameProfileId || null,
+            nickname: assignedCust.nickname || `Khách #${assignedCust.id}`,
+            suid: assignedCust.suid || '',
+          }
+        : { customerId: null, gameProfileId: null, nickname: 'Chưa gán khách', suid: '' };
+    } else if (rem.customer) {
+      if (!lo.customer || typeof lo.customer !== 'object') lo.customer = {};
+      lo.customer.nickname = rem.customer.nickname || lo.customer.nickname;
+      lo.customer.suid = rem.customer.suid || lo.customer.suid;
+    }
+
+    const weatherChanged = lo.category === 'weather_buff' && JSON.stringify(lo.weather || null) !== prevWeatherJson;
+    const isImportant =
+      lo.status !== prevStatus ||
+      lo.isActive !== prevActive ||
+      Number(lo.totalCnt || 0) !== prevTotal ||
+      Number(lo.completedCnt || 0) !== prevCompleted ||
+      Number(lo.failedCnt || 0) !== prevFailed ||
+      lo.summary !== prevSummary ||
+      (lo.customer?.nickname || '') !== prevNick ||
+      (lo.customer?.suid || '') !== prevSuid ||
+      weatherChanged;
+    const isAnyDiff =
+      isImportant ||
+      Number(lo.sendingCnt || 0) !== prevSending ||
+      (lo.lastAssignedAt || null) !== prevLastAssigned ||
+      (lo.note || null) !== prevNote;
+
+    if (isAnyDiff) {
+      lo.lastSyncedAt = nowIso;
+      changed = true;
+      syncedCount += 1;
+      if (isImportant) importantChanged = true;
+    }
+    matchedRemoteKeys.add(`${rem._category}:${rem.id}`);
+  }
+
+  return { remoteMap, matchedRemoteKeys, changed, importantChanged, syncedCount };
+}
+
+let maintenanceRunning = false;
+async function runSundayResetProtectionSync({ reason = 'scheduled', forceSnapshot = false } = {}) {
+  if (maintenanceRunning || !storageHealthy) return { skipped: true };
+  maintenanceRunning = true;
+  try {
+    const pruned = pruneRuntimeState();
+    let syncedCount = 0;
+    let ordersChanged = false;
+    let weeklyLimit = null;
+
+    if (db?.settings?.hoanNguyen?.email && (db?.settings?.hoanNguyen?.password || db?.settings?.hoanNguyen?.token)) {
+      const hasOpenLocalOrders = db.localOrders.some(o => o.remoteOrderId && o.status !== 'completed' && o.status !== 'cancelled');
+      if (hasOpenLocalOrders || forceSnapshot) {
+        const remote = await loadRemoteOrders(true).catch(() => null);
+        if (remote?.pages) {
+          const synced = syncLocalOrdersFromRemotePages(remote.pages);
+          ordersChanged = synced.changed;
+          syncedCount = synced.syncedCount;
+        }
+      }
+      const settle = await hnApiCall(`/api/seller-settlements?week_start=${getCurrentMondayStr()}`, 'GET', null, true, 4500).catch(() => null);
+      weeklyLimit = settle?.data?.weekly_limit || null;
+    }
+
+    const snap = recordWeeklyArchiveSnapshot({
+      sourceWeeklyLimit: weeklyLimit,
+      reason,
+      freezePrevious: true,
+      force: forceSnapshot,
+    });
+
+    if ((pruned || ordersChanged || snap.changed) && storageHealthy) {
+      await saveDb(db).catch(err => console.warn('Background protection save warning:', err?.message || err));
+    }
+    return { skipped: false, pruned, ordersChanged, syncedCount, archive: snap.archive, archiveChanged: snap.changed };
+  } finally {
+    maintenanceRunning = false;
+  }
 }
 
 function validMoney(value, allowZero = true) {
@@ -2638,7 +3060,11 @@ app.post('/api/catalog/preview-fruit', requireAuth, limitInteractive, async (req
 // Fruit Stock Detail by fruit_item_id
 app.get('/api/catalog/fruit-stock/:id', requireAuth, requireAdmin, async (req, res) => {
   try {
-    const data = await hnApiCall(`/api/fruit-stock?fruit_item_id=${encodeURIComponent(req.params.id)}`);
+    const id = String(req.params.id || '').trim();
+    if (!isPositiveNumericId(id)) {
+      return res.status(400).json({ success: false, message: 'Mã trái cây không hợp lệ.' });
+    }
+    const data = await hnApiCall(`/api/fruit-stock?fruit_item_id=${encodeURIComponent(id)}`);
     res.json(data);
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
@@ -2800,7 +3226,11 @@ app.get('/api/customer/saved', requireAuth, requireAdmin, async (req, res) => {
 
 app.get('/api/customer/saved/:id', requireAuth, requireAdmin, async (req, res) => {
   try {
-    const r = await hnApiCall(`/api/customers/${encodeURIComponent(req.params.id)}`);
+    const id = String(req.params.id || '').trim();
+    if (!isPositiveNumericId(id)) {
+      return res.status(400).json({ success: false, message: 'Mã khách hàng không hợp lệ.' });
+    }
+    const r = await hnApiCall(`/api/customers/${encodeURIComponent(id)}`);
     const c = r?.data;
     if (!c?.id) {
       return res.status(404).json({ success: false, message: 'Không tìm thấy khách hàng.' });
@@ -3552,6 +3982,7 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
       order: publicOrder(localOrder, isAdmin),
       userBalance: user.balance,
     };
+    if (db.orderIntents.length > MAX_TERMINAL_ORDER_INTENTS + 50) pruneRuntimeState();
     req.needsSave = true;
     res.json(intent.response);
   } catch (err) {
@@ -3755,77 +4186,25 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     // Fetch live active & completed orders from HoanNguyen across all endpoints
     const [
       fruitActiveRes,
-      fruitCompRes,
+      ,
       timActiveRes,
-      timCompRes,
+      ,
       saoActiveRes,
-      saoCompRes,
-      bookRes,
-      farmGiftRes,
-      mailGiftRes,
+      ,
+      ,
+      ,
+      ,
       weatherRes,
-      weatherCompRes,
+      ,
       viewsActiveRes,
-      viewsCompRes,
     ] = remote.pages;
 
-    const remoteMap = new Map();
-    const collectRemote = (arr, catKey) => {
-      const list = Array.isArray(arr?.data?.data) ? arr.data.data : [];
-      for (const item of list) {
-        const actualCat =
-          catKey === 'fruit_coin' && item.type === 'by_fruit' ? 'fruit_by_fruit' : catKey;
-        remoteMap.set(`${actualCat}:${item.id}`, { ...item, _category: actualCat });
-      }
-    };
-
-    collectRemote(fruitActiveRes, 'fruit_coin');
-    collectRemote(fruitCompRes, 'fruit_coin');
-    collectRemote(timActiveRes, 'buff_tim');
-    collectRemote(timCompRes, 'buff_tim');
-    collectRemote(saoActiveRes, 'buff_sao');
-    collectRemote(saoCompRes, 'buff_sao');
-    collectRemote(bookRes, 'guestbook');
-    collectRemote(farmGiftRes, 'farm_gift');
-    collectRemote(mailGiftRes, 'mail_gift');
-    collectRemote(weatherRes, 'weather_buff');
-    collectRemote(weatherCompRes, 'weather_buff');
-    collectRemote(viewsActiveRes, 'buff_luot_xem');
-    collectRemote(viewsCompRes, 'buff_luot_xem');
-
-    const matchedRemoteKeys = new Set();
-    for (const lo of db.localOrders) {
-      if (lo.remoteOrderId) {
-        const rem = remoteMap.get(`${lo.category}:${lo.remoteOrderId}`);
-        if (rem && lo.status !== 'cancelled') {
-          lo.status = rem.status || lo.status;
-          lo.isActive = rem.is_active ?? lo.isActive;
-          lo.totalCnt = rem.total_cnt ?? rem.package_quantity ?? lo.totalCnt;
-          lo.sendingCnt = rem.sending_cnt ?? 0;
-          lo.completedCnt = rem.completed_cnt ?? lo.completedCnt;
-          lo.failedCnt = rem.failed_cnt ?? 0;
-          lo.lastAssignedAt = rem.last_assigned_at || null;
-          lo.note = rem.price_adjustment_note || rem.note || lo.note || null;
-          if (lo.category === 'weather_buff') {
-            lo.weather = normalizeWeatherMeta(rem, lo.weather);
-            lo.summary = formatWeatherOrderSummary(lo.weather, lo.summary);
-            const assignedCust = lo.weather.slots.find(s => s.customer)?.customer || null;
-            lo.customer = assignedCust
-              ? {
-                  customerId: assignedCust.id,
-                  gameProfileId: lo.customer?.gameProfileId || null,
-                  nickname: assignedCust.nickname || `Khách #${assignedCust.id}`,
-                  suid: assignedCust.suid || '',
-                }
-              : { customerId: null, gameProfileId: null, nickname: 'Chưa gán khách', suid: '' };
-          } else if (rem.customer) {
-            if (!lo.customer || typeof lo.customer !== 'object') lo.customer = {};
-            lo.customer.nickname = rem.customer.nickname || lo.customer.nickname;
-            lo.customer.suid = rem.customer.suid || lo.customer.suid;
-          }
-          matchedRemoteKeys.add(`${rem._category}:${rem.id}`);
-        }
-      }
+    const synced = syncLocalOrdersFromRemotePages(remote.pages);
+    const { remoteMap, matchedRemoteKeys } = synced;
+    // Persist meaningful progress updates (e.g. completed status/counts) to DB so CTV order progress survives Render restarts and Sunday 00:00 upstream resets!
+    if (storageHealthy && (synced.importantChanged || (synced.changed && Date.now() - lastOrderSyncSaveAt > 60000))) {
+      lastOrderSyncSaveAt = Date.now();
+      req.needsSave = true;
     }
 
     // Build list: hide cancelled orders so they never clutter UI or skew stats; CTV only sees own orders!
@@ -4041,7 +4420,11 @@ app.put('/api/orders/:category/:remoteId/toggle-active', requireAuth, financialG
   try {
     const user = req.user;
     const isAdmin = user.role === 'admin';
-    const { category, remoteId } = req.params;
+    const { category } = req.params;
+    const remoteId = String(req.params.remoteId || '').trim();
+    if (!isPositiveNumericId(remoteId)) {
+      return res.status(400).json({ success: false, message: 'Mã đơn hàng không hợp lệ.' });
+    }
 
     const lo = db.localOrders.find((o) => o.category === category && String(o.remoteOrderId) === String(remoteId));
     if (!isAdmin && (!lo || lo.placedBy?.id !== user.id)) {
@@ -4360,7 +4743,11 @@ app.delete('/api/orders/:category/:remoteId', requireAuth, financialGuard, limit
   try {
     const user = req.user;
     const isAdmin = user.role === 'admin';
-    const { category, remoteId } = req.params;
+    const { category } = req.params;
+    const remoteId = String(req.params.remoteId || '').trim();
+    if (!isPositiveNumericId(remoteId)) {
+      return res.status(400).json({ success: false, message: 'Mã đơn hàng không hợp lệ.' });
+    }
     const idx = db.localOrders.findIndex((o) => o.category === category && String(o.remoteOrderId) === String(remoteId));
 
     const meta = CATEGORY_METADATA[category];
@@ -4530,16 +4917,30 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
       const rows = isAdmin ? db.transactions : db.transactions.filter(t => t.userId === user.id);
       return res.json({ success: true, ...listPage(req, { transactions: rows }) });
     }
+    if (req.query.paged === '1' && req.query.only === 'weeklyArchives') {
+      if (!isAdmin) return res.status(403).json({ success: false, message: 'Chỉ Quản trị viên (Admin) mới có quyền xem lịch sử chốt tuần.' });
+      return res.json({ success: true, ...listPage(req, { weeklyArchives: db.weeklyArchives || [] }) });
+    }
     if (isAdmin) {
       const hnSettle = await hnApiCall(`/api/seller-settlements?week_start=${encodeURIComponent(weekStart)}`, 'GET', null, true, 5500).catch(
         () => ({ data: null })
       );
+      const snap = recordWeeklyArchiveSnapshot({
+        sourceWeeklyLimit: hnSettle?.data?.weekly_limit || null,
+        reason: 'settlements',
+        freezePrevious: true,
+      });
+      if (storageHealthy && snap.changed) req.needsSave = true;
       res.json({
         success: true,
         mode: 'admin',
         weekStart,
+        currentCycle: snap.cycle,
+        weeklyArchivesCount: db.weeklyArchives.length,
         hnSettlement: req.query.paged === '1' ? { weekly_limit: hnSettle?.data?.weekly_limit } : hnSettle?.data || null,
-        ...(req.query.paged === '1' ? listPage(req, { transactions: db.transactions }) : { localOrders: db.localOrders, transactions: db.transactions.slice(0, 100) }),
+        ...(req.query.paged === '1'
+          ? listPage(req, { transactions: db.transactions, weeklyArchives: db.weeklyArchives })
+          : { localOrders: db.localOrders, transactions: db.transactions.slice(0, 100), weeklyArchives: db.weeklyArchives.slice(0, 20) }),
       });
     } else {
       const myOrders = db.localOrders.filter((o) => o.status !== 'cancelled' && o.placedBy?.id === user.id);
@@ -4580,6 +4981,14 @@ function netOrderAmounts(order) {
 app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
   const weekStart = getCurrentMondayStr();
   const settlement = req.query.only ? null : await hnApiCall(`/api/seller-settlements?week_start=${weekStart}`, 'GET', null, true, 4500).catch(() => null);
+  if (settlement?.data?.weekly_limit) {
+    const snap = recordWeeklyArchiveSnapshot({
+      sourceWeeklyLimit: settlement.data.weekly_limit,
+      reason: 'monitor',
+      freezePrevious: true,
+    });
+    if (storageHealthy && snap.changed) req.needsSave = true;
+  }
   const spent = settlement?.data?.weekly_limit?.spent;
   const sourceSpent = (typeof spent === 'number' || (typeof spent === 'string' && /^\d+$/.test(spent))) && Number.isSafeInteger(Number(spent)) && Number(spent) >= 0
     ? Number(spent) : null;
@@ -4897,6 +5306,7 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
       totalCtvCount: ctvList.length,
       totalCtvBalance,
       totalTransactions: db.transactions.length,
+      weeklyArchivesCount: Array.isArray(db.weeklyArchives) ? db.weeklyArchives.length : 0,
     },
     ...listPage(req, { ctvs: ctvList }),
     transactions: req.query.paged === '1' ? undefined : db.transactions.slice(0, 80),
@@ -4932,6 +5342,27 @@ app.post('/api/admin/notify-update', requireAdmin, asyncRoute(async (req, res) =
   });
 }));
 
+// Manual Weekly Snapshot & Pre-Reset CTV Order Sync (Protects against Sunday 00:00 upstream reset)
+app.post('/api/admin/weekly-archive/snapshot', requireAdmin, asyncRoute(async (req, res) => {
+  const result = await runSundayResetProtectionSync({ reason: 'manual', forceSnapshot: true });
+  if (result.skipped) {
+    return res.status(503).json({ success: false, message: 'Hệ thống đang đồng bộ hoặc lưu trữ chưa sẵn sàng. Vui lòng thử lại sau vài giây.' });
+  }
+  req.auditDetails = {
+    weekStart: result.archive?.weekStart,
+    syncedOrdersCount: result.syncedCount,
+    ctvCount: result.archive?.totals?.ctvCount || 0,
+    totalCtvBalance: result.archive?.totals?.totalCtvBalance || 0,
+  };
+  req.needsSave = true;
+  res.json({
+    success: true,
+    syncedOrdersCount: result.syncedCount,
+    archive: result.archive,
+    message: `Đã đồng bộ ${result.syncedCount} đơn hàng & lưu bản chốt tuần ${result.archive?.weekStart || ''} → ${result.archive?.weekEnd || ''} an toàn!`,
+  });
+}));
+
 // Admin Backup Export & Import (Safe snapshot for migration / disaster recovery)
 app.get('/api/admin/backup/export', requireAdmin, (req, res) => {
   const safeSettings = structuredClone(db.settings);
@@ -4940,7 +5371,7 @@ app.get('/api/admin/backup/export', requireAdmin, (req, res) => {
     safeSettings.hoanNguyen.token = '';
   }
   const snapshot = {
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     settings: safeSettings,
     users: db.users,
@@ -4948,17 +5379,18 @@ app.get('/api/admin/backup/export', requireAdmin, (req, res) => {
     transactions: db.transactions,
     orderIntents: db.orderIntents,
     auditLog: db.auditLog,
+    weeklyArchives: db.weeklyArchives || [],
   };
   res.setHeader('Content-Disposition', `attachment; filename="ebongiu-backup-${new Date().toISOString().slice(0, 10)}.json"`);
   res.json({ success: true, backup: snapshot });
 });
 
 app.post('/api/admin/backup/import', requireAdmin, express.json({ limit: '10mb' }), asyncRoute(async (req, res) => {
-  const raw = req.body?.backup || req.body;
+  const raw = stripDangerousKeys(req.body?.backup || req.body);
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.users) || !raw.users.some(u => u && u.role === 'admin' && u.id && u.username && u.password)) {
     return res.status(400).json({ success: false, message: 'Tệp sao lưu không hợp lệ hoặc thiếu tài khoản quản trị viên.' });
   }
-  const arrays = ['localOrders', 'transactions', 'orderIntents', 'auditLog'];
+  const arrays = ['localOrders', 'transactions', 'orderIntents', 'auditLog', 'weeklyArchives'];
   for (const name of arrays) {
     if (raw[name] !== undefined && !Array.isArray(raw[name])) {
       return res.status(400).json({ success: false, message: `Trường ${name} trong tệp sao lưu không hợp lệ.` });
@@ -5011,6 +5443,7 @@ app.post('/api/admin/backup/import', requireAdmin, express.json({ limit: '10mb' 
     transactions: structuredClone(raw.transactions || []),
     orderIntents: structuredClone(raw.orderIntents || []),
     auditLog: structuredClone(raw.auditLog || []).slice(0, 5000),
+    weeklyArchives: structuredClone(raw.weeklyArchives || []).slice(0, 52),
   };
 
   let normalized;
@@ -5446,6 +5879,7 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
 });
 
+let sundayProtectionTimer = null;
 const httpServer = app.listen(PORT, HOST, async () => {
   ensureProtectedAssets();
   console.log(`ebongiu Server running at http://localhost:${PORT} (storage: ${postgres ? 'postgresql' : 'json'})`);
@@ -5455,6 +5889,12 @@ const httpServer = app.listen(PORT, HOST, async () => {
   } catch (err) {
     console.warn('Initial HoanNguyen login warning:', err.message);
   }
+  // Proactive Sunday 00:00 VN reset shield: sync active CTV order progress + freeze/archive weekly summaries every 15 minutes
+  runSundayResetProtectionSync({ reason: 'startup' }).catch(() => {});
+  sundayProtectionTimer = setInterval(() => {
+    runSundayResetProtectionSync({ reason: 'scheduled' }).catch(() => {});
+  }, 15 * 60 * 1000);
+  if (typeof sundayProtectionTimer.unref === 'function') sundayProtectionTimer.unref();
 });
 
 // Slowloris & HTTP socket flood protection
@@ -5470,6 +5910,10 @@ let shuttingDown = false;
 async function gracefulShutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (sundayProtectionTimer) {
+    clearInterval(sundayProtectionTimer);
+    sundayProtectionTimer = null;
+  }
   try {
     if (httpServer && typeof httpServer.close === 'function') httpServer.close();
     if (postgres) {

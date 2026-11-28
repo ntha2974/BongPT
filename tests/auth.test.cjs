@@ -31,12 +31,13 @@ async function startTestServer(t, upstreamFetch = async () => ({ ok: true, statu
   };
   if (options.seed) options.seed(data);
   let writeFailure = false;
+  let lastWrittenJson = '';
   const publicDir = path.join(root, 'public');
   const fakeFs = {
     existsSync: filePath => filePath.startsWith(publicDir) ? fs.existsSync(filePath) : !(options.fresh && filePath.endsWith('db.json')),
     mkdirSync() {},
     readFileSync: (filePath, enc) => filePath.startsWith(publicDir) ? fs.readFileSync(filePath, enc) : (options.corrupt ? '{broken json' : JSON.stringify(data)),
-    writeFileSync() { if (writeFailure) throw new Error('Disk full'); }, renameSync() {}, unlinkSync() {},
+    writeFileSync(filePath, content) { if (writeFailure) throw new Error('Disk full'); lastWrittenJson = String(content || ''); }, renameSync() {}, unlinkSync() {},
   };
   let mockWsHandler = null;
   class MockWebSocket {
@@ -69,7 +70,7 @@ async function startTestServer(t, upstreamFetch = async () => ({ ok: true, statu
     fs: fakeFs, path, crypto, zlib, esbuild,
     fileURLToPath: () => path.join(root, 'server.js'),
     process: { env: options.env || {}, on() {} }, console: { ...console, error() {} }, structuredClone, URL, URLSearchParams, Buffer, AbortSignal,
-    setTimeout, clearTimeout,
+    setTimeout, clearTimeout, setInterval, clearInterval,
     fetch: upstreamFetch,
     WebSocket: MockWebSocket,
   });
@@ -93,6 +94,7 @@ async function startTestServer(t, upstreamFetch = async () => ({ ok: true, statu
   const login = async (identifier, password) => request('/api/auth/login', 'POST', '', { identifier, password });
   return { base, request, login, db: context.testDb, setUpstreamFetch: value => { context.fetch = value; },
     setWriteFailure: value => { writeFailure = value; },
+    getLastSavedDb: () => lastWrittenJson ? JSON.parse(lastWrittenJson) : null,
     mockSearch: handler => { context.searchInGameByWebSocket = handler; },
     mockWebSocket: handler => { mockWsHandler = handler; },
     encodeSuidToRoleId: context.testEncodeRoleId,
@@ -2341,4 +2343,234 @@ test('fruit client UI renders dual coin/fruit status chips, sidebar dot, notes, 
     assert.match(element('appModalBody').innerHTML, /Gửi xu nông trại/);
     assert.match(element('appModalBody').innerHTML, /id="btnModalSaveOrder"[^>]*disabled/);
   }
+});
+
+test('Sunday 00:00 reset protection persists synced order progress, preserves peak source spent, freezes prior weeks, and paginates weekly archives', async t => {
+  let resetHappened = false;
+  const upstream = async (rawUrl) => {
+    const u = new URL(rawUrl);
+    if (u.pathname === '/api/buff-tim-orders') {
+      const rows = resetHappened
+        ? []
+        : [{ id: 9101, status: 'completed', is_active: false, total_cnt: 100, completed_cnt: 100, sending_cnt: 0, failed_cnt: 0, customer: { nickname: 'KhachA', suid: '777777' } }];
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { data: rows, total: rows.length } }) };
+    }
+    if (u.pathname === '/api/seller-settlements') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          data: {
+            weekly_limit: resetHappened
+              ? { limit: 10000000, spent: 0, remaining: 10000000 }
+              : { limit: 10000000, spent: 4200000, remaining: 5800000 },
+          },
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true, data: { data: [] } }) };
+  };
+
+  const pastWeeks = Array.from({ length: 12 }, (_, idx) => {
+    const dt = new Date(Date.UTC(2025, 0, 5 + idx * 7));
+    const ws = dt.toISOString().slice(0, 10);
+    const we = new Date(dt.getTime() + 6 * 86400000).toISOString().slice(0, 10);
+    return {
+      id: ws,
+      weekStart: ws,
+      weekEnd: we,
+      frozen: idx < 11,
+      capturedAt: dt.toISOString(),
+      sourceWeeklySpent: 100000 * (idx + 1),
+      sourceWeeklyLimit: 10000000,
+      totals: { ctvCount: 1, totalCtvBalance: 50000, weekOrders: 2, weekCompletedOrders: 2, weekSell: 30000, weekCost: 20000, weekProfit: 10000 },
+      ctvs: [{ id: 'seller', username: 'seller', name: 'Seller', balance: 50000, weekOrders: 2, weekCompletedOrders: 2, weekSell: 30000, weekProfit: 10000, totalOrders: 2, totalSell: 30000, totalProfit: 10000 }],
+    };
+  }).reverse();
+
+  const server = await startTestServer(t, upstream, {
+    seed(data) {
+      data.localOrders.push({
+        id: 'EBONGIU-9101',
+        remoteOrderId: 9101,
+        category: 'buff_tim',
+        categoryName: 'Buff Tim',
+        summary: 'Buff 100 Tim',
+        customer: { customerId: 101, nickname: 'KhachA', suid: '777777' },
+        costPrice: 10000,
+        markupAmount: 5000,
+        sellPrice: 15000,
+        placedBy: { id: 'seller', name: 'Seller', username: 'seller', role: 'ctv' },
+        status: 'pending',
+        isActive: true,
+        totalCnt: 100,
+        completedCnt: 0,
+        createdAt: new Date().toISOString(),
+      });
+      data.weeklyArchives = pastWeeks;
+    },
+  });
+
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+  const seller = (await server.login('seller', 'seller-test-password')).body.token;
+
+  // 1. CTV order progress synced from upstream MUST be persisted to storage immediately
+  const ordBefore = (await server.request('/api/orders?paged=1&category=buff_tim', 'GET', seller)).body;
+  assert.equal(ordBefore.orders[0].status, 'completed');
+  assert.equal(ordBefore.orders[0].completedCnt, 100);
+  const savedDb = server.getLastSavedDb();
+  assert.equal(savedDb.localOrders[0].status, 'completed');
+  assert.equal(savedDb.localOrders[0].completedCnt, 100);
+  assert.ok(savedDb.localOrders[0].lastSyncedAt);
+
+  // 2. Manual weekly snapshot captures current week spent=4,200,000 and freezes previous open week
+  const snapRes = await server.request('/api/admin/weekly-archive/snapshot', 'POST', admin);
+  assert.equal(snapRes.status, 200);
+  assert.equal(snapRes.body.archive.sourceWeeklySpent, 4200000);
+  assert.equal(snapRes.body.archive.totals.totalCtvBalance, 50000);
+  assert.equal(server.db.weeklyArchives.filter(a => a.id !== snapRes.body.archive.id).every(a => a.frozen === true), true);
+
+  // 3. Simulate Sunday 00:00 upstream wipe (orders empty, weekly spent reset to 0)
+  resetHappened = true;
+  const ordAfterReset = (await server.request('/api/orders?paged=1&refresh=1&category=buff_tim', 'GET', seller)).body;
+  assert.equal(ordAfterReset.orders.length, 1);
+  assert.equal(ordAfterReset.orders[0].status, 'completed');
+  assert.equal(ordAfterReset.orders[0].completedCnt, 100);
+
+  // 4. Admin settlements keeps peak sourceWeeklySpent=4,200,000 (never overwritten by 0) & paginates archives 10 + Load More
+  const settlePage1 = (await server.request('/api/settlements?paged=1', 'GET', admin)).body;
+  assert.equal(settlePage1.weeklyArchives.length, 10);
+  assert.equal(settlePage1.pageInfo.weeklyArchives.more, true);
+  assert.equal(settlePage1.pageInfo.weeklyArchives.total, 13);
+  assert.equal(settlePage1.weeklyArchives[0].sourceWeeklySpent, 4200000);
+
+  const settlePage2 = (await server.request(`/api/settlements?paged=1&only=weeklyArchives&after=${encodeURIComponent(settlePage1.weeklyArchives.at(-1).id)}`, 'GET', admin)).body;
+  assert.equal(settlePage2.weeklyArchives.length, 3);
+  assert.equal(settlePage2.pageInfo.weeklyArchives.more, false);
+
+  // 5. CTV is blocked from weeklyArchives endpoints
+  assert.equal((await server.request('/api/settlements?paged=1&only=weeklyArchives', 'GET', seller)).status, 403);
+  assert.equal((await server.request('/api/admin/weekly-archive/snapshot', 'POST', seller)).status, 403);
+
+  // 6. Backup export & import preserve weeklyArchives
+  const exported = (await server.request('/api/admin/backup/export', 'GET', admin)).body;
+  assert.equal(exported.backup.weeklyArchives.length, 13);
+  const reimported = await server.request('/api/admin/backup/import', 'POST', admin, { backup: exported.backup });
+  assert.equal(reimported.status, 200);
+  assert.equal(server.db.weeklyArchives.length, 13);
+});
+
+test('security hardening blocks non-numeric IDs, cross-origin Referer CSRF, prototype pollution, and prunes old terminal intents safely', async t => {
+  const server = await startTestServer(t);
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+
+  // 1. Non-numeric upstream path params rejected with 400 before hitting upstream
+  assert.equal((await server.request('/api/catalog/fruit-stock/abc', 'GET', admin)).status, 400);
+  assert.equal((await server.request('/api/customer/saved/abc', 'GET', admin)).status, 400);
+  assert.equal((await server.request('/api/orders/buff_tim/abc/toggle-active', 'PUT', admin)).status, 400);
+  assert.equal((await server.request('/api/orders/buff_tim/abc', 'DELETE', admin)).status, 400);
+
+  // 2. Cross-origin Referer without Origin blocked with 403 on state-changing API
+  const badRef = await fetch(server.base + '/api/admin/maintenance', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${admin}`,
+      'Content-Type': 'application/json',
+      Referer: 'https://attacker.invalid/csrf.html',
+    },
+    body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal(badRef.status, 403);
+
+  // 3. Prototype pollution keys stripped on backup/import
+  const exported = (await server.request('/api/admin/backup/export', 'GET', admin)).body.backup;
+  const rawPollutedJson = JSON.stringify({ backup: exported }).replace(
+    '"settings":{',
+    '"settings":{"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}},'
+  );
+  const importRes = await fetch(server.base + '/api/admin/backup/import', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${admin}`, 'Content-Type': 'application/json' },
+    body: rawPollutedJson,
+  });
+  assert.equal(importRes.status, 200);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(server.db.settings, '__proto__'), false);
+
+  // 4. Safe pruning of terminal non-review orderIntents keeps all uncertain/requiresReview intents intact
+  server.db.orderIntents = [
+    { id: 'keep-uncertain-1', status: 'uncertain', requiresReview: false },
+    { id: 'keep-review-1', status: 'completed', requiresReview: true },
+    ...Array.from({ length: 1040 }, (_, i) => ({ id: `term-${i}`, status: 'completed', requiresReview: false })),
+    { id: 'keep-uncertain-2', status: 'uncertain', requiresReview: false },
+  ];
+  const pruneRes = await server.request('/api/admin/weekly-archive/snapshot', 'POST', admin);
+  assert.equal(pruneRes.status, 200);
+  assert.equal(server.db.orderIntents.length, 1003);
+  assert.ok(server.db.orderIntents.some(i => i.id === 'keep-uncertain-1'));
+  assert.ok(server.db.orderIntents.some(i => i.id === 'keep-uncertain-2'));
+  assert.ok(server.db.orderIntents.some(i => i.id === 'keep-review-1'));
+});
+
+test('weekly settlements UI renders Sunday 00:00 archives with Load More and mutation modal starts bounded at 10 rows', async () => {
+  const { context, state, element } = createClient();
+  state.user = { role: 'admin', name: 'Admin' };
+  state.currentView = 'weekly_settlements';
+  const container = element('mainViewContainer');
+  container.querySelectorAll = () => [];
+  container.querySelector = () => null;
+
+  const mockData = {
+    success: true,
+    mode: 'admin',
+    weekStart: '2026-11-23',
+    currentCycle: { id: '2026-11-29', weekStart: '2026-11-29', weekEnd: '2026-12-05', nextResetAt: '2026-12-05T17:00:00.000Z' },
+    weeklyArchivesCount: 12,
+    hnSettlement: { weekly_limit: { limit: 10000000, spent: 4200000, remaining: 5800000 } },
+    weeklyArchives: [{
+      id: '2026-11-29', weekStart: '2026-11-29', weekEnd: '2026-12-05', frozen: false,
+      capturedAt: '2026-11-29T01:00:00Z', sourceWeeklySpent: 4200000,
+      totals: { ctvCount: 2, totalCtvBalance: 120000, weekOrders: 5, weekCompletedOrders: 4, weekSell: 90000, weekProfit: 20000 },
+      ctvs: [],
+    }],
+    transactions: [{ id: 'tx1', userName: 'Seller', amount: -15000, balanceAfter: 35000, note: 'Đơn', createdAt: '2026-11-29T01:00:00Z' }],
+    pageInfo: {
+      weeklyArchives: { total: 12, more: true },
+      transactions: { total: 25, more: true },
+    },
+    listUrl: '/api/settlements?paged=1',
+  };
+
+  await context.renderWeeklySettlementsView(container, '', mockData);
+  assert.match(container.innerHTML, /id="weeklyArchivesPanel"/);
+  assert.match(container.innerHTML, /id="btnCaptureWeeklyArchive"/);
+  assert.match(container.innerHTML, /data-more-key="weeklyArchives"/);
+  assert.match(container.innerHTML, /data-more-key="transactions"/);
+  assert.doesNotMatch(container.innerHTML, /hoannguyen/i);
+
+  // Mutation pricing modal initially renders 10 of 19 rows + Load More button
+  state.catalogData = {
+    catalog: {
+      fruit_by_fruit: [{
+        id: 1,
+        name: 'Nhân sâm',
+        mutation_prices: Array.from({ length: 19 }, (_, idx) => ({
+          mutation_key: idx + 1,
+          mutation_name: `Hệ ${idx + 1}`,
+          mutation_color: '#ff66b2',
+          unit_price: 500 + idx * 10,
+          _admin: { cost_unit_price: 400 + idx * 10, has_custom_override: false },
+        })),
+      }],
+    },
+  };
+  const modalBody = element('appModalBody');
+  modalBody.querySelectorAll = () => [];
+  modalBody.querySelector = () => null;
+  context.openAdminMutationPricingModal(1);
+  const initialRowMatches = modalBody.innerHTML.match(/data-mut-row-key=/g) || [];
+  assert.equal(initialRowMatches.length, 10);
+  assert.match(modalBody.innerHTML, /id="btnMoreMutRows"/);
+  assert.match(modalBody.innerHTML, /10\/19/);
 });
