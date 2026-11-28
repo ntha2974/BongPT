@@ -122,6 +122,35 @@ const STANDARD_PACKAGE_UNITS = {
   weather_buff: 'Lần',
 };
 
+// Kawaii SVG icon system (synced with embongnongdan.site)
+const KAWAII_KITTY_SVG = `<svg class="kawaii-hero-kitty" viewBox="0 0 120 100" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><ellipse cx="60" cy="55" rx="52" ry="42" fill="#ffffff" stroke="#ff80bf" stroke-width="4"/><path d="M22 30 C12 10, 20 2, 38 18 Z" fill="#ffffff" stroke="#ff80bf" stroke-width="4"/><path d="M98 30 C108 10, 100 2, 82 18 Z" fill="#ffffff" stroke="#ff80bf" stroke-width="4"/><ellipse cx="38" cy="55" rx="4.5" ry="6.5" fill="#333333"/><ellipse cx="82" cy="55" rx="4.5" ry="6.5" fill="#333333"/><ellipse cx="60" cy="62" rx="5.5" ry="4" fill="#ffcc00" stroke="#ff9900" stroke-width="1.5"/><line x1="8" y1="50" x2="25" y2="52" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><line x1="7" y1="60" x2="24" y2="60" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><line x1="10" y1="70" x2="26" y2="67" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><line x1="112" y1="50" x2="95" y2="52" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><line x1="113" y1="60" x2="96" y2="60" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><line x1="110" y1="70" x2="94" y2="67" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><g transform="translate(68, 5) scale(0.4)"><path d="M40 40 C10 10, 0 35, 10 55 C20 75, 40 50, 40 40 Z" fill="#ff4081" stroke="#e6005c" stroke-width="4"/><path d="M60 40 C90 10, 100 35, 90 55 C80 75, 60 50, 60 40 Z" fill="#ff4081" stroke="#e6005c" stroke-width="4"/><ellipse cx="50" cy="42" rx="14" ry="12" fill="#ff1493" stroke="#e6005c" stroke-width="4"/></g></svg>`;
+const KAWAII_CROWN_SVG = `<svg width="22" height="16" viewBox="0 0 100 70" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10 55 L20 20 L40 40 L50 15 L60 40 L80 20 L90 55 Z" fill="#ffc107" stroke="#e65100" stroke-width="3"/><ellipse cx="20" cy="18" rx="4" ry="4" fill="#e91e63"/><ellipse cx="50" cy="13" rx="4.5" ry="4.5" fill="#00e676"/><ellipse cx="80" cy="18" rx="4" ry="4" fill="#2979ff"/><rect x="10" y="55" width="80" height="10" rx="3" fill="#ffa000" stroke="#e65100" stroke-width="2"/></svg>`;
+const KAWAII_SAKURA_SVG = (color = '#ff80bf', size = 24) => `<svg width="${size}" height="${size}" viewBox="0 0 100 100" fill="${color}" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><circle cx="50" cy="30" r="16"/><circle cx="68" cy="43" r="16"/><circle cx="62" cy="65" r="16"/><circle cx="38" cy="65" r="16"/><circle cx="32" cy="43" r="16"/><circle cx="50" cy="50" r="8" fill="#ff4081"/></svg>`;
+const UI_SVG = {
+  clipboard: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4"/><path d="M12 16h4"/><path d="M8 11h.01"/><path d="M8 16h.01"/></svg>`,
+  zap: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>`,
+  refresh: `<svg class="btn-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>`,
+  plus: `<svg class="btn-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>`,
+  box: `<svg class="btn-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>`,
+  coins: `<svg class="btn-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M18.09 10.37A6 6 0 1 1 10.34 18"/><path d="M7 6h1v4"/><path d="m16.71 13.88.7.71-2.82 2.82"/></svg>`,
+  tag: `<svg class="btn-inline-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>`,
+  heartSolid: `<svg width="16" height="16" viewBox="0 0 24 24" fill="#ec4899" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>`,
+};
+const CATEGORY_ICON_CONFIG = {
+  farm_gift: { cls: 'icon-tile-emerald', svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5"/></svg>` },
+  mail_gift: { cls: 'icon-tile-rose', svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>` },
+  guestbook: { cls: 'icon-tile-violet', svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M13 8H7"/><path d="M17 12H7"/></svg>` },
+  buff_tim: { cls: 'icon-tile-heart', svg: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>` },
+  buff_luot_xem: { cls: 'icon-tile-sky', svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>` },
+  buff_sao: { cls: 'icon-tile-amber', svg: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>` },
+  weather_buff: { cls: 'icon-tile-sun', svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="M20 12h2"/><path d="m19.07 4.93-1.41 1.41"/><path d="M15.947 12.65a4 4 0 0 0-5.925-4.128"/><path d="M13 22H7a5 5 0 1 1 4.9-6H13a3 3 0 0 1 0 6Z"/></svg>` },
+  fruit_coin: { cls: 'icon-tile-sprout', svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.94c1.5 0 2.75 1.06 4 1.06 3 0 6-8 6-12.22A4.91 4.91 0 0 0 17 5c-2.22 0-4 1.44-5 2-1-.56-2.78-2-5-2a4.9 4.9 0 0 0-5 4.78C2 14 5 22 8 22c1.25 0 2.5-1.06 4-1.06Z"/><path d="M10 2c1 .5 2 2 2 5"/></svg>` },
+};
+function renderCategoryIconTile(catKey, wrapperClass = 'stat-icon-box') {
+  const cfg = CATEGORY_ICON_CONFIG[catKey] || CATEGORY_ICON_CONFIG.fruit_coin;
+  return `<span class="${wrapperClass} ${cfg.cls}" aria-hidden="true">${cfg.svg}</span>`;
+}
+
 // ============================================================================
 // UTILITIES
 // ============================================================================
@@ -1056,15 +1085,15 @@ function renderOrderCategoryPageHtml(catKey) {
   if (catKey === 'fruit_coin') {
     footerButtonsHtml = `
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
-        <button type="button" class="btn-frost" id="btnViewFruitWarehouse">📦 Xem kho trái cây</button>
-        <button type="button" class="btn-frost" id="btnViewCoinWarehouse">🪙 Xem kho xu</button>
-        ${isFruitCoinWorking ? `<button type="button" class="btn-frost" id="btnViewCategoryPrices">🏷️ Xem bảng giá gói xu</button>` : ''}
+        <button type="button" class="btn-frost" id="btnViewFruitWarehouse">${UI_SVG.box}<span>Xem kho trái cây</span></button>
+        <button type="button" class="btn-frost" id="btnViewCoinWarehouse">${UI_SVG.coins}<span>Xem kho xu</span></button>
+        ${isFruitCoinWorking ? `<button type="button" class="btn-frost" id="btnViewCategoryPrices">${UI_SVG.tag}<span>Xem bảng giá gói xu</span></button>` : ''}
       </div>
     `;
   } else if (Object.hasOwn(STANDARD_PACKAGE_UNITS, catKey) || catKey === 'mail_gift' || catKey === 'farm_gift') {
     footerButtonsHtml = `
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
-        <button type="button" class="btn-frost" id="btnViewCategoryPrices">🏷️ Xem bảng giá ${escapeHtml(VIEW_TITLES[catKey])}</button>
+        <button type="button" class="btn-frost" id="btnViewCategoryPrices">${UI_SVG.tag}<span>Xem bảng giá ${escapeHtml(VIEW_TITLES[catKey])}</span></button>
       </div>
     `;
   }
@@ -1079,12 +1108,13 @@ function renderOrderCategoryPageHtml(catKey) {
     <div class="glass-panel">
       <div class="panel-title-row">
         <div class="panel-title-left">
+          ${renderCategoryIconTile(catKey, 'sidebar-icon')}
           <span class="panel-title-text">${escapeHtml(VIEW_TITLES[catKey])}</span>
           ${statusChipsHtml}
           ${syncedTimeText ? `<span style="font-size:11px;color:var(--color-fog-veil);">Đồng bộ: ${escapeHtml(syncedTimeText)}</span>` : ''}
         </div>
         <button type="button" class="btn-frost" id="btnRefreshCatPage" style="font-size:12px;">
-          ↻ Làm mới dữ liệu
+          ${UI_SVG.refresh}<span>Làm mới dữ liệu</span>
         </button>
       </div>
 
@@ -1092,7 +1122,7 @@ function renderOrderCategoryPageHtml(catKey) {
       <div class="stats-three-grid">
         <div class="stat-subcard">
           <div class="stat-subcard-head">
-            <div class="stat-icon-box blue">📋</div>
+            <div class="stat-icon-box blue">${UI_SVG.clipboard}</div>
             <span>Đơn hàng</span>
           </div>
           <div class="stat-main-metric">
@@ -1102,14 +1132,14 @@ function renderOrderCategoryPageHtml(catKey) {
           </div>
           <hr class="stat-divider" />
           <div class="stat-meta-row">
-            <span><span style="color:#28754e;">▶ Đang bật</span> <strong>${activeOrdersCount}</strong></span>
-            <span><span style="color:#a8304c;">⏸ Đang tắt</span> <strong>${inactiveOrdersCount}</strong></span>
+            <span><span style="color:#047857;font-weight:700;">▶ Đang bật</span> <strong>${activeOrdersCount}</strong></span>
+            <span><span style="color:#be123c;font-weight:700;">⏸ Đang tắt</span> <strong>${inactiveOrdersCount}</strong></span>
           </div>
         </div>
 
         <div class="stat-subcard">
           <div class="stat-subcard-head">
-            <div class="stat-icon-box amber">${isFruitPage ? '🍎' : '🎁'}</div>
+            ${renderCategoryIconTile(catKey, 'stat-icon-box')}
             <span>${isFruitPage ? 'Đơn trái cây' : `Tiến độ ${escapeHtml(unitName)}`}</span>
           </div>
           ${
@@ -1124,7 +1154,7 @@ function renderOrderCategoryPageHtml(catKey) {
                   hasCoinTotals
                     ? `
                       <div class="fruit-dual-stats-coin">
-                        <span>🪙</span>
+                        ${UI_SVG.coins}
                         <strong>${formatNum(completedCoinUnits)}</strong>
                         <span>/ ${formatCompactCoin(totalCoinUnits)} xu</span>
                       </div>
@@ -1133,15 +1163,15 @@ function renderOrderCategoryPageHtml(catKey) {
                 }
                 <hr class="stat-divider" />
                 <div class="stat-meta-row">
-                  <span><span style="color:#28754e;">↗ Đang chạy</span> <strong>${formatNum(activeFruitUnits)} trái</strong></span>
-                  <span><span style="color:#a8304c;">⏹ Tạm dừng</span> <strong>${formatNum(inactiveFruitUnits)} trái</strong></span>
+                  <span><span style="color:#047857;font-weight:700;">↗ Đang chạy</span> <strong>${formatNum(activeFruitUnits)} trái</strong></span>
+                  <span><span style="color:#be123c;font-weight:700;">⏹ Tạm dừng</span> <strong>${formatNum(inactiveFruitUnits)} trái</strong></span>
                 </div>
                 ${
                   activeCoinUnits > 0 || inactiveCoinUnits > 0
                     ? `
                       <div class="stat-meta-row">
-                        <span><span style="color:#28754e;">↗ Đang chạy</span> <strong>${formatNum(activeCoinUnits)} xu</strong></span>
-                        <span><span style="color:#a8304c;">⏹ Tạm dừng</span> <strong>${formatNum(inactiveCoinUnits)} xu</strong></span>
+                        <span><span style="color:#047857;font-weight:700;">↗ Đang chạy</span> <strong>${formatNum(activeCoinUnits)} xu</strong></span>
+                        <span><span style="color:#be123c;font-weight:700;">⏹ Tạm dừng</span> <strong>${formatNum(inactiveCoinUnits)} xu</strong></span>
                       </div>
                     `
                     : ''
@@ -1155,8 +1185,8 @@ function renderOrderCategoryPageHtml(catKey) {
                 </div>
                 <hr class="stat-divider" />
                 <div class="stat-meta-row">
-                  <span><span style="color:#28754e;">↗ Đang chạy</span> <strong>${formatNum(activeRemainingUnits)}</strong></span>
-                  <span><span style="color:#a8304c;">⏹ Tạm dừng</span> <strong>${formatNum(pausedRemainingUnits)}</strong></span>
+                  <span><span style="color:#047857;font-weight:700;">↗ Đang chạy</span> <strong>${formatNum(activeRemainingUnits)}</strong></span>
+                  <span><span style="color:#be123c;font-weight:700;">⏹ Tạm dừng</span> <strong>${formatNum(pausedRemainingUnits)}</strong></span>
                 </div>
               `
           }
@@ -1164,19 +1194,19 @@ function renderOrderCategoryPageHtml(catKey) {
 
         <div class="stat-subcard">
           <div class="stat-subcard-head">
-            <div class="stat-icon-box violet">⚡</div>
+            <div class="stat-icon-box violet">${UI_SVG.zap}</div>
             <span>Tốc độ xử lý</span>
           </div>
           <div class="stat-meta-row">
-            <span>☁️ Tốc độ gửi:</span>
+            <span>Tốc độ gửi:</span>
             <strong style="color:var(--color-pure-white);">${Number(rateObj.assigned_rate || 0).toFixed(1)} ${escapeHtml(unitName)}/phút</strong>
           </div>
           <div class="stat-meta-row">
             <span>✓ Thành công:</span>
-            <strong style="color:#28754e;">${Number(rateObj.completed_rate || 0).toFixed(1)} ${escapeHtml(unitName)}/phút</strong>
+            <strong style="color:#047857;">${Number(rateObj.completed_rate || 0).toFixed(1)} ${escapeHtml(unitName)}/phút</strong>
           </div>
           <div class="stat-meta-row">
-            <span>🕒 Chờ sau lỗi:</span>
+            <span>Chờ sau lỗi:</span>
             <strong style="color:var(--color-pure-white);">${rateObj.cooldown_second ?? 180} giây</strong>
           </div>
         </div>
@@ -1218,7 +1248,7 @@ function renderOrderCategoryPageHtml(catKey) {
       <div class="panel-title-row">
         <span class="panel-title-text">Quản lý đơn hàng</span>
         <button type="button" class="btn-violet" id="btnOpenAddOrderModal">
-          + Thêm Đơn Hàng
+          ${UI_SVG.plus}<span>Thêm Đơn Hàng</span>
         </button>
       </div>
 
@@ -3313,33 +3343,54 @@ function renderDashboardOverviewHtml() {
   const activeOrders = state.orderStats?.active_orders ?? state.orders.filter((o) => o.status !== 'completed' && o.isActive).length;
 
   const catCards = [
-    { key: 'farm_gift', icon: '🏪', name: 'Quà nông trại', working: st.farm_gift },
-    { key: 'mail_gift', icon: '✉️', name: 'Quà thư', working: st.mail_gift },
-    { key: 'guestbook', icon: '📰', name: 'Bài viết', working: st.guestbook },
-    { key: 'buff_tim', icon: '🤍', name: 'Buff Tim', working: st.buff_tim },
-    { key: 'buff_luot_xem', icon: '👁️', name: 'Tăng lượt xem hồ sơ', working: st.buff_luot_xem },
-    { key: 'buff_sao', icon: '☆', name: 'Buff Sao', working: st.buff_sao },
-    { key: 'weather_buff', icon: '☁️', name: 'Buff Thời Tiết', working: st.weather_buff },
-    { key: 'fruit_coin', icon: '🍎', name: 'Trái cây & Xu', dualFruit: true, coinWorking: !!st.fruit_coin, fruitWorking: !!st.fruit_by_fruit },
+    { key: 'fruit_coin', name: 'Trái cây & Xu', sub: 'Gửi trái cây & xu nông trại', dualFruit: true, coinWorking: !!st.fruit_coin, fruitWorking: !!st.fruit_by_fruit },
+    { key: 'buff_tim', name: 'Buff Tim', sub: 'Tăng tim nhân vật siêu tốc', working: st.buff_tim },
+    { key: 'buff_sao', name: 'Buff Sao', sub: 'Buff sao tiệc nhanh chóng', working: st.buff_sao },
+    { key: 'buff_luot_xem', name: 'Tăng lượt xem hồ sơ', sub: 'Tăng chỉ số lượt xem hồ sơ', working: st.buff_luot_xem },
+    { key: 'weather_buff', name: 'Buff Thời Tiết', sub: 'Chọn thời tiết theo ý muốn', working: st.weather_buff },
+    { key: 'farm_gift', name: 'Quà nông trại', sub: 'Gửi quà nông trại tự động', working: st.farm_gift },
+    { key: 'mail_gift', name: 'Quà thư', sub: 'Gửi quà qua hộp thư game', working: st.mail_gift },
+    { key: 'guestbook', name: 'Bài viết', sub: 'Gửi bài viết lưu bút tự động', working: st.guestbook },
   ];
 
   return `
+    <section class="kawaii-hero-banner">
+      <span class="sakura-float" style="top:10px;right:18%;width:24px;height:24px;opacity:0.65;">${KAWAII_SAKURA_SVG('#ff80bf', 24)}</span>
+      <span class="sakura-float" style="bottom:8px;left:42%;width:20px;height:20px;opacity:0.55;animation-delay:1.1s;">${KAWAII_SAKURA_SVG('#ffa6c4', 20)}</span>
+      <div class="kawaii-hero-left">
+        ${KAWAII_KITTY_SVG}
+        <div>
+          <div class="kawaii-hero-title">
+            ${KAWAII_CROWN_SVG}
+            <span>ebongiu — Play Together Service</span>
+          </div>
+          <div class="kawaii-hero-sub">Hệ thống chạy đơn &amp; buff tương tác tự động, đồng bộ trạng thái thực tế 24/7</div>
+        </div>
+      </div>
+      <div class="kawaii-hero-badges">
+        <span class="kawaii-online-pill">
+          <span class="kawaii-online-dot"></span>
+          <span>Hệ thống sẵn sàng</span>
+        </span>
+      </div>
+    </section>
+
     <div class="stats-three-grid">
       <div class="glass-panel">
-        <div style="font-size:12px;color:var(--color-moon-mist);">Trữ lượng Kho Xu Nông Trại</div>
-        <div style="font-size:24px;font-weight:700;color:#28754e;margin-top:6px;">${formatNum(coinQty)} Xu</div>
-        <div style="font-size:12px;color:var(--color-fog-veil);margin-top:4px;">Kho trái cây: ${formatNum(totalFruits)} trái sẵn sàng</div>
+        <div style="font-size:12px;font-weight:700;color:var(--color-moon-mist);">Trữ lượng Kho Xu Nông Trại</div>
+        <div style="font-size:23px;font-weight:800;color:#047857;margin-top:6px;">${formatNum(coinQty)} Xu</div>
+        <div style="font-size:12px;color:var(--color-fog-veil);margin-top:4px;">Kho trái cây: <strong>${formatNum(totalFruits)}</strong> trái sẵn sàng</div>
       </div>
 
       <div class="glass-panel">
-        <div style="font-size:12px;color:var(--color-moon-mist);">Đơn hàng đang chạy</div>
-        <div style="font-size:24px;font-weight:700;color:var(--color-pure-white);margin-top:6px;">${activeOrders} đơn đang bật</div>
-        <div style="font-size:12px;color:var(--color-fog-veil);margin-top:4px;">Tổng số đơn: ${state.orderStats?.total_orders ?? state.orders.length}${state.orderStats?.partial ? '+' : ''} đơn</div>
+        <div style="font-size:12px;font-weight:700;color:var(--color-moon-mist);">Đơn hàng đang chạy</div>
+        <div style="font-size:23px;font-weight:800;color:#be185d;margin-top:6px;">${activeOrders} đơn đang bật</div>
+        <div style="font-size:12px;color:var(--color-fog-veil);margin-top:4px;">Tổng số đơn: <strong>${state.orderStats?.total_orders ?? state.orders.length}${state.orderStats?.partial ? '+' : ''}</strong> đơn</div>
       </div>
 
       <div class="glass-panel">
-        <div style="font-size:12px;color:var(--color-moon-mist);">${state.user.role === 'admin' ? 'Trạng thái Quản trị Admin' : 'Số dư Ví CTV của bạn'}</div>
-        <div style="font-size:24px;font-weight:700;color:#895d0a;margin-top:6px;">
+        <div style="font-size:12px;font-weight:700;color:var(--color-moon-mist);">${state.user.role === 'admin' ? 'Trạng thái Quản trị Admin' : 'Số dư Ví CTV của bạn'}</div>
+        <div style="font-size:23px;font-weight:800;color:#b45309;margin-top:6px;">
           ${state.user.role === 'admin' ? 'Đã đồng bộ API' : formatVnd(state.user.balance)}
         </div>
         <div style="font-size:12px;color:var(--color-fog-veil);margin-top:4px;">
@@ -3350,22 +3401,24 @@ function renderDashboardOverviewHtml() {
 
     <div class="glass-panel">
       <div class="panel-title-row">
-        <span class="panel-title-text">Danh mục Chạy Đơn (Đồng bộ trạng thái thực tế)</span>
+        <span class="panel-title-text">
+          ${renderCategoryIconTile('buff_sao', 'sidebar-icon')}
+          <span>Dịch Vụ Nổi Bật (Đồng bộ trạng thái thực tế)</span>
+          ${UI_SVG.heartSolid}
+        </span>
+        <span class="badge-tag violet">Chạm chọn nhanh</span>
       </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px;">
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:14px;">
         ${catCards
           .map(
             (c) => `
           <button type="button" class="stat-subcard dashboard-category" data-dash-goto="${c.key}">
-            <span style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-              <strong style="color:var(--color-pure-white);font-size:15px;">${c.icon} ${escapeHtml(c.name)}</strong>
-              ${
-                c.dualFruit
-                  ? ''
-                  : `<span class="system-status-chip ${c.working ? 'is-working' : 'is-not-working'}" style="font-size:11px;padding:2px 8px;">
-                      ● ${c.working ? 'Hoạt động' : 'Tạm ngưng'}
-                    </span>`
-              }
+            <span class="dashboard-cat-top">
+              ${renderCategoryIconTile(c.key, 'kawaii-service-icon-lg')}
+              <span class="dashboard-cat-meta">
+                <strong style="color:#831843;font-size:15px;">${escapeHtml(c.name)}</strong>
+                <span style="font-size:11.5px;color:#db2777;font-weight:600;">${escapeHtml(c.sub)}</span>
+              </span>
             </span>
             ${
               c.dualFruit
@@ -3379,9 +3432,15 @@ function renderDashboardOverviewHtml() {
                     </span>
                   </span>
                 `
-                : ''
+                : `
+                  <span class="dashboard-dual-chips">
+                    <span class="system-status-chip ${c.working ? 'is-working' : 'is-not-working'}" style="font-size:11px;padding:2px 8px;">
+                      ● ${c.working ? 'Hoạt động' : 'Tạm ngưng'}
+                    </span>
+                  </span>
+                `
             }
-            <span style="display:flex;justify-content:flex-end;margin-top:6px;">
+            <span style="display:flex;justify-content:flex-end;margin-top:auto;padding-top:4px;">
               <span class="btn-frost" style="padding:5px 12px;font-size:11px;">Mở danh mục →</span>
             </span>
           </button>
