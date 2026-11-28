@@ -292,6 +292,19 @@ body::before {
   background: rgba(157, 167, 186, 0.45);
 }
 
+.sidebar-item.is-active .sidebar-status-dot {
+  background: #6ee7b7;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.45);
+}
+
+.sidebar-item.is-active .sidebar-status-dot.is-off {
+  background: #fecdd3;
+}
+
+.sidebar-item.is-active .sidebar-status-dot.is-loading {
+  background: rgba(255, 255, 255, 0.65);
+}
+
 /* Main Content Wrapper */
 .app-main {
   flex: 1;
@@ -1129,6 +1142,66 @@ select.input-box {
 
 .order-mode-options {
   align-items: stretch;
+}
+
+.order-mode-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.order-mode-tab.is-off {
+  opacity: 0.72;
+}
+
+.fruit-dual-stats-coin {
+  font-size: 13px;
+  color: var(--color-moon-mist);
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.fruit-dual-stats-coin strong {
+  color: #895d0a;
+  font-size: 14px;
+}
+
+.fruit-notes-card {
+  padding: 14px 18px;
+  border-left: 3px solid #d97706;
+}
+
+.fruit-notes-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #9a5b08;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  margin-bottom: 8px;
+}
+
+.fruit-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--color-moon-mist);
+  line-height: 1.75;
+}
+
+.dashboard-dual-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
 }
 
 .fruit-order-fields, .weather-add-fields, .customer-search-fields {

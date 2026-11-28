@@ -930,20 +930,22 @@ const CATEGORY_METADATA = {
   },
   fruit_coin: {
     key: 'fruit_coin',
-    name: 'Đơn Trái cây & Xu nông trại',
-    menuLabel: 'Trái cây',
-    unit: 'trái / xu',
+    name: 'Đơn Trái cây (Gửi xu)',
+    menuLabel: 'Gửi xu',
+    unit: 'xu',
     apiOrderPath: '/api/fruit-coin-orders',
-    settingKey: 'is_send_fruitorder',
+    settingKey: 'is_send_fruitorder_coin',
+    fallbackSettingKey: 'is_send_fruitorder',
     rateKey: 'fruit_order',
   },
   fruit_by_fruit: {
     key: 'fruit_by_fruit',
-    name: 'Đơn Trái cây & Đột biến',
-    menuLabel: 'Trái cây',
+    name: 'Đơn Trái cây (Gửi trái cây)',
+    menuLabel: 'Gửi trái cây',
     unit: 'trái',
     apiOrderPath: '/api/fruit-coin-orders',
-    settingKey: 'is_send_fruitorder',
+    settingKey: 'is_send_fruitorder_fruit',
+    fallbackSettingKey: 'is_send_fruitorder',
     rateKey: 'fruit_order',
   },
 };
@@ -1926,7 +1928,38 @@ function getCurrentMondayStr() {
 }
 
 const SETTINGS_KEYS_PATH =
-  '/api/settings?keys=is_send_task,is_send_fruitorder,is_send_farmgiftorder,is_send_mailgiftorder,is_send_guestbookorder,is_send_bufftimorder,is_send_buffluotxemorder,is_send_buffsaoorder,is_send_weatherbufforder,min_coin_per_fruit,max_coin_for_fruit_order,max_fruits_per_customer_per_day,is_buff_sao_custom_quantity,is_buff_tim_custom_quantity';
+  '/api/settings?keys=is_send_task,is_send_fruitorder,is_send_fruitorder_coin,is_send_fruitorder_fruit,is_send_farmgiftorder,is_send_mailgiftorder,is_send_guestbookorder,is_send_bufftimorder,is_send_buffluotxemorder,is_send_buffsaoorder,is_send_weatherbufforder,min_coin_per_fruit,max_coin_for_fruit_order,max_fruits_per_customer_per_day,is_buff_sao_custom_quantity,is_buff_tim_custom_quantity';
+
+function resolveSettingFlag(hnSettings, key, fallbackKey = null) {
+  if (hnSettings && Object.prototype.hasOwnProperty.call(hnSettings, key) && hnSettings[key] !== undefined) {
+    return enabled(hnSettings[key]);
+  }
+  if (fallbackKey && hnSettings && Object.prototype.hasOwnProperty.call(hnSettings, fallbackKey) && hnSettings[fallbackKey] !== undefined) {
+    return enabled(hnSettings[fallbackKey]);
+  }
+  return false;
+}
+
+function computeSystemStatus(hnSettings) {
+  const isSendTask = enabled(hnSettings?.is_send_task);
+  const weatherAllowed = hnSettings?.is_send_weatherbufforder === undefined
+    ? true
+    : enabled(hnSettings.is_send_weatherbufforder);
+  const fruitCoinActive = isSendTask && resolveSettingFlag(hnSettings, 'is_send_fruitorder_coin', 'is_send_fruitorder');
+  const fruitByFruitActive = isSendTask && resolveSettingFlag(hnSettings, 'is_send_fruitorder_fruit', 'is_send_fruitorder');
+  return {
+    farm_gift: isSendTask && enabled(hnSettings?.is_send_farmgiftorder),
+    mail_gift: isSendTask && enabled(hnSettings?.is_send_mailgiftorder),
+    guestbook: isSendTask && enabled(hnSettings?.is_send_guestbookorder),
+    buff_tim: isSendTask && enabled(hnSettings?.is_send_bufftimorder),
+    buff_luot_xem: isSendTask && enabled(hnSettings?.is_send_buffluotxemorder),
+    buff_sao: isSendTask && enabled(hnSettings?.is_send_buffsaoorder),
+    weather_buff: isSendTask && weatherAllowed,
+    fruit_coin: fruitCoinActive,
+    fruit_by_fruit: fruitByFruitActive,
+    fruit_any: fruitCoinActive || fruitByFruitActive,
+  };
+}
 
 const VALID_CATALOG_SCOPES = new Set([
   'fruit_coin',
@@ -2305,23 +2338,8 @@ app.get('/api/catalog', requireAuth, async (req, res) => {
       ? raw.fruitStockMeta.coin_tiers
       : [];
 
-    // System status per category (exact match with HoanNguyen's OrderSystemStatusChip!)
-    // Weather Buff on HoanNguyen has no per-category setting key — it depends solely on is_send_task.
-    const isSendTask = enabled(raw.hnSettings?.is_send_task);
-    const weatherAllowed = raw.hnSettings?.is_send_weatherbufforder === undefined
-      ? true
-      : enabled(raw.hnSettings.is_send_weatherbufforder);
-    const systemStatus = {
-      farm_gift: isSendTask && enabled(raw.hnSettings?.is_send_farmgiftorder),
-      mail_gift: isSendTask && enabled(raw.hnSettings?.is_send_mailgiftorder),
-      guestbook: isSendTask && enabled(raw.hnSettings?.is_send_guestbookorder),
-      buff_tim: isSendTask && enabled(raw.hnSettings?.is_send_bufftimorder),
-      buff_luot_xem: isSendTask && enabled(raw.hnSettings?.is_send_buffluotxemorder),
-      buff_sao: isSendTask && enabled(raw.hnSettings?.is_send_buffsaoorder),
-      weather_buff: isSendTask && weatherAllowed,
-      fruit_coin: isSendTask && enabled(raw.hnSettings?.is_send_fruitorder),
-      fruit_by_fruit: isSendTask && enabled(raw.hnSettings?.is_send_fruitorder),
-    };
+    // System status per category (exact match with HoanNguyen's OrderSystemStatusChip, including separate coin/fruit flags)
+    const systemStatus = computeSystemStatus(raw.hnSettings);
 
     const want = (k) => (!scope || scope === k || (scope === 'fruit_all' && (k === 'fruit_coin' || k === 'fruit_by_fruit'))) && !(isAdmin && req.query.pricingTab === 'packages' && k === 'fruit_by_fruit');
     const catalog = {};
@@ -2497,9 +2515,9 @@ app.get('/api/catalog', requireAuth, async (req, res) => {
       systemStatus,
       processingRates: !scope || scope.endsWith('summary') ? raw.processingRates : undefined,
       hnSettings: {
-        min_coin_per_fruit: raw.hnSettings?.min_coin_per_fruit ?? 400000,
-        max_coin_for_fruit_order: raw.hnSettings?.max_coin_for_fruit_order ?? 600000,
-        max_fruits_per_customer_per_day: raw.hnSettings?.max_fruits_per_customer_per_day ?? 30,
+        min_coin_per_fruit: Number(raw.hnSettings?.min_coin_per_fruit ?? 400000),
+        max_coin_for_fruit_order: Number(raw.hnSettings?.max_coin_for_fruit_order ?? 600000),
+        max_fruits_per_customer_per_day: Number(raw.hnSettings?.max_fruits_per_customer_per_day ?? 30),
       },
       weeklyLimit: isAdmin && (!scope || scope === 'admin_summary') ? raw.weeklyLimit : undefined,
       coinStock: (!scope || scope === 'fruit_coin' || scope === 'fruit_by_fruit' || scope === 'fruit_all')
@@ -3155,16 +3173,12 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
     }
     const rawCatalog = await fetchScopedCatalogFromHoanNguyen(category, { force: true, timeoutMs: 5500 });
 
-    // Check if the category is currently active on HoanNguyen
-    const isSendTask = enabled(rawCatalog.hnSettings?.is_send_task);
-    const settingKey = CATEGORY_METADATA[category]?.settingKey;
-    const weatherAllowed = rawCatalog.hnSettings?.is_send_weatherbufforder === undefined
-      ? true
-      : enabled(rawCatalog.hnSettings.is_send_weatherbufforder);
-    if ((settingKey && (!isSendTask || !enabled(rawCatalog.hnSettings?.[settingKey]))) ||
-        (isWeatherBuff && (!isSendTask || !weatherAllowed))) {
+    // Check if the exact category (including separate fruit_coin vs fruit_by_fruit flags) is currently active on HoanNguyen
+    const sysStatus = computeSystemStatus(rawCatalog.hnSettings);
+    if (!sysStatus[category]) {
       return res.status(400).json({
         success: false,
+        code: 'CATEGORY_INACTIVE',
         message: `Danh mục "${CATEGORY_METADATA[category]?.menuLabel || category}" hiện đang tạm ngưng hoạt động trên hệ thống máy chủ. Vui lòng quay lại sau!`,
       });
     }
@@ -3868,9 +3882,12 @@ app.get('/api/orders', requireAuth, async (req, res) => {
         if (cat === 'fruit_coin') {
           summary = `Gói ${Number(rem.total_cnt || 0).toLocaleString('vi-VN')} Xu`;
         } else if (cat === 'fruit_by_fruit') {
+          const mutNames = Array.isArray(rem.mutation_list) && rem.mutation_list.length > 0
+            ? rem.mutation_list.map((m) => FRUIT_MUTATIONS[Number(m)]?.name || m).join(', ')
+            : '';
           summary = `${Number(rem.total_cnt || 0).toLocaleString('vi-VN')} trái ${
             rem.fruit_item?.item?.name || ''
-          }`;
+          }${mutNames ? ` [${mutNames}]` : ''}`.trim();
         } else if (cat === 'buff_tim') {
           summary = `Buff ${Number(rem.total_cnt || 0).toLocaleString('vi-VN')} Tim`;
         } else if (cat === 'buff_sao') {
@@ -3948,8 +3965,34 @@ app.get('/api/orders', requireAuth, async (req, res) => {
       completed_units: results.reduce((sum,o) => sum + Number(o.completedCnt || 0), 0),
       active_units: 0, inactive_units: 0, partial: isAdmin && remote.more,
     } : undefined;
-    if (paged) for (const o of results) {
-      if (o.status !== 'completed') orderStats[o.isActive ? 'active_units' : 'inactive_units'] += Math.max(0, o.totalCnt - o.completedCnt);
+    if (paged) {
+      if (categoryFilter === 'fruit_all') {
+        orderStats.total_fruit_units = 0;
+        orderStats.completed_fruit_units = 0;
+        orderStats.active_fruit_units = 0;
+        orderStats.inactive_fruit_units = 0;
+        orderStats.total_coin_units = 0;
+        orderStats.completed_coin_units = 0;
+        orderStats.active_coin_units = 0;
+        orderStats.inactive_coin_units = 0;
+      }
+      for (const o of results) {
+        const tot = Number(o.totalCnt || 0);
+        const comp = Number(o.completedCnt || 0);
+        const rem = o.status !== 'completed' ? Math.max(0, tot - comp) : 0;
+        if (o.status !== 'completed') orderStats[o.isActive ? 'active_units' : 'inactive_units'] += rem;
+        if (categoryFilter === 'fruit_all') {
+          if (o.category === 'fruit_coin') {
+            orderStats.total_coin_units += tot;
+            orderStats.completed_coin_units += comp;
+            if (o.status !== 'completed') orderStats[o.isActive ? 'active_coin_units' : 'inactive_coin_units'] += rem;
+          } else if (o.category === 'fruit_by_fruit') {
+            orderStats.total_fruit_units += tot;
+            orderStats.completed_fruit_units += comp;
+            if (o.status !== 'completed') orderStats[o.isActive ? 'active_fruit_units' : 'inactive_fruit_units'] += rem;
+          }
+        }
+      }
     }
     const q = String(req.query.q || '').trim().toLowerCase();
     const matches = paged ? results.filter(o =>

@@ -2084,3 +2084,261 @@ test('admin overview and client pagination render accurate counts and history we
   assert.match(ctvHtml, /15 CTV/);
   assert.match(ctvHtml, /Xem thêm \(10\/15\)/);
 });
+
+test('split fruit/coin flags enforce source order availability for both Admin and CTV and track dual fruit/coin stats', async t => {
+  let coinFlag = false;
+  let fruitFlag = true;
+  let taskFlag = true;
+  const createdPayloads = [];
+  const requestedSettingsKeys = [];
+  const baseSource = financeSource();
+
+  const server = await startTestServer(t, async (url, options = {}) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname === '/api/settings') {
+      const keys = (searchParams.get('keys') || '').split(',').filter(Boolean);
+      requestedSettingsKeys.push(...keys);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            is_send_task: taskFlag,
+            is_send_fruitorder: coinFlag || fruitFlag,
+            is_send_fruitorder_coin: coinFlag,
+            is_send_fruitorder_fruit: fruitFlag,
+            min_coin_per_fruit: 400000,
+            max_coin_for_fruit_order: 600000,
+            max_fruits_per_customer_per_day: 30,
+          },
+        }),
+      };
+    }
+    if (pathname === '/api/fruit-coin-orders' && options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      createdPayloads.push(body);
+      const id = 700 + createdPayloads.length;
+      const totalPrice = body.type === 'by_fruit' ? 1300 : 10000;
+      const totalCnt = body.type === 'by_fruit' ? body.total_cnt : 1000;
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { id, type: body.type, total_price: totalPrice, total_cnt: totalCnt, status: 'pending', is_active: true } }) };
+    }
+    if (pathname === '/api/fruit-coin-orders') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: { data: [], total: 0, last_page: 1 },
+          summary: {
+            total_orders: 97,
+            completed_orders: 4,
+            active_orders: 72,
+            inactive_orders: 21,
+            total_fruit_units: 2237,
+            completed_fruit_units: 1029,
+            active_fruit_units: 1137,
+            inactive_fruit_units: 71,
+            total_coin_units: 5540000000,
+            completed_coin_units: 2503637177,
+            active_coin_units: 2680123396,
+            inactive_coin_units: 356665289,
+          },
+        }),
+      };
+    }
+    return baseSource(url, options);
+  });
+
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+  const { token: seller } = await prepareBuyer(server);
+
+  // 1. Catalog requests explicit split keys and reflects coin=false, fruit=true for both Admin and CTV
+  for (const auth of [admin, seller]) {
+    const cat = (await server.request('/api/catalog?refresh=1&scope=fruit_all', 'GET', auth)).body;
+    assert.equal(cat.success, true);
+    assert.equal(cat.systemStatus.fruit_coin, false);
+    assert.equal(cat.systemStatus.fruit_by_fruit, true);
+    assert.equal(cat.systemStatus.fruit_any, true);
+    assert.equal(cat.hnSettings.min_coin_per_fruit, 400000);
+    assert.equal(cat.hnSettings.max_coin_for_fruit_order, 600000);
+    assert.equal(cat.hnSettings.max_fruits_per_customer_per_day, 30);
+  }
+  assert.ok(requestedSettingsKeys.includes('is_send_fruitorder_coin'));
+  assert.ok(requestedSettingsKeys.includes('is_send_fruitorder_fruit'));
+
+  // 2. While coin=false & fruit=true: coin order is blocked for BOTH CTV & Admin without debiting or hitting upstream!
+  for (const auth of [seller, admin]) {
+    const blockedCoin = await server.request('/api/orders/place', 'POST', auth, {
+      category: 'fruit_coin',
+      customer_id: 101,
+      game_profile_id: null,
+      coin_price_package_id: 8,
+      min_coin_filter: 400000,
+      expected_price: 15000,
+      idempotency_key: crypto.randomUUID(),
+    });
+    assert.equal(blockedCoin.status, 400);
+    assert.equal(blockedCoin.body.code, 'CATEGORY_INACTIVE');
+  }
+  assert.equal(createdPayloads.length, 0);
+  assert.equal(server.db.users.find(u => u.id === 'seller').balance, 50000);
+
+  // 3. While fruit=true: fruit_by_fruit order succeeds for BOTH CTV and Admin!
+  const ctvFruit = await server.request('/api/orders/place', 'POST', seller, {
+    category: 'fruit_by_fruit',
+    customer_id: 101,
+    game_profile_id: null,
+    fruit_item_id: 1,
+    total_cnt: 10,
+    mutation_list: [],
+    expected_price: 1700,
+    idempotency_key: crypto.randomUUID(),
+  });
+  assert.equal(ctvFruit.status, 200);
+  assert.equal(ctvFruit.body.success, true);
+  assert.equal(ctvFruit.body.userBalance, 48300);
+
+  const adminFruit = await server.request('/api/orders/place', 'POST', admin, {
+    category: 'fruit_by_fruit',
+    customer_id: 101,
+    game_profile_id: null,
+    fruit_item_id: 1,
+    total_cnt: 10,
+    mutation_list: [],
+    expected_price: 1700,
+    idempotency_key: crypto.randomUUID(),
+  });
+  assert.equal(adminFruit.status, 200);
+  assert.equal(createdPayloads.length, 2);
+  assert.equal(createdPayloads[0].type, 'by_fruit');
+
+  // 4. Flip flags (coin=true, fruit=false): fruit_by_fruit is blocked while fruit_coin succeeds!
+  coinFlag = true;
+  fruitFlag = false;
+  const blockedFruit = await server.request('/api/orders/place', 'POST', seller, {
+    category: 'fruit_by_fruit',
+    customer_id: 101,
+    game_profile_id: null,
+    fruit_item_id: 1,
+    total_cnt: 10,
+    mutation_list: [],
+    expected_price: 1700,
+    idempotency_key: crypto.randomUUID(),
+  });
+  assert.equal(blockedFruit.status, 400);
+  assert.equal(blockedFruit.body.code, 'CATEGORY_INACTIVE');
+
+  const allowedCoin = await server.request('/api/orders/place', 'POST', seller, {
+    category: 'fruit_coin',
+    customer_id: 101,
+    game_profile_id: null,
+    coin_price_package_id: 8,
+    min_coin_filter: 400000,
+    expected_price: 15000,
+    idempotency_key: crypto.randomUUID(),
+  });
+  assert.equal(allowedCoin.status, 200);
+  assert.equal(allowedCoin.body.userBalance, 33300);
+
+  // 5. GET /api/orders?paged=1&category=fruit_all separates fruit and coin stats for CTV and passes remoteSummaries for Admin
+  const ctvOrders = (await server.request('/api/orders?paged=1&category=fruit_all', 'GET', seller)).body;
+  assert.equal(ctvOrders.orderStats.total_fruit_units, 10);
+  assert.equal(ctvOrders.orderStats.active_fruit_units, 10);
+  assert.equal(ctvOrders.orderStats.total_coin_units, 1000);
+  assert.equal(ctvOrders.orderStats.active_coin_units, 1000);
+  const admOrders = (await server.request('/api/orders?paged=1&category=fruit_all', 'GET', admin)).body;
+  assert.equal(admOrders.remoteSummaries.fruit_coin.total_fruit_units, 2237);
+  assert.equal(admOrders.remoteSummaries.fruit_coin.total_coin_units, 5540000000);
+
+  // 6. Global is_send_task=false blocks both
+  taskFlag = false;
+  const blockedAll = await server.request('/api/orders/place', 'POST', seller, {
+    category: 'fruit_coin',
+    customer_id: 101,
+    game_profile_id: null,
+    coin_price_package_id: 8,
+    min_coin_filter: 400000,
+    expected_price: 15000,
+    idempotency_key: crypto.randomUUID(),
+  });
+  assert.equal(blockedAll.status, 400);
+  assert.equal(blockedAll.body.code, 'CATEGORY_INACTIVE');
+});
+
+test('fruit client UI renders dual coin/fruit status chips, sidebar dot, notes, and auto-selects active order tab for Admin and CTV', async () => {
+  for (const role of ['admin', 'ctv']) {
+    const { context, state, element } = createClient();
+    state.user = { role, balance: 50000, name: role === 'admin' ? 'Admin' : 'CTV' };
+    const dotClasses = new Map();
+    const dotEl = element('dot_fruit_coin');
+    dotEl.classList = {
+      remove(c) { dotClasses.delete(c); },
+      toggle(c, force) { if (force) dotClasses.add(c); else dotClasses.delete(c); },
+    };
+
+    const catalogPayload = {
+      syncedAt: '2026-11-28T17:00:00Z',
+      systemStatus: { fruit_coin: false, fruit_by_fruit: true, fruit_any: true, buff_tim: true },
+      hnSettings: { min_coin_per_fruit: 400000, max_coin_for_fruit_order: 600000, max_fruits_per_customer_per_day: 30 },
+      processingRates: { fruit_order: { assigned_rate: 4.6, completed_rate: 1.2, cooldown_second: 180 } },
+      coinTiers: [{ min_coin: 400000, markup_percent: 0, quantity: 1000000, is_default: true }],
+      catalog: {
+        fruit_coin: [],
+        fruit_by_fruit: [{ id: 1, name: 'Nhân sâm', unit_price: 170, stock_quantity: 50, mutation_prices: [{ mutation_key: 1, mutation_name: 'Ánh vàng', mutation_color: '#fac42d', unit_price: 1040 }] }],
+      },
+    };
+    state.catalogData = catalogPayload;
+    if (role === 'admin') {
+      state.remoteSummaries = {
+        fruit_coin: {
+          total_orders: 97, completed_orders: 4, active_orders: 72, inactive_orders: 21,
+          total_fruit_units: 2237, completed_fruit_units: 1029, active_fruit_units: 1137, inactive_fruit_units: 71,
+          total_coin_units: 5540000000, completed_coin_units: 2503637177, active_coin_units: 2680123396, inactive_coin_units: 356665289,
+        },
+      };
+    }
+
+    context.applyCatalogSideEffects(catalogPayload);
+    assert.equal(dotClasses.has('is-off'), false);
+    assert.match(dotEl.title, /Gửi xu: Không hoạt động/);
+    assert.match(dotEl.title, /Gửi trái cây: Đang hoạt động/);
+
+    const pageHtml = context.renderOrderCategoryPageHtml('fruit_coin');
+    assert.match(pageHtml, /Gửi xu · Không hoạt động/);
+    assert.match(pageHtml, /Gửi trái cây · Đang hoạt động/);
+    assert.match(pageHtml, /Đơn xu không gửi Sâm/);
+    assert.match(pageHtml, /400k/);
+    assert.match(pageHtml, /600k/);
+    assert.match(pageHtml, /30/);
+    assert.doesNotMatch(pageHtml, /btnViewCategoryPrices/);
+    if (role === 'admin') {
+      assert.match(pageHtml, /5B540M/);
+      assert.match(pageHtml, /1\.029|1,029/);
+    }
+
+    const dashHtml = context.renderDashboardOverviewHtml();
+    assert.match(dashHtml, /Gửi xu: Tạm ngưng/);
+    assert.match(dashHtml, /Gửi trái cây: Hoạt động/);
+
+    // Opening create order modal auto-picks fruit_by_fruit when coin is OFF and fruit is ON
+    context.loadCatalog = async () => true;
+    context.triggerModalFruitPreview = () => {};
+    Object.assign(element('appModalBody'), { querySelectorAll: () => [], querySelector: () => null });
+    await context.openCreateOrderModal('fruit_coin');
+    assert.equal(state.modalOrder.fruitOrderType, 'by_fruit');
+    assert.equal(state.modalOrder.category, 'fruit_by_fruit');
+    assert.match(element('appModalBody').innerHTML, /id="btnModalSaveOrder"\s*>/);
+
+    // Switching to specify mode with 0 mutations disables submit
+    state.modalOrder.fruit_variant_mode = 'specify';
+    state.modalOrder.fruit_mutation_list = [];
+    context.renderCreateOrderModalBody();
+    assert.match(element('appModalBody').innerHTML, /id="btnModalSaveOrder"[^>]*disabled/);
+
+    // Switching to inactive by_coin mode shows warning and disables submit
+    state.modalOrder.fruitOrderType = 'by_coin';
+    state.modalOrder.category = 'fruit_coin';
+    context.renderCreateOrderModalBody();
+    assert.match(element('appModalBody').innerHTML, /Gửi xu nông trại/);
+    assert.match(element('appModalBody').innerHTML, /id="btnModalSaveOrder"[^>]*disabled/);
+  }
+});

@@ -92,7 +92,8 @@ const VIEW_TITLES = {
   buff_luot_xem: 'Đơn tăng lượt xem hồ sơ',
   buff_sao: 'Đơn Buff Sao',
   weather_buff: 'Đơn Buff Thời Tiết',
-  fruit_coin: 'Đơn Trái cây & Xu nông trại',
+  fruit_coin: 'Đơn trái cây',
+  fruit_by_fruit: 'Đơn gửi trái cây',
   weekly_settlements: 'Đối soát tuần & Lịch sử số dư',
   order_history: 'Lịch sử đơn hàng',
   identity_tools: 'Trích xuất ID Game / Tên nhân vật',
@@ -135,6 +136,25 @@ function formatCompactVnd(amount) {
   if (n >= 1e6) return `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
   if (n >= 1e3) return `${(n / 1e3).toFixed(1).replace(/\.0$/, '')}k`;
   return `${n}đ`;
+}
+
+function formatCompactCoin(amount) {
+  const n = Number(amount || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1e9) {
+    const b = Math.floor(n / 1e9);
+    const m = Math.floor((n % 1e9) / 1e6);
+    return m > 0 ? `${b}B${m}M` : `${b}B`;
+  }
+  if (n >= 1e6) {
+    const m = Math.floor(n / 1e6);
+    const k = Math.floor((n % 1e6) / 1e3);
+    return k > 0 ? `${m}M${k}k` : `${m}M`;
+  }
+  if (n >= 1e3) {
+    return `${Math.round(n / 1e3)}k`;
+  }
+  return formatNum(n);
 }
 
 function formatNum(num) {
@@ -586,7 +606,14 @@ function applyCatalogSideEffects(r) {
   updateDot('dot_buff_luot_xem', st.buff_luot_xem);
   updateDot('dot_buff_sao', st.buff_sao);
   updateDot('dot_weather_buff', st.weather_buff);
-  updateDot('dot_fruit_coin', st.fruit_coin);
+  const fruitCoinOn = Boolean(st.fruit_coin);
+  const fruitByFruitOn = Boolean(st.fruit_by_fruit);
+  const fruitAnyOn = Boolean(st.fruit_any ?? (fruitCoinOn || fruitByFruitOn));
+  updateDot('dot_fruit_coin', fruitAnyOn);
+  const fruitDotEl = document.getElementById('dot_fruit_coin');
+  if (fruitDotEl) {
+    fruitDotEl.title = `Gửi xu: ${fruitCoinOn ? 'Đang hoạt động' : 'Không hoạt động'} · Gửi trái cây: ${fruitByFruitOn ? 'Đang hoạt động' : 'Không hoạt động'}`;
+  }
 
   updateShellAuthUI();
 }
@@ -674,8 +701,16 @@ async function loadCatalog(forceRefresh = false, scope = '', timeoutMs = 6500, o
     state.catalogData = merged;
     state.catalogWarning = '';
     if (!state.lastScopeSyncAt) state.lastScopeSyncAt = {};
-    if (scope) state.lastScopeSyncAt[scope] = Date.now();
-    else state.lastScopeSyncAt.all = Date.now();
+    const syncedNow = Date.now();
+    if (scope) {
+      state.lastScopeSyncAt[scope] = syncedNow;
+      if (scope === 'fruit_all') {
+        state.lastScopeSyncAt.fruit_coin = syncedNow;
+        state.lastScopeSyncAt.fruit_by_fruit = syncedNow;
+      }
+    } else {
+      state.lastScopeSyncAt.all = syncedNow;
+    }
 
     applyCatalogSideEffects(merged);
     return changed;
@@ -934,9 +969,71 @@ function renderOrderCategoryPageHtml(catKey) {
     buff_luot_xem: 'lượt xem',
     buff_sao: 'sao',
     weather_buff: 'lần',
-    fruit_coin: 'trái / xu',
+    fruit_coin: 'trái',
   };
   const unitName = unitLabelMap[catKey] || 'đơn vị';
+
+  const isFruitPage = catKey === 'fruit_coin';
+  const isFruitCoinWorking = Boolean(r?.systemStatus?.fruit_coin);
+  const isFruitByFruitWorking = Boolean(r?.systemStatus?.fruit_by_fruit);
+
+  const renderStatusChip = (working, labelPrefix = '') => {
+    const prefix = labelPrefix ? `${escapeHtml(labelPrefix)} · ` : '';
+    const statusText = state.catalogWarning
+      ? 'Chưa đồng bộ'
+      : !r
+      ? 'Đang kiểm tra...'
+      : working
+      ? 'Đang hoạt động'
+      : 'Không hoạt động';
+    return `
+      <span class="system-status-chip ${!r ? '' : working ? 'is-working' : 'is-not-working'}">
+        ● ${prefix}${statusText}
+      </span>
+    `;
+  };
+
+  const statusChipsHtml = isFruitPage
+    ? `${renderStatusChip(isFruitCoinWorking, 'Gửi xu')}${renderStatusChip(isFruitByFruitWorking, 'Gửi trái cây')}`
+    : renderStatusChip(isWorking);
+
+  // Separate fruit vs coin telemetry on fruit_coin page (matching source FruitCoinOrderStatsPanel)
+  const fruitOnlyOrders = isFruitPage ? catOrders.filter((o) => o.category === 'fruit_by_fruit') : [];
+  const coinOnlyOrders = isFruitPage ? catOrders.filter((o) => o.category === 'fruit_coin') : [];
+  const totalFruitUnits = remSum?.total_fruit_units != null
+    ? Number(remSum.total_fruit_units)
+    : fruitOnlyOrders.reduce((s, o) => s + Number(o.totalCnt || 0), 0);
+  const completedFruitUnits = remSum?.completed_fruit_units != null
+    ? Number(remSum.completed_fruit_units)
+    : fruitOnlyOrders.reduce((s, o) => s + Number(o.completedCnt || 0), 0);
+  const activeFruitUnits = remSum?.active_fruit_units != null
+    ? Number(remSum.active_fruit_units)
+    : fruitOnlyOrders
+        .filter((o) => o.status !== 'completed' && o.isActive)
+        .reduce((s, o) => s + Math.max(0, Number(o.totalCnt || 0) - Number(o.completedCnt || 0)), 0);
+  const inactiveFruitUnits = remSum?.inactive_fruit_units != null
+    ? Number(remSum.inactive_fruit_units)
+    : fruitOnlyOrders
+        .filter((o) => o.status !== 'completed' && !o.isActive)
+        .reduce((s, o) => s + Math.max(0, Number(o.totalCnt || 0) - Number(o.completedCnt || 0)), 0);
+
+  const totalCoinUnits = remSum?.total_coin_units != null
+    ? Number(remSum.total_coin_units)
+    : coinOnlyOrders.reduce((s, o) => s + Number(o.totalCnt || 0), 0);
+  const completedCoinUnits = remSum?.completed_coin_units != null
+    ? Number(remSum.completed_coin_units)
+    : coinOnlyOrders.reduce((s, o) => s + Number(o.completedCnt || 0), 0);
+  const activeCoinUnits = remSum?.active_coin_units != null
+    ? Number(remSum.active_coin_units)
+    : coinOnlyOrders
+        .filter((o) => o.status !== 'completed' && o.isActive)
+        .reduce((s, o) => s + Math.max(0, Number(o.totalCnt || 0) - Number(o.completedCnt || 0)), 0);
+  const inactiveCoinUnits = remSum?.inactive_coin_units != null
+    ? Number(remSum.inactive_coin_units)
+    : coinOnlyOrders
+        .filter((o) => o.status !== 'completed' && !o.isActive)
+        .reduce((s, o) => s + Math.max(0, Number(o.totalCnt || 0) - Number(o.completedCnt || 0)), 0);
+  const hasCoinTotals = totalCoinUnits > 0 || completedCoinUnits > 0 || activeCoinUnits > 0 || inactiveCoinUnits > 0;
 
   // Apply search/status filters
   const filteredOrders = catOrders.filter((o) => {
@@ -961,7 +1058,7 @@ function renderOrderCategoryPageHtml(catKey) {
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
         <button type="button" class="btn-frost" id="btnViewFruitWarehouse">📦 Xem kho trái cây</button>
         <button type="button" class="btn-frost" id="btnViewCoinWarehouse">🪙 Xem kho xu</button>
-        <button type="button" class="btn-frost" id="btnViewCategoryPrices">🏷️ Xem bảng giá gói xu</button>
+        ${isFruitCoinWorking ? `<button type="button" class="btn-frost" id="btnViewCategoryPrices">🏷️ Xem bảng giá gói xu</button>` : ''}
       </div>
     `;
   } else if (Object.hasOwn(STANDARD_PACKAGE_UNITS, catKey) || catKey === 'mail_gift' || catKey === 'farm_gift') {
@@ -972,15 +1069,18 @@ function renderOrderCategoryPageHtml(catKey) {
     `;
   }
 
+  const hnCfg = r?.hnSettings || {};
+  const minCoinPerFruit = Number(hnCfg.min_coin_per_fruit ?? 400000);
+  const maxCoinForFruit = Number(hnCfg.max_coin_for_fruit_order ?? 600000);
+  const maxFruitsPerDay = Number(hnCfg.max_fruits_per_customer_per_day ?? 30);
+
   return `
     ${[state.catalogWarning, state.ordersWarning].filter(Boolean).map(msg => `<p role="status" class="tool-warning">${escapeHtml(msg)}</p>`).join('')}
     <div class="glass-panel">
       <div class="panel-title-row">
         <div class="panel-title-left">
           <span class="panel-title-text">${escapeHtml(VIEW_TITLES[catKey])}</span>
-          <span class="system-status-chip ${!r ? '' : isWorking ? 'is-working' : 'is-not-working'}">
-            ● ${state.catalogWarning ? 'Chưa đồng bộ' : !r ? 'Đang kiểm tra...' : isWorking ? 'Đang hoạt động' : 'Không hoạt động'}
-          </span>
+          ${statusChipsHtml}
           ${syncedTimeText ? `<span style="font-size:11px;color:var(--color-fog-veil);">Đồng bộ: ${escapeHtml(syncedTimeText)}</span>` : ''}
         </div>
         <button type="button" class="btn-frost" id="btnRefreshCatPage" style="font-size:12px;">
@@ -1009,19 +1109,57 @@ function renderOrderCategoryPageHtml(catKey) {
 
         <div class="stat-subcard">
           <div class="stat-subcard-head">
-            <div class="stat-icon-box amber">🎁</div>
-            <span>Tiến độ ${escapeHtml(unitName)}</span>
+            <div class="stat-icon-box amber">${isFruitPage ? '🍎' : '🎁'}</div>
+            <span>${isFruitPage ? 'Đơn trái cây' : `Tiến độ ${escapeHtml(unitName)}`}</span>
           </div>
-          <div class="stat-main-metric">
-            <span>Đã gửi thành công:</span>
-            <strong>${formatNum(completedUnits)}</strong>
-            <span>/ ${formatNum(totalUnits)}</span>
-          </div>
-          <hr class="stat-divider" />
-          <div class="stat-meta-row">
-            <span><span style="color:#28754e;">↗ Đang chạy</span> <strong>${formatNum(activeRemainingUnits)}</strong></span>
-            <span><span style="color:#a8304c;">⏹ Tạm dừng</span> <strong>${formatNum(pausedRemainingUnits)}</strong></span>
-          </div>
+          ${
+            isFruitPage
+              ? `
+                <div class="stat-main-metric">
+                  <span>Đã gửi thành công:</span>
+                  <strong>${formatNum(completedFruitUnits)}</strong>
+                  <span>/ ${formatNum(totalFruitUnits)} trái cây</span>
+                </div>
+                ${
+                  hasCoinTotals
+                    ? `
+                      <div class="fruit-dual-stats-coin">
+                        <span>🪙</span>
+                        <strong>${formatNum(completedCoinUnits)}</strong>
+                        <span>/ ${formatCompactCoin(totalCoinUnits)} xu</span>
+                      </div>
+                    `
+                    : ''
+                }
+                <hr class="stat-divider" />
+                <div class="stat-meta-row">
+                  <span><span style="color:#28754e;">↗ Đang chạy</span> <strong>${formatNum(activeFruitUnits)} trái</strong></span>
+                  <span><span style="color:#a8304c;">⏹ Tạm dừng</span> <strong>${formatNum(inactiveFruitUnits)} trái</strong></span>
+                </div>
+                ${
+                  activeCoinUnits > 0 || inactiveCoinUnits > 0
+                    ? `
+                      <div class="stat-meta-row">
+                        <span><span style="color:#28754e;">↗ Đang chạy</span> <strong>${formatNum(activeCoinUnits)} xu</strong></span>
+                        <span><span style="color:#a8304c;">⏹ Tạm dừng</span> <strong>${formatNum(inactiveCoinUnits)} xu</strong></span>
+                      </div>
+                    `
+                    : ''
+                }
+              `
+              : `
+                <div class="stat-main-metric">
+                  <span>Đã gửi thành công:</span>
+                  <strong>${formatNum(completedUnits)}</strong>
+                  <span>/ ${formatNum(totalUnits)}</span>
+                </div>
+                <hr class="stat-divider" />
+                <div class="stat-meta-row">
+                  <span><span style="color:#28754e;">↗ Đang chạy</span> <strong>${formatNum(activeRemainingUnits)}</strong></span>
+                  <span><span style="color:#a8304c;">⏹ Tạm dừng</span> <strong>${formatNum(pausedRemainingUnits)}</strong></span>
+                </div>
+              `
+          }
         </div>
 
         <div class="stat-subcard">
@@ -1048,7 +1186,21 @@ function renderOrderCategoryPageHtml(catKey) {
     </div>
 
     ${
-      catKey === 'weather_buff'
+      isFruitPage
+        ? `
+      <div class="glass-panel fruit-notes-card">
+        <div class="fruit-notes-badge">Lưu ý:</div>
+        <ul class="fruit-notes-list">
+          <li>Đơn xu không gửi Sâm.</li>
+          <li>Hệ thống chỉ chọn trái từ <strong>${escapeHtml(formatCompactCoin(minCoinPerFruit))}</strong> xu trở lên để gửi đơn xu, hoặc chọn mốc lọc giá khác.</li>
+          ${maxCoinForFruit > 0 ? `<li>Hệ thống chỉ chọn trái từ <strong>${escapeHtml(formatCompactCoin(maxCoinForFruit))}</strong> xu trở xuống để gửi đơn gửi trái cây cụ thể.</li>` : ''}
+          ${maxFruitsPerDay > 0 ? `<li>Mỗi khách tối đa <strong>${formatNum(maxFruitsPerDay)}</strong> trái/ngày (xu và trái), reset 07:00.</li>` : ''}
+          <li>Trái còn ít trong kho có thể gửi chậm, lâu nhất khoảng 1 ngày.</li>
+          ${state.user?.role === 'admin' ? `<li>Bạn chỉ có thể xóa đơn chưa gửi trái nào, hoặc đơn đã hoàn thành.</li>` : ''}
+        </ul>
+      </div>
+    `
+        : catKey === 'weather_buff'
         ? `
       <div class="glass-panel" style="padding:14px 18px;border-left:3px solid #9b3765;">
         <div style="font-size:13px;font-weight:700;color:#95436c;margin-bottom:6px;">📌 Lưu ý quy tắc Buff Thời Tiết:</div>
@@ -1363,7 +1515,7 @@ function bindOrderCategoryPageEvents(catKey) {
       const scope = catalogSummaryScope();
       await Promise.all([loadCatalog(true, scope, 6500), loadOrders(true, 6500)]);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '↻ Làm mới'; }
+      if (btn) { btn.disabled = false; btn.textContent = '↻ Làm mới dữ liệu'; }
       renderCurrentView();
     }
   });
@@ -1573,11 +1725,8 @@ async function openCreateOrderModal(catKey, presetOptions = null) {
   body.innerHTML = renderSyncLoadingHtml('Đang cập nhật bảng giá từ ebongiu...');
   overlay.style.display = 'flex';
 
-  // ALWAYS sync ONLY the exact category being opened (2-3 tiny API calls, < 2s typical, hard 6.5s ceiling < 7s!)
-  const targetScope =
-    presetOptions?.category === 'fruit_by_fruit' || presetOptions?.fruitOrderType === 'by_fruit'
-      ? 'fruit_by_fruit'
-      : catKey;
+  // ALWAYS sync the exact target category live before opening modal (for Trái cây, sync fruit_all so both coin & fruit status and items are ready immediately!)
+  const targetScope = catKey === 'fruit_coin' ? 'fruit_all' : catKey;
   await loadCatalog(true, targetScope, 6500, presetOptions?.fruit_item_id ? { selected: String(presetOptions.fruit_item_id) } : {});
   if (mySeq !== createOrderModalSeq || overlay.style.display === 'none' || !state.user) return;
 
@@ -1595,17 +1744,38 @@ async function openCreateOrderModal(catKey, presetOptions = null) {
     return;
   }
 
-  state.modalOrder.category = presetOptions?.category || (catKey === 'fruit_coin' ? 'fruit_coin' : catKey);
+  const cat = r.catalog || {};
+  const isFruitFlow = catKey === 'fruit_coin' || presetOptions?.category === 'fruit_by_fruit' || presetOptions?.category === 'fruit_coin';
+  let resolvedFruitMode = presetOptions?.fruitOrderType || null;
+  if (isFruitFlow && !resolvedFruitMode) {
+    const coinReady = Boolean(r.systemStatus?.fruit_coin) && (cat.fruit_coin || []).length > 0;
+    const fruitReady = Boolean(r.systemStatus?.fruit_by_fruit) && (cat.fruit_by_fruit || []).length > 0;
+    if (coinReady && !fruitReady) resolvedFruitMode = 'by_coin';
+    else if (fruitReady && !coinReady) resolvedFruitMode = 'by_fruit';
+    else if (coinReady && fruitReady) resolvedFruitMode = 'by_coin';
+    else resolvedFruitMode = Boolean(r.systemStatus?.fruit_by_fruit) ? 'by_fruit' : Boolean(r.systemStatus?.fruit_coin) ? 'by_coin' : 'by_fruit';
+  }
+
+  state.modalOrder.category = presetOptions?.category || (isFruitFlow ? (resolvedFruitMode === 'by_fruit' ? 'fruit_by_fruit' : 'fruit_coin') : catKey);
   state.modalOrder.requestKey = null;
   state.modalOrder.requestSignature = null;
   state.modalOrder.quotedPrice = 0;
-  state.modalOrder.fruitOrderType = presetOptions?.fruitOrderType || 'by_coin';
+  state.modalOrder.fruitOrderType = resolvedFruitMode || 'by_fruit';
   state.modalOrder.fruitSearch = '';
-  if (presetOptions?.fruit_item_id) state.modalOrder.fruit_item_id = Number(presetOptions.fruit_item_id);
+  if (presetOptions?.fruit_item_id) {
+    state.modalOrder.fruit_item_id = Number(presetOptions.fruit_item_id);
+  } else if (cat.fruit_by_fruit?.length && !cat.fruit_by_fruit.some(f => Number(f.id) === Number(state.modalOrder.fruit_item_id))) {
+    state.modalOrder.fruit_item_id = Number(cat.fruit_by_fruit[0].id);
+  }
 
-  const cat = r.catalog || {};
+  if (Array.isArray(r.coinTiers) && r.coinTiers.length && !r.coinTiers.some(t => Number(t.min_coin) === Number(state.modalOrder.min_coin_filter))) {
+    const defTier = r.coinTiers.find(t => t.is_default) || r.coinTiers[0];
+    if (defTier?.min_coin) state.modalOrder.min_coin_filter = Number(defTier.min_coin);
+  }
   if (cat.fruit_coin?.length && !cat.fruit_coin.some(p => Number(p.id) === Number(state.modalOrder.coin_price_package_id))) {
     state.modalOrder.coin_price_package_id = cat.fruit_coin[0].id;
+  } else if (!cat.fruit_coin?.length) {
+    state.modalOrder.coin_price_package_id = null;
   }
   if (Object.hasOwn(STANDARD_PACKAGE_UNITS, catKey)) {
     state.modalOrder.price_package_id = cat[catKey]?.[0]?.id ?? null;
@@ -1633,9 +1803,13 @@ function renderCreateOrderModalBody() {
   // Build Category Specific Form Controls
   let categoryFormHtml = '';
   const catalog = r.catalog || {};
+  let hasOrderableItem = false;
+  let fruitMissingMutations = false;
 
   if (catKey === 'fruit_coin' || catKey === 'fruit_by_fruit') {
     const isByCoin = state.modalOrder.fruitOrderType === 'by_coin';
+    const coinSysOn = Boolean(r.systemStatus?.fruit_coin);
+    const fruitSysOn = Boolean(r.systemStatus?.fruit_by_fruit);
     const coinPkgs = catalog.fruit_coin || [];
     const tiers = r.coinTiers || [];
     const fruits = catalog.fruit_by_fruit || [];
@@ -1644,23 +1818,39 @@ function renderCreateOrderModalBody() {
       state.modalOrder.fruit_item_id = Number(curFruit.id);
     }
     const availMuts = curFruit?.mutation_prices || [];
+    fruitMissingMutations = !isByCoin && state.modalOrder.fruit_variant_mode === 'specify' && state.modalOrder.fruit_mutation_list.length === 0;
+    hasOrderableItem = isByCoin
+      ? coinPkgs.length > 0 && Boolean(state.modalOrder.coin_price_package_id)
+      : fruits.length > 0 && Boolean(curFruit);
 
     categoryFormHtml = `
       <div>
         <label style="font-size:12px;color:var(--color-moon-mist);display:block;margin-bottom:6px;">Hình thức đặt đơn Trái cây:</label>
         <div class="order-mode-options">
-          <button type="button" class="btn-frost ${isByCoin ? 'is-active' : ''}" id="modalTabByCoin" style="flex:1;">
-            🪙 Gửi Xu Nông Trại (Theo Gói)
+          <button type="button" class="btn-frost order-mode-tab ${isByCoin ? 'is-active' : ''} ${!coinSysOn ? 'is-off' : ''}" id="modalTabByCoin" style="flex:1;">
+            <span>🪙 Gửi Xu Nông Trại</span>
+            <span class="badge-tag ${coinSysOn ? 'green' : 'red'}">${coinSysOn ? 'Hoạt động' : 'Tạm ngưng'}</span>
           </button>
-          <button type="button" class="btn-frost ${!isByCoin ? 'is-active' : ''}" id="modalTabByFruit" style="flex:1;">
-            🍎 Gửi Trái Cây (Theo Số Lượng & Đột Biến)
+          <button type="button" class="btn-frost order-mode-tab ${!isByCoin ? 'is-active' : ''} ${!fruitSysOn ? 'is-off' : ''}" id="modalTabByFruit" style="flex:1;">
+            <span>🍎 Gửi Trái Cây</span>
+            <span class="badge-tag ${fruitSysOn ? 'green' : 'red'}">${fruitSysOn ? 'Hoạt động' : 'Tạm ngưng'}</span>
           </button>
         </div>
       </div>
 
       ${
         isByCoin
-          ? `
+          ? !coinSysOn || coinPkgs.length === 0
+            ? `
+          <div style="padding:14px 16px;background:rgba(228,109,76,0.14);border-radius:10px;color:#ab334a;font-size:13px;line-height:1.55;">
+            ${
+              !coinSysOn
+                ? `Hiện chức năng <strong>Gửi xu nông trại</strong> đang <strong>Tạm ngưng</strong> trên hệ thống máy chủ.${fruitSysOn ? ' Bạn có thể chọn tab <strong>🍎 Gửi Trái Cây</strong> ở trên để đặt đơn trái cây.' : ''}`
+                : `Hiện chưa có gói <strong>Xu nông trại</strong> nào đang mở bán trên hệ thống máy chủ.${fruitSysOn ? ' Bạn có thể chọn tab <strong>🍎 Gửi Trái Cây</strong> ở trên.' : ''}`
+            }
+          </div>
+        `
+            : `
         <div>
           <label style="font-size:12px;color:var(--color-moon-mist);display:block;margin-bottom:6px;">Chọn gói số lượng Xu:</label>
           <div class="pkg-picker-list">
@@ -1725,6 +1915,12 @@ function renderCreateOrderModalBody() {
           </div>
         </div>
 
+        ${
+          curFruit && Number(curFruit.stock_quantity || 0) <= 0
+            ? `<div style="padding:8px 12px;background:rgba(245,158,11,0.14);border-radius:8px;color:#805612;font-size:12px;">⚠️ Kho tổng của <strong>${escapeHtml(curFruit.name)}</strong> hiện là 0 trái — nguồn có thể không nhận hoặc giao chậm.</div>`
+            : ''
+        }
+
         <div>
           <label style="font-size:12px;color:var(--color-moon-mist);display:block;margin-bottom:6px;">Chế độ đột biến:</label>
           <div class="order-mode-options">
@@ -1740,6 +1936,7 @@ function renderCreateOrderModalBody() {
         ${
           state.modalOrder.fruit_variant_mode === 'specify'
             ? `
+          ${fruitMissingMutations ? `<div style="font-size:12px;color:#895d0a;">Hãy chọn ít nhất 1 hệ đột biến bên dưới (hoặc chuyển về <strong>Chỉ trái thường</strong>).</div>` : ''}
           <div class="mutation-grid">
             ${availMuts
               .map((m) => {
@@ -1764,6 +1961,7 @@ function renderCreateOrderModalBody() {
     `;
   } else if (Object.hasOwn(STANDARD_PACKAGE_UNITS, catKey)) {
     const pkgs = catalog[catKey] || [];
+    hasOrderableItem = pkgs.length > 0;
     const unitTxt = STANDARD_PACKAGE_UNITS[catKey];
 
     categoryFormHtml = `
@@ -1808,6 +2006,7 @@ function renderCreateOrderModalBody() {
     `;
   } else if (catKey === 'farm_gift' || catKey === 'mail_gift') {
     const gifts = catalog[catKey] || [];
+    hasOrderableItem = gifts.length > 0;
     if (gifts.length === 0) {
       categoryFormHtml = `
         <div style="padding:16px;background:rgba(228,109,76,0.14);border-radius:10px;color:#ab334a;">
@@ -1851,12 +2050,19 @@ function renderCreateOrderModalBody() {
     `;
   }
 
+  const modalCatLabel = catKey === 'fruit_coin'
+    ? 'Gửi xu nông trại'
+    : catKey === 'fruit_by_fruit'
+    ? 'Gửi trái cây'
+    : VIEW_TITLES[catKey] || catKey;
+  const canSubmitOrder = isWorking && hasOrderableItem && !fruitMissingMutations;
+
   body.innerHTML = `
     ${
       !isWorking
         ? `
       <div style="padding:12px 14px;background:rgba(228,109,76,0.18);border-radius:8px;color:#ab334a;font-size:13px;">
-        ⚠️ Hệ thống chạy đơn <strong>${escapeHtml(VIEW_TITLES[catKey])}</strong> hiện đang ở trạng thái <strong>Không hoạt động</strong> trên máy chủ.
+        ⚠️ Hệ thống chạy đơn <strong>${escapeHtml(modalCatLabel)}</strong> hiện đang ở trạng thái <strong>Không hoạt động</strong> trên máy chủ.
       </div>
     `
         : ''
@@ -1933,7 +2139,7 @@ function renderCreateOrderModalBody() {
       </div>
       <div class="action-row order-submit-actions">
         <button type="button" class="btn-frost" id="btnModalCancel">Hủy</button>
-        <button type="button" class="btn-violet" id="btnModalSaveOrder" ${!isWorking ? 'disabled' : ''}>
+        <button type="button" class="btn-violet" id="btnModalSaveOrder" ${!canSubmitOrder ? 'disabled' : ''}>
           ${catKey === 'weather_buff' ? 'Xác Nhận Tạo Gói →' : 'Lưu & Chạy Đơn Hàng →'}
         </button>
       </div>
@@ -1975,10 +2181,13 @@ function bindCreateOrderModalEvents() {
 
   // Fruit Order Type Tabs (by_coin vs by_fruit)
   body.querySelector('#modalTabByCoin')?.addEventListener('click', async () => {
-    if (!state.catalogData?.catalog?.fruit_coin?.length) await loadCatalog(true, 'fruit_coin');
+    const lastCoinSync = state.lastScopeSyncAt?.fruit_coin || 0;
+    if (Date.now() - lastCoinSync > 30000) await loadCatalog(true, 'fruit_coin', 6500);
     const coinList = state.catalogData?.catalog?.fruit_coin || [];
     if (coinList.length && !coinList.some(p => Number(p.id) === Number(state.modalOrder.coin_price_package_id))) {
       state.modalOrder.coin_price_package_id = coinList[0].id;
+    } else if (!coinList.length) {
+      state.modalOrder.coin_price_package_id = null;
     }
     state.modalOrder.fruitOrderType = 'by_coin';
     state.modalOrder.category = 'fruit_coin';
@@ -2046,7 +2255,8 @@ function bindCreateOrderModalEvents() {
     triggerModalFruitPreview();
   });
   body.querySelector('#modalFruitQtyInput')?.addEventListener('input', (e) => {
-    state.modalOrder.fruit_total_cnt = Math.max(1, Number(e.target.value || 1));
+    const rawQty = Math.floor(Number(e.target.value || 1));
+    state.modalOrder.fruit_total_cnt = Math.min(1500, Math.max(1, Number.isFinite(rawQty) ? rawQty : 1));
     triggerModalFruitPreview();
   });
   body.querySelector('#modalFruitModeReg')?.addEventListener('click', () => {
@@ -2126,10 +2336,18 @@ function triggerModalFruitPreview() {
   if (modalPreviewTimer && typeof clearTimeout === 'function') clearTimeout(modalPreviewTimer);
   state.modalOrder.fruit_preview_price = 0;
   state.modalOrder.quotedPrice = 0;
+  const priceEl = document.getElementById('modalTotalPriceText');
+  if (state.modalOrder.fruit_variant_mode === 'specify' && state.modalOrder.fruit_mutation_list.length === 0) {
+    if (priceEl) priceEl.textContent = 'Chọn hệ đột biến...';
+    return;
+  }
   const muts = state.modalOrder.fruit_variant_mode === 'specify' ? state.modalOrder.fruit_mutation_list : [];
   const signature = JSON.stringify([state.modalOrder.fruit_item_id, state.modalOrder.fruit_total_cnt, state.modalOrder.fruit_variant_mode, state.modalOrder.fruit_mutation_list]);
-  const priceEl = document.getElementById('modalTotalPriceText');
   const fi = (state.catalogData?.catalog?.fruit_by_fruit || []).find(f => Number(f.id) === Number(state.modalOrder.fruit_item_id));
+  if (!fi) {
+    if (priceEl) priceEl.textContent = '0đ';
+    return;
+  }
   const localEst = estimateFruitOrderPriceLocally(fi, state.modalOrder.fruit_total_cnt, muts);
   if (priceEl) priceEl.textContent = localEst > 0 ? `~${formatVnd(localEst)}` : 'Đang tính...';
 
@@ -2308,6 +2526,14 @@ async function runModalCustomerSearch() {
 async function submitModalOrder(confirmDuplicate = false) {
   const m = state.modalOrder;
   const isWeather = m.category === 'weather_buff';
+  if (!state.catalogData?.systemStatus?.[m.category]) {
+    showToast('Danh mục này hiện đang tạm ngưng hoạt động trên hệ thống máy chủ.');
+    return;
+  }
+  if (m.category === 'fruit_by_fruit' && m.fruit_variant_mode === 'specify' && m.fruit_mutation_list.length === 0) {
+    showToast('Vui lòng chọn ít nhất 1 hệ đột biến hoặc chuyển sang Chỉ trái thường.');
+    return;
+  }
   if (!isWeather && !m.customer?.customerId) {
     showToast('Vui lòng tìm và chọn khách hàng trước khi lưu đơn!');
     return;
@@ -2421,10 +2647,12 @@ async function submitModalOrder(confirmDuplicate = false) {
     }
   } catch (err) {
     showToast(err.message);
-    if (err.code === 'PRICE_CHANGED') {
-      await loadCatalog(true, m.category, 6500);
-      if (m.category === 'fruit_by_fruit') triggerModalFruitPreview();
-      else renderCreateOrderModalBody();
+    if (err.code === 'PRICE_CHANGED' || err.code === 'CATEGORY_INACTIVE') {
+      const refreshScope = m.category === 'fruit_coin' || m.category === 'fruit_by_fruit' ? 'fruit_all' : m.category;
+      await loadCatalog(true, refreshScope, 6500);
+      renderCreateOrderModalBody();
+      if (m.category === 'fruit_by_fruit' && state.catalogData?.systemStatus?.fruit_by_fruit) triggerModalFruitPreview();
+      return;
     }
     if (err.code === 'ORDER_REVIEW_REQUIRED') {
       const current = await apiFetch('/api/auth/me').catch(() => null);
@@ -2939,8 +3167,15 @@ async function openCoinWarehouseModal() {
 
   const coin = state.catalogData.coinStock || {};
   const tiers = state.catalogData.coinTiers || [];
+  const coinSysOn = Boolean(state.catalogData.systemStatus?.fruit_coin);
 
   body.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+      <span class="system-status-chip ${coinSysOn ? 'is-working' : 'is-not-working'}">
+        ● Gửi xu · ${coinSysOn ? 'Đang hoạt động' : 'Không hoạt động'}
+      </span>
+      ${!coinSysOn ? `<span style="font-size:12px;color:#ab334a;">Chức năng gửi xu hiện đang tạm ngưng nhận đơn.</span>` : ''}
+    </div>
     <div style="background:rgba(38,150,132,0.16);padding:16px;border-radius:12px;box-shadow:var(--shadow-subtle);">
       <div style="font-size:12px;color:var(--color-moon-mist);">Tổng trữ lượng Xu sẵn sàng giao:</div>
       <div style="font-size:26px;font-weight:700;color:#28754e;margin-top:4px;">${formatNum(coin.quantity || 0)} Xu</div>
@@ -2996,9 +3231,12 @@ async function openCategoryPriceListModal(catKey, append = false) {
 
   const items = state.catalogData.catalog?.[catKey] || [];
   const isGiftCat = catKey === 'farm_gift' || catKey === 'mail_gift';
+  const inactiveNoticeHtml = catKey === 'fruit_coin' && !state.catalogData.systemStatus?.fruit_coin
+    ? `<div style="padding:10px 12px;background:rgba(228,109,76,0.16);border-radius:8px;color:#ab334a;font-size:12.5px;">⚠️ Chức năng <strong>Gửi xu nông trại</strong> hiện đang <strong>Không hoạt động</strong> trên hệ thống máy chủ.</div>`
+    : '';
 
   if (!items.length) {
-    body.innerHTML = `<div style="color:var(--color-fog-veil);padding:16px 0;">Hiện chưa có gói giá nào đang mở bán cho danh mục này.</div>`;
+    body.innerHTML = `${inactiveNoticeHtml}<div style="color:var(--color-fog-veil);padding:16px 0;">Hiện chưa có gói giá nào đang mở bán cho danh mục này.</div>`;
   } else if (isGiftCat) {
     body.innerHTML = `
       <div class="price-list-scroll" style="display:flex;flex-direction:column;gap:12px;max-height:440px;overflow-y:auto;">
@@ -3034,6 +3272,7 @@ async function openCategoryPriceListModal(catKey, append = false) {
   } else {
     const unit = catKey === 'fruit_coin' ? 'Xu' : STANDARD_PACKAGE_UNITS[catKey] || '';
     body.innerHTML = `
+      ${inactiveNoticeHtml}
       <div class="pkg-picker-list price-list-scroll" style="max-height:420px;">
         ${items
           .map(
@@ -3081,7 +3320,7 @@ function renderDashboardOverviewHtml() {
     { key: 'buff_luot_xem', icon: '👁️', name: 'Tăng lượt xem hồ sơ', working: st.buff_luot_xem },
     { key: 'buff_sao', icon: '☆', name: 'Buff Sao', working: st.buff_sao },
     { key: 'weather_buff', icon: '☁️', name: 'Buff Thời Tiết', working: st.weather_buff },
-    { key: 'fruit_coin', icon: '🪙', name: 'Trái cây & Xu', working: st.fruit_coin },
+    { key: 'fruit_coin', icon: '🍎', name: 'Trái cây & Xu', dualFruit: true, coinWorking: !!st.fruit_coin, fruitWorking: !!st.fruit_by_fruit },
   ];
 
   return `
@@ -3118,12 +3357,30 @@ function renderDashboardOverviewHtml() {
           .map(
             (c) => `
           <button type="button" class="stat-subcard dashboard-category" data-dash-goto="${c.key}">
-            <span style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <strong style="color:var(--color-pure-white);font-size:15px;">${c.icon} ${escapeHtml(c.name)}</strong>
-              <span class="system-status-chip ${c.working ? 'is-working' : 'is-not-working'}" style="font-size:11px;padding:2px 8px;">
-                ● ${c.working ? 'Hoạt động' : 'Tạm ngưng'}
-              </span>
+              ${
+                c.dualFruit
+                  ? ''
+                  : `<span class="system-status-chip ${c.working ? 'is-working' : 'is-not-working'}" style="font-size:11px;padding:2px 8px;">
+                      ● ${c.working ? 'Hoạt động' : 'Tạm ngưng'}
+                    </span>`
+              }
             </span>
+            ${
+              c.dualFruit
+                ? `
+                  <span class="dashboard-dual-chips">
+                    <span class="system-status-chip ${c.coinWorking ? 'is-working' : 'is-not-working'}" style="font-size:11px;padding:2px 8px;">
+                      ● Gửi xu: ${c.coinWorking ? 'Hoạt động' : 'Tạm ngưng'}
+                    </span>
+                    <span class="system-status-chip ${c.fruitWorking ? 'is-working' : 'is-not-working'}" style="font-size:11px;padding:2px 8px;">
+                      ● Gửi trái cây: ${c.fruitWorking ? 'Hoạt động' : 'Tạm ngưng'}
+                    </span>
+                  </span>
+                `
+                : ''
+            }
             <span style="display:flex;justify-content:flex-end;margin-top:6px;">
               <span class="btn-frost" style="padding:5px 12px;font-size:11px;">Mở danh mục →</span>
             </span>
