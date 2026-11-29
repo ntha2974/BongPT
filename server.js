@@ -616,6 +616,36 @@ async function saveDb(data) {
   }
 }
 
+// Non-fatal save for passive GET syncs & background weekly snapshots:
+// Never flips storageHealthy=false (which would fail Render /api/health and trigger 502) on a transient DB hiccup or rolling deploy handover.
+async function saveDbNonFatal(data, label = 'background') {
+  if (!storageHealthy) return false;
+  try {
+    if (postgres) {
+      const stillOwner = await postgres.ready().catch(() => false);
+      if (!stillOwner) return false;
+      await postgres.save(data);
+      return true;
+    }
+    const json = JSON.stringify(data, null, 2);
+    const tmpPath = `${DB_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, json, { encoding: 'utf8', mode: 0o600, flush: true });
+    for (let attempt = 1; ; attempt++) {
+      try {
+        fs.renameSync(tmpPath, DB_PATH);
+        break;
+      } catch (renameErr) {
+        if (attempt >= 3 || !['EPERM', 'EBUSY'].includes(renameErr?.code)) throw renameErr;
+        await new Promise(resolve => setTimeout(resolve, attempt * 25));
+      }
+    }
+    return true;
+  } catch (err) {
+    console.warn(`Non-fatal ${label} save skipped:`, err?.message || err);
+    return false;
+  }
+}
+
 const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 function stripDangerousKeys(value, depth = 0) {
   if (depth > 20 || value === null || typeof value !== 'object') return value;
@@ -1122,7 +1152,7 @@ async function runSundayResetProtectionSync({ reason = 'scheduled', forceSnapsho
     });
 
     if ((pruned || ordersChanged || snap.changed) && storageHealthy) {
-      await saveDb(db).catch(err => console.warn('Background protection save warning:', err?.message || err));
+      await saveDbNonFatal(db, 'sunday-protection');
     }
     return { skipped: false, pruned, ordersChanged, syncedCount, archive: snap.archive, archiveChanged: snap.changed };
   } finally {
@@ -4263,7 +4293,7 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     // Persist meaningful progress updates (e.g. completed status/counts) to DB so CTV order progress survives Render restarts and Sunday 00:00 upstream resets!
     if (storageHealthy && (synced.importantChanged || (synced.changed && Date.now() - lastOrderSyncSaveAt > 60000))) {
       lastOrderSyncSaveAt = Date.now();
-      req.needsSave = true;
+      await saveDbNonFatal(db, 'order-sync');
     }
 
     // Build list: hide cancelled orders so they never clutter UI or skew stats; CTV only sees own orders!
@@ -4989,7 +5019,7 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
         reason: 'settlements',
         freezePrevious: true,
       });
-      if (storageHealthy && snap.changed) req.needsSave = true;
+      if (storageHealthy && snap.changed) await saveDbNonFatal(db, 'settlements-archive');
       res.json({
         success: true,
         mode: 'admin',
@@ -5046,7 +5076,7 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
       reason: 'monitor',
       freezePrevious: true,
     });
-    if (storageHealthy && snap.changed) req.needsSave = true;
+    if (storageHealthy && snap.changed) await saveDbNonFatal(db, 'monitor-archive');
   }
   const spent = settlement?.data?.weekly_limit?.spent;
   const sourceSpent = (typeof spent === 'number' || (typeof spent === 'string' && /^\d+$/.test(spent))) && Number.isSafeInteger(Number(spent)) && Number(spent) >= 0
@@ -5961,11 +5991,11 @@ const httpServer = app.listen(PORT, HOST, async () => {
   if (typeof sundayProtectionTimer.unref === 'function') sundayProtectionTimer.unref();
 });
 
-// Render/Cloudflare reverse-proxy compatible timeouts (prevents intermittent 502 Bad Gateway from premature socket close!)
+// Render/Cloudflare reverse-proxy compatible timeouts: strictly ordered keepAlive < headers < request
 if (httpServer && typeof httpServer === 'object') {
-  httpServer.keepAliveTimeout = 120000;
-  httpServer.headersTimeout = 125000;
-  httpServer.requestTimeout = 60000;
+  httpServer.keepAliveTimeout = 65000;
+  httpServer.headersTimeout = 66000;
+  httpServer.requestTimeout = 120000;
   httpServer.maxRequestsPerSocket = 0;
   httpServer.maxHeadersCount = 120;
 }
@@ -5984,10 +6014,9 @@ async function gracefulShutdown() {
   }
   try {
     if (httpServer && typeof httpServer.close === 'function') {
-      await Promise.race([
-        new Promise((resolve) => httpServer.close(() => resolve())),
-        new Promise((resolve) => setTimeout(resolve, 8000)),
-      ]);
+      const closed = new Promise((resolve) => httpServer.close(() => resolve()));
+      if (typeof httpServer.closeIdleConnections === 'function') httpServer.closeIdleConnections();
+      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 4000))]);
     }
     if (postgres) {
       await postgres.flush().catch(() => {});

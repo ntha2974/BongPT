@@ -75,11 +75,11 @@ export async function openPostgres(connectionString, seed, { importOnly = false 
   const poolConfig = {
     max: 3,
     idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 15000,
+    connectionTimeoutMillis: 25000,
     keepAlive: true,
     keepAliveInitialDelayMillis: 10000,
-    statement_timeout: 15000,
-    query_timeout: 20000,
+    statement_timeout: 25000,
+    query_timeout: 30000,
     application_name: 'ebongiu',
   };
 
