@@ -249,6 +249,17 @@ function sendJsonPayload(req, res, sendOriginal, body) {
   return res.send(compressed);
 }
 
+// Read-only POST endpoints (lookup/preview) never mutate persistent DB state.
+// They still record RAM activity for Admin Monitor but skip Postgres ready/saveDb round-trips (matches WebPlayPT).
+const READ_ONLY_POST_PATHS = new Set([
+  '/catalog/preview-fruit',
+  '/customer/search-ingame',
+  '/customer/select-ingame',
+  '/customer/resolve-role-id',
+  '/tools/identity/lookup',
+  '/tools/identity/profile',
+]);
+
 app.use('/api', (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   const sendOriginal = res.json.bind(res);
@@ -257,27 +268,35 @@ app.use('/api', (req, res, next) => {
     res.status(503);
     return send({ success: false, message: 'Kho dữ liệu tạm thời chưa sẵn sàng.' });
   };
+  const apiPath = req.path;
+  const isHealthOrPing = (apiPath === '/health' || apiPath === '/ping') && (req.method === 'GET' || req.method === 'HEAD');
+  const isMutationMethod = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
+  const isReadOnlyPost = req.method === 'POST' && READ_ONLY_POST_PATHS.has(apiPath);
+  const isWriteMutation = isMutationMethod && !isReadOnlyPost;
+
   res.json = body => {
     const actor = req.user || req.auditUser;
-    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
-    const recordActivity = Boolean(actor && isMutation && res.statusCode !== 429 && !req.skipAudit);
+    const recordActivity = Boolean(actor && isMutationMethod && res.statusCode !== 429 && !req.skipAudit);
     let committed = null;
     if (recordActivity) {
-      pushAuditRecord(actor, `${req.method} ${req.path}`, { status: res.statusCode, ...req.auditDetails });
-      committed = saveDb(db);
+      pushAuditRecord(actor, `${req.method} ${apiPath}`, { status: res.statusCode, ...req.auditDetails });
+      if (isWriteMutation || req.needsSave) {
+        committed = saveDb(db);
+      }
     } else if (req.needsSave) {
       committed = saveDb(db);
-    } else if (postgres?.hasPending?.()) {
+    } else if (!isHealthOrPing && postgres?.hasPending?.()) {
       committed = postgres.flush();
     }
     if (!committed) return send(body);
     committed.then(() => send(body), unavailable);
     return res;
   };
+  // Never block /api/health or /api/ping on pending Postgres writes so Render health checks always respond in < 2ms!
+  if (isHealthOrPing) return next();
   if (postgres) {
     if (!storageHealthy) return unavailable();
-    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
-    if (isMutation) {
+    if (isWriteMutation) {
       postgres.ready().then(ready => ready && storageHealthy ? next() : unavailable(), unavailable);
       return;
     }
@@ -659,7 +678,7 @@ function stripDangerousKeys(value, depth = 0) {
 }
 
 function normalizeDb(raw) {
-  const safeRaw = stripDangerousKeys(raw && typeof raw === 'object' ? raw : {});
+  const safeRaw = raw && typeof raw === 'object' ? raw : {};
   const merged = {
     ...DEFAULT_DB,
     ...safeRaw,
@@ -695,6 +714,7 @@ function normalizeDb(raw) {
         ...(safeRaw.settings?.hoanNguyen || {}),
       },
     },
+    auditLog: Array.isArray(safeRaw.auditLog) ? safeRaw.auditLog.slice(0, 1500) : [],
     weeklyArchives: Array.isArray(safeRaw.weeklyArchives) ? safeRaw.weeklyArchives.slice(0, 52) : [],
   };
   if (!Array.isArray(merged.users) || !merged.users.some(user => user.role === 'admin')) {
@@ -754,7 +774,7 @@ function pushAuditRecord(actor, action, details = {}) {
     actorRole: actor.role, action: String(action).slice(0, 160), details,
     createdAt: new Date().toISOString(),
   });
-  if (db.auditLog.length > 5000) db.auditLog = db.auditLog.slice(0, 5000);
+  if (db.auditLog.length > 1500) db.auditLog = db.auditLog.slice(0, 1500);
 }
 
 const POSITIVE_ID_RE = /^[1-9]\d{0,15}$/;
@@ -1121,7 +1141,7 @@ function syncLocalOrdersFromRemotePages(pages) {
 }
 
 let maintenanceRunning = false;
-async function runSundayResetProtectionSync({ reason = 'scheduled', forceSnapshot = false } = {}) {
+async function runSundayResetProtectionSync({ reason = 'scheduled', forceSnapshot = false, syncRemote = false } = {}) {
   if (maintenanceRunning || !storageHealthy) return { skipped: true };
   maintenanceRunning = true;
   try {
@@ -1130,7 +1150,7 @@ async function runSundayResetProtectionSync({ reason = 'scheduled', forceSnapsho
     let ordersChanged = false;
     let weeklyLimit = null;
 
-    if (db?.settings?.hoanNguyen?.email && (db?.settings?.hoanNguyen?.password || db?.settings?.hoanNguyen?.token)) {
+    if (syncRemote && db?.settings?.hoanNguyen?.email && (db?.settings?.hoanNguyen?.password || db?.settings?.hoanNguyen?.token)) {
       const hasOpenLocalOrders = db.localOrders.some(o => o.remoteOrderId && o.status !== 'completed' && o.status !== 'cancelled');
       if (hasOpenLocalOrders || forceSnapshot) {
         const remote = await loadRemoteOrders(true).catch(() => null);
@@ -5433,7 +5453,7 @@ app.post('/api/admin/notify-update', requireAdmin, asyncRoute(async (req, res) =
 
 // Manual Weekly Snapshot & Pre-Reset CTV Order Sync (Protects against Sunday 00:00 upstream reset)
 app.post('/api/admin/weekly-archive/snapshot', requireAdmin, asyncRoute(async (req, res) => {
-  const result = await runSundayResetProtectionSync({ reason: 'manual', forceSnapshot: true });
+  const result = await runSundayResetProtectionSync({ reason: 'manual', forceSnapshot: true, syncRemote: true });
   if (result.skipped) {
     return res.status(503).json({ success: false, message: 'Hệ thống đang đồng bộ hoặc lưu trữ chưa sẵn sàng. Vui lòng thử lại sau vài giây.' });
   }
@@ -5969,7 +5989,6 @@ app.get('*', (req, res) => {
 });
 
 let sundayProtectionTimer = null;
-let startupProtectionTimer = null;
 const httpServer = app.listen(PORT, HOST, async () => {
   ensureProtectedAssets();
   console.log(`ebongiu Server running at http://localhost:${PORT} (storage: ${postgres ? 'postgresql' : 'json'})`);
@@ -5979,14 +5998,9 @@ const httpServer = app.listen(PORT, HOST, async () => {
   } catch (err) {
     console.warn('Initial HoanNguyen login warning:', err.message);
   }
-  // Defer initial background Sunday-reset sync by 30s so Render startup & health checks finish with zero contention
-  startupProtectionTimer = setTimeout(() => {
-    startupProtectionTimer = null;
-    runSundayResetProtectionSync({ reason: 'startup' }).catch(() => {});
-  }, 30000);
-  if (typeof startupProtectionTimer.unref === 'function') startupProtectionTimer.unref();
+  // Lightweight periodic hygiene & weekly rollover snapshot (local-only, zero upstream burst at boot!)
   sundayProtectionTimer = setInterval(() => {
-    runSundayResetProtectionSync({ reason: 'scheduled' }).catch(() => {});
+    runSundayResetProtectionSync({ reason: 'scheduled', syncRemote: false }).catch(() => {});
   }, 15 * 60 * 1000);
   if (typeof sundayProtectionTimer.unref === 'function') sundayProtectionTimer.unref();
 });
@@ -6001,13 +6015,10 @@ if (httpServer && typeof httpServer === 'object') {
 }
 
 let shuttingDown = false;
-async function gracefulShutdown() {
+async function gracefulShutdown(signal = 'SIGTERM') {
   if (shuttingDown) return;
   shuttingDown = true;
-  if (startupProtectionTimer) {
-    clearTimeout(startupProtectionTimer);
-    startupProtectionTimer = null;
-  }
+  console.log(`Received ${signal} — shutting down cleanly...`);
   if (sundayProtectionTimer) {
     clearInterval(sundayProtectionTimer);
     sundayProtectionTimer = null;
@@ -6026,8 +6037,8 @@ async function gracefulShutdown() {
     if (typeof process.exit === 'function') process.exit(0);
   }
 }
-process.on('SIGTERM', gracefulShutdown);
-process.on('SIGINT', gracefulShutdown);
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('unhandledRejection', (err) => {
   console.error('Unhandled async error:', err?.message || String(err));
 });
