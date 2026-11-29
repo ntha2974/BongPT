@@ -845,19 +845,19 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
             <div class="tool-note">HĐ gần nhất: ${date(ctv.lastSeenAt)}</div>
           </div>
           <div class="stat-subcard">
-            <div style="font-size:11px;color:var(--color-fog-veil);">Đơn hàng đã đặt</div>
-            <div style="font-size:19px;font-weight:700;color:var(--color-pure-white);margin-top:4px;">${Number(sum.orderCount || 0)} đơn</div>
-            <div class="tool-note">Hoàn thành: ${Number(sum.completedCount || 0)} · Đang chạy: ${Number(sum.runningCount || 0)}</div>
+            <div style="font-size:11px;color:var(--color-fog-veil);">Đơn tuần này${sum.weekStart ? ` (${esc(sum.weekStart.slice(5))})` : ''}</div>
+            <div style="font-size:19px;font-weight:700;color:var(--color-pure-white);margin-top:4px;">${Number(sum.weekOrderCount ?? sum.orderCount ?? 0)} đơn</div>
+            <div class="tool-note">Tích lũy: ${Number(sum.orderCount || 0)} đơn (HT: ${Number(sum.completedCount || 0)} · Chạy: ${Number(sum.runningCount || 0)})</div>
           </div>
           <div class="stat-subcard">
-            <div style="font-size:11px;color:var(--color-fog-veil);">Tổng tiền CTV đã mua</div>
-            <div style="font-size:19px;font-weight:700;color:#895d0a;margin-top:4px;">${money(sum.totalSell || 0)}</div>
-            <div class="tool-note">Tổng đã nạp: ${money(sum.totalTopup || 0)}</div>
+            <div style="font-size:11px;color:var(--color-fog-veil);">CTV đã mua tuần này</div>
+            <div style="font-size:19px;font-weight:700;color:#895d0a;margin-top:4px;">${money(sum.weekSell ?? sum.totalSell ?? 0)}</div>
+            <div class="tool-note">Tích lũy: ${money(sum.totalSell || 0)} · Nạp tuần: ${money(sum.weekTopup ?? sum.totalTopup ?? 0)}</div>
           </div>
           <div class="stat-subcard">
-            <div style="font-size:11px;color:var(--color-fog-veil);">Tổng lãi Admin từ CTV</div>
-            <div style="font-size:19px;font-weight:700;color:#95436c;margin-top:4px;">+${money(sum.totalProfit || 0)}</div>
-            <div class="tool-note">Chi phí nguồn: ${money(sum.totalCost || 0)}</div>
+            <div style="font-size:11px;color:var(--color-fog-veil);">Lãi Admin tuần này</div>
+            <div style="font-size:19px;font-weight:700;color:#95436c;margin-top:4px;">${(sum.weekProfit ?? sum.totalProfit ?? 0) > 0 ? '+' : ''}${money(sum.weekProfit ?? sum.totalProfit ?? 0)}</div>
+            <div class="tool-note">Tích lũy: ${(sum.totalProfit || 0) > 0 ? '+' : ''}${money(sum.totalProfit || 0)} · Gốc tuần: ${money(sum.weekCost ?? sum.totalCost ?? 0)}</div>
           </div>
         </div>
 
@@ -884,12 +884,16 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
       const online = user.lastSeenAt && Date.now() - Date.parse(user.lastSeenAt) < 120000;
       const isSel = Boolean(selectedId && user.id === selectedId);
       const uid = user.id || '';
+      const wkCount = Number(user.weekOrderCount ?? user.orderCount ?? 0);
+      const wkSell = Number(user.weekSell ?? user.totalSell ?? 0);
+      const wkProfit = Number(user.weekProfit ?? user.totalProfit ?? 0);
       return `<tr ${uid ? `data-select-ctv-row="${esc(uid)}" style="cursor:pointer;${isSel ? 'background:rgba(139,92,246,0.16);' : ''}"` : ''}>
         <td><strong style="color:var(--color-pure-white);">${esc(user.name)}</strong><div class="tool-note">${esc(user.username)}</div></td>
         <td><strong style="color:#28754e;">${money(user.balance)}</strong></td>
         <td>
-          <strong>${Number(user.orderCount || 0)} đơn</strong>
-          ${user.totalSell ? `<div class="tool-note">Mua: ${money(user.totalSell)} · Lãi: +${money(user.totalProfit || 0)}</div>` : ''}
+          <strong>${wkCount} đơn tuần này</strong>
+          <div class="tool-note">Mua tuần: ${money(wkSell)} · Lãi tuần: ${wkProfit > 0 ? '+' : ''}${money(wkProfit)}</div>
+          ${user.orderCount !== undefined && user.weekOrderCount !== undefined ? `<div class="tool-note">Tích lũy: ${Number(user.orderCount || 0)} đơn (${money(user.totalSell || 0)})</div>` : ''}
         </td>
         <td>${user.isLocked ? '<span class="badge-tag red">Đã khóa</span>' : online ? '<span class="badge-tag green">Hoạt động gần đây</span>' : 'Không có hoạt động gần đây'}</td>
         <td>${date(user.lastSeenAt)}</td>
@@ -910,9 +914,12 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     const table = (headers, rows) => `<div class="table-wrap"><table class="data-table"><thead><tr>${headers.map(title => `<th>${title}</th>`).join('')}</tr></thead><tbody>${rows || `<tr><td colspan="${headers.length}">Chưa có dữ liệu</td></tr>`}</tbody></table></div>`;
 
     const payment = data.payment;
+    const wk = data.weekSummary;
+    const wkRangeText = payment?.weekStart ? `${payment.weekStart}${payment.weekEnd ? ` → ${payment.weekEnd}` : ''}` : '';
     const payable = panel('Admin phải thanh toán', `<strong style="font-size:24px">${payment?.amount != null ? money(payment.amount) : 'Chưa có số liệu nguồn'}</strong>
-      <div class="tool-note">Hạn mức nguồn đã dùng trong tuần ${esc(payment?.weekStart || '')} · ${payment?.sourceSpent != null ? money(payment.sourceSpent) : 'Chưa xác định'}</div>
-      <div class="tool-note">Tổng số dư ví CTV · ${payment ? money(payment.totalBalance) : '—'}</div>`);
+      <div class="tool-note">Hạn mức nguồn đã dùng trong tuần ${esc(wkRangeText)} · ${payment?.sourceSpent != null ? money(payment.sourceSpent) : 'Chưa xác định'}</div>
+      <div class="tool-note">Tổng số dư ví CTV · ${payment ? money(payment.totalBalance) : '—'}</div>
+      ${wk ? `<div class="tool-note">Doanh số CTV tuần này · ${Number(wk.orderCount || 0)} đơn · Mua ${money(wk.ctvSell || 0)} · Lãi Admin ${wk.ctvProfit > 0 ? '+' : ''}${money(wk.ctvProfit || 0)}</div>` : ''}`);
     return payable + panel('Giám sát & quản lý từng CTV', `<div class="tool-actions" style="flex-wrap:wrap;"><span class="badge-tag ${data.storageHealthy ? 'green' : 'red'}">${data.storageHealthy ? 'Lưu trữ đang hoạt động' : 'Lỗi ghi dữ liệu: tạm dừng giao dịch'}</span>${ctvSelectHtml}${button('Làm mới', 'data-refresh-monitor', '')}</div><p class="tool-note">Chọn CTV để xem nhật ký hoạt động, đơn đã đặt và biến động ví. Dữ liệu tự cập nhật mỗi phút.</p>${table(['CTV', 'Số dư', 'Đơn đã đặt', 'Trạng thái', 'Hoạt động gần nhất', 'Quản lý'], presence)}${moreButton(data, 'ctvs')}`)
       + renderSelectedCtvDetailHtml()
       + panel('Yêu cầu cần kiểm tra', table(['CTV', 'Đơn / yêu cầu', 'Tiền giữ', 'Kết quả', 'Xử lý'], intents) + moreButton(data, 'intents'))

@@ -39,6 +39,10 @@ const state = {
   // Orders & Admin Data
   orders: [],
   adminOverview: null,
+  adminOverviewPeriod: 'week', // 'week' | 'all'
+  adminOverviewWeekStart: '',
+  settlementWeekStart: '',
+  settlementWeekOnly: true,
   adminMonitor: null,
   pricingCtvId: '',
   pricingCatalog: null,
@@ -769,13 +773,25 @@ async function loadOrders(forceRefresh = false, timeoutMs = 6500, options = {}) 
 }
 
 let adminOverviewVersion = 0;
+function formatWeekRangeLabel(weekStart, weekEnd) {
+  const short = (iso) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+    return m ? `${m[3]}/${m[2]}` : String(iso || '');
+  };
+  if (!weekStart) return 'Tuần hiện tại';
+  return weekEnd ? `${short(weekStart)} – ${short(weekEnd)}` : short(weekStart);
+}
+
 async function loadAdminOverview() {
   if (!state.user || state.user.role !== 'admin') return;
   const requestToken = state.token;
   const version = ++adminOverviewVersion;
   try {
     const selected = state.currentView === 'admin_pricing' && state.pricingCtvId;
-    const r = await apiFetch('/api/admin/overview?paged=1' + (selected ? '&selected=' + encodeURIComponent(selected) : ''));
+    const params = new URLSearchParams({ paged: '1' });
+    if (selected) params.set('selected', selected);
+    if (state.adminOverviewWeekStart) params.set('week_start', state.adminOverviewWeekStart);
+    const r = await apiFetch('/api/admin/overview?' + params.toString());
     if (r.success && version === adminOverviewVersion && state.token === requestToken && state.user?.role === 'admin') {
       state.adminOverview = r;
     }
@@ -3406,22 +3422,45 @@ function bindDashboardEvents() {
 // ============================================================================
 async function renderWeeklySettlementsView(container, zeroBannerHtml, previous = null) {
   try {
-    const r = previous || await apiFetch('/api/settlements?paged=1');
+    const params = new URLSearchParams({ paged: '1' });
+    if (state.settlementWeekStart) params.set('week_start', state.settlementWeekStart);
+    if (state.settlementWeekOnly) params.set('week_only', '1');
+    const r = previous || await apiFetch('/api/settlements?' + params.toString());
     if (state.currentView !== 'weekly_settlements') return;
     const isAdmin = state.user.role === 'admin';
     const trxList = r.transactions || [];
+    const weekLabel = formatWeekRangeLabel(r.weekStart, r.weekEnd);
+    const weeks = Array.isArray(r.availableWeeks) && r.availableWeeks.length
+      ? r.availableWeeks
+      : [{ weekStart: r.weekStart, weekEnd: r.weekEnd, current: true }];
+    const activeWeekStart = state.settlementWeekStart || r.weekStart || '';
+    const weekPickerHtml = `
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <select id="settlementWeekSelect" class="input-box" style="width:auto;min-width:210px;padding:6px 10px;font-size:12.5px;">
+          ${weeks.map((w, idx) => `
+            <option value="${escapeHtml(w.weekStart)}" ${w.weekStart === activeWeekStart ? 'selected' : ''}>
+              ${w.current ? '📅 Tuần này' : idx === 1 ? '📆 Tuần trước' : '🗓️ Tuần'} (${escapeHtml(formatWeekRangeLabel(w.weekStart, w.weekEnd))})
+            </option>
+          `).join('')}
+        </select>
+        <button type="button" class="btn-frost ${state.settlementWeekOnly ? 'is-active' : ''}" id="btnSettlementToggleScope" style="padding:6px 12px;font-size:12px;">
+          ${state.settlementWeekOnly ? '📌 Đang lọc giao dịch tuần này' : '📋 Đang xem tất cả giao dịch'}
+        </button>
+      </div>
+    `;
 
     let summaryHtml = '';
     if (isAdmin) {
       const wl = r.hnSettlement?.weekly_limit;
-      summaryHtml = !wl ? '<p class="tool-warning">Chưa có dữ liệu hạn mức tuần từ nguồn.</p>' : `
+      const ws = r.weekSummary || null;
+      const sourceCards = !wl ? '<p class="tool-warning">Chưa có dữ liệu hạn mức tuần từ nguồn.</p>' : `
         <div class="stats-three-grid">
           <div class="stat-subcard">
             <div style="font-size:12px;color:var(--color-moon-mist);">Hạn mức tuần nguồn</div>
             <div style="font-size:22px;font-weight:700;color:var(--color-pure-white);">${formatVnd(wl.limit)}</div>
           </div>
           <div class="stat-subcard">
-            <div style="font-size:12px;color:var(--color-moon-mist);">Đã sử dụng trong tuần</div>
+            <div style="font-size:12px;color:var(--color-moon-mist);">Nguồn đã dùng (${escapeHtml(weekLabel)})</div>
             <div style="font-size:22px;font-weight:700;color:#895d0a;">${formatVnd(wl.spent)}</div>
           </div>
           <div class="stat-subcard">
@@ -3430,21 +3469,44 @@ async function renderWeeklySettlementsView(container, zeroBannerHtml, previous =
           </div>
         </div>
       `;
+      const localWeekCards = ws ? `
+        <div class="stats-three-grid" style="margin-top:12px;">
+          <div class="stat-subcard">
+            <div style="font-size:12px;color:var(--color-moon-mist);">Đơn CTV tuần (${escapeHtml(weekLabel)})</div>
+            <div style="font-size:20px;font-weight:700;color:var(--color-pure-white);">${ws.ctvOrderCount || 0} đơn</div>
+            <div style="font-size:11.5px;color:var(--color-fog-veil);margin-top:3px;">Tổng hệ thống: ${ws.orderCount || 0} đơn · Nạp ví: ${formatVnd(ws.totalTopup || 0)}</div>
+          </div>
+          <div class="stat-subcard">
+            <div style="font-size:12px;color:var(--color-moon-mist);">Doanh thu CTV tuần (${escapeHtml(weekLabel)})</div>
+            <div style="font-size:20px;font-weight:700;color:#895d0a;">${formatVnd(ws.ctvRevenue || 0)}</div>
+            <div style="font-size:11.5px;color:var(--color-fog-veil);margin-top:3px;">Giá vốn CTV: ${formatVnd(ws.ctvCost || 0)}</div>
+          </div>
+          <div class="stat-subcard">
+            <div style="font-size:12px;color:var(--color-moon-mist);">Lợi nhuận Admin tuần (${escapeHtml(weekLabel)})</div>
+            <div style="font-size:20px;font-weight:700;color:${(ws.ctvProfit || 0) < 0 ? '#ab334a' : '#28754e'};">${(ws.ctvProfit || 0) > 0 ? '+' : ''}${formatVnd(ws.ctvProfit || 0)}</div>
+            <div style="font-size:11.5px;color:var(--color-fog-veil);margin-top:3px;">Giao dịch tuần: ${ws.transactionCount || 0} lượt</div>
+          </div>
+        </div>
+      ` : '';
+      summaryHtml = sourceCards + localWeekCards;
     } else {
       const s = r.summary || { orderCount: 0, totalSpent: 0, currentBalance: state.user.balance };
+      const ws = r.weekSummary || s;
       summaryHtml = `
         <div class="stats-three-grid">
           <div class="stat-subcard">
             <div style="font-size:12px;color:var(--color-moon-mist);">Số dư ví hiện tại</div>
-            <div style="font-size:22px;font-weight:700;color:#28754e;">${formatVnd(s.currentBalance)}</div>
+            <div style="font-size:22px;font-weight:700;color:#28754e;">${formatVnd(ws.currentBalance ?? s.currentBalance)}</div>
           </div>
           <div class="stat-subcard">
-            <div style="font-size:12px;color:var(--color-moon-mist);">Tổng đơn đã đặt</div>
-            <div style="font-size:22px;font-weight:700;color:var(--color-pure-white);">${s.orderCount} đơn</div>
+            <div style="font-size:12px;color:var(--color-moon-mist);">Đơn đã đặt tuần (${escapeHtml(weekLabel)})</div>
+            <div style="font-size:22px;font-weight:700;color:var(--color-pure-white);">${ws.orderCount || 0} đơn</div>
+            <div style="font-size:11.5px;color:var(--color-fog-veil);margin-top:3px;">Tích lũy tất cả: ${s.orderCount || 0} đơn</div>
           </div>
           <div class="stat-subcard">
-            <div style="font-size:12px;color:var(--color-moon-mist);">Tổng tiền đã thanh toán</div>
-            <div style="font-size:22px;font-weight:700;color:#895d0a;">${formatVnd(s.totalSpent)}</div>
+            <div style="font-size:12px;color:var(--color-moon-mist);">Đã thanh toán tuần (${escapeHtml(weekLabel)})</div>
+            <div style="font-size:22px;font-weight:700;color:#895d0a;">${formatVnd(ws.totalSpent || 0)}</div>
+            <div style="font-size:11.5px;color:var(--color-fog-veil);margin-top:3px;">Tích lũy tất cả: ${formatVnd(s.totalSpent || 0)}</div>
           </div>
         </div>
       `;
@@ -3453,15 +3515,16 @@ async function renderWeeklySettlementsView(container, zeroBannerHtml, previous =
     container.innerHTML = `
       ${zeroBannerHtml}
       <div class="glass-panel">
-        <div class="panel-title-row">
-          <span class="panel-title-text">💲 Đối soát tuần & Biến động số dư (${escapeHtml(r.weekStart || '')})</span>
+        <div class="panel-title-row" style="flex-wrap:wrap;gap:10px;">
+          <span class="panel-title-text">💲 Đối soát tuần & Biến động số dư (${escapeHtml(weekLabel)})</span>
+          ${weekPickerHtml}
         </div>
         ${summaryHtml}
       </div>
 
       <div class="glass-panel">
         <div class="panel-title-row">
-          <span class="panel-title-text">Lịch sử giao dịch & Trừ ví</span>
+          <span class="panel-title-text">Lịch sử giao dịch & Trừ ví${state.settlementWeekOnly ? ` (${escapeHtml(weekLabel)})` : ' (Tất cả)'}</span>
         </div>
         <div class="table-wrap">
           <table class="data-table">
@@ -3478,7 +3541,7 @@ async function renderWeeklySettlementsView(container, zeroBannerHtml, previous =
             <tbody>
               ${
                 trxList.length === 0
-                  ? `<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--color-fog-veil);">Chưa có giao dịch nào.</td></tr>`
+                  ? `<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--color-fog-veil);">Chưa có giao dịch nào trong kỳ này.</td></tr>`
                   : trxList
                       .map(
                         (t) => `
@@ -3503,6 +3566,14 @@ async function renderWeeklySettlementsView(container, zeroBannerHtml, previous =
     `;
     container.lastElementChild.insertAdjacentHTML('beforeend', moreButton(r, 'transactions'));
     bindMore(container, r, () => renderWeeklySettlementsView(container, zeroBannerHtml, r));
+    document.getElementById('settlementWeekSelect')?.addEventListener('change', (ev) => {
+      state.settlementWeekStart = ev.target.value || '';
+      renderWeeklySettlementsView(container, zeroBannerHtml);
+    });
+    document.getElementById('btnSettlementToggleScope')?.addEventListener('click', () => {
+      state.settlementWeekOnly = !state.settlementWeekOnly;
+      renderWeeklySettlementsView(container, zeroBannerHtml);
+    });
   } catch (err) {
     if (state.currentView !== 'weekly_settlements' || !state.user) return;
     container.innerHTML = `<div class="glass-panel">Lỗi tải đối soát: ${escapeHtml(err.message)}</div>`;
@@ -4816,21 +4887,55 @@ function renderAdminCtvPageHtml() {
     </div>
   `;
 
+  const isWeekMode = state.adminOverviewPeriod !== 'all';
+  const weekLabel = formatWeekRangeLabel(stats.weekStart, stats.weekEnd);
+  const availWeeks = Array.isArray(stats.availableWeeks) ? stats.availableWeeks : [];
+  const activeWeekStart = state.adminOverviewWeekStart || stats.weekStart || '';
+  const shownRevenue = isWeekMode ? (stats.weekCtvRevenue ?? stats.ctvRevenue ?? 0) : (stats.ctvRevenue ?? 0);
+  const shownProfit = isWeekMode ? (stats.weekCtvProfit ?? stats.ctvProfit ?? 0) : (stats.ctvProfit ?? 0);
+  const shownOrders = isWeekMode ? (stats.weekCtvOrders ?? 0) : null;
+
+  const periodToolbar = `
+    <div class="glass-panel" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:12px 16px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong style="font-size:13.5px;color:var(--color-pure-white);">📅 Kỳ thống kê doanh số CTV</strong>
+        <span class="badge-tag ${isWeekMode ? 'green' : 'violet'}">${isWeekMode ? `Tuần ${escapeHtml(weekLabel)}` : 'Toàn thời gian (Tích lũy)'}</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn-frost ${isWeekMode ? 'is-active' : ''}" id="btnCtvPeriodWeek" style="padding:6px 12px;font-size:12px;">📅 Theo tuần</button>
+        <button type="button" class="btn-frost ${!isWeekMode ? 'is-active' : ''}" id="btnCtvPeriodAll" style="padding:6px 12px;font-size:12px;">📊 Toàn thời gian</button>
+        ${isWeekMode && availWeeks.length ? `
+          <select id="adminCtvWeekSelect" class="input-box" style="width:auto;min-width:195px;padding:6px 10px;font-size:12px;">
+            ${availWeeks.map((w, idx) => `
+              <option value="${escapeHtml(w.weekStart)}" ${w.weekStart === activeWeekStart ? 'selected' : ''}>
+                ${w.current ? 'Tuần này' : idx === 1 ? 'Tuần trước' : 'Tuần'} (${escapeHtml(formatWeekRangeLabel(w.weekStart, w.weekEnd))})
+              </option>
+            `).join('')}
+          </select>
+        ` : ''}
+      </div>
+    </div>
+  `;
+
   return `
     ${ephemeralBanner}
     ${maintenanceBanner}
+    ${periodToolbar}
     <div class="stats-three-grid">
       <div class="glass-panel">
         <div style="font-size:12px;color:var(--color-moon-mist);">Tổng số tài khoản CTV</div>
         <div style="font-size:24px;font-weight:700;color:var(--color-pure-white);margin-top:4px;">${stats.totalCtvCount ?? ctvs.length} CTV</div>
+        ${isWeekMode && shownOrders !== null ? `<div style="font-size:11.5px;color:var(--color-fog-veil);margin-top:4px;">Đơn CTV tuần này: <strong>${shownOrders} đơn</strong></div>` : ''}
       </div>
       <div class="glass-panel">
-        <div style="font-size:12px;color:var(--color-moon-mist);">Tổng doanh thu CTV đặt đơn</div>
-        <div style="font-size:24px;font-weight:700;color:#895d0a;margin-top:4px;">${formatVnd(stats.ctvRevenue)}</div>
+        <div style="font-size:12px;color:var(--color-moon-mist);">${isWeekMode ? `Doanh thu CTV tuần (${escapeHtml(weekLabel)})` : 'Tổng doanh thu CTV đặt đơn (Tích lũy)'}</div>
+        <div style="font-size:24px;font-weight:700;color:#895d0a;margin-top:4px;">${formatVnd(shownRevenue)}</div>
+        ${isWeekMode ? `<div style="font-size:11.5px;color:var(--color-fog-veil);margin-top:4px;">Tích lũy tất cả: ${formatVnd(stats.ctvRevenue || 0)}</div>` : ''}
       </div>
       <div class="glass-panel">
-        <div style="font-size:12px;color:var(--color-moon-mist);">Tổng lợi nhuận chênh lệch Admin</div>
-        <div style="font-size:24px;font-weight:700;color:${stats.ctvProfit < 0 ? '#ab334a' : '#28754e'};margin-top:4px;">${stats.ctvProfit > 0 ? '+' : ''}${formatVnd(stats.ctvProfit)}</div>
+        <div style="font-size:12px;color:var(--color-moon-mist);">${isWeekMode ? `Lợi nhuận Admin tuần (${escapeHtml(weekLabel)})` : 'Tổng lợi nhuận chênh lệch Admin (Tích lũy)'}</div>
+        <div style="font-size:24px;font-weight:700;color:${shownProfit < 0 ? '#ab334a' : '#28754e'};margin-top:4px;">${shownProfit > 0 ? '+' : ''}${formatVnd(shownProfit)}</div>
+        ${isWeekMode ? `<div style="font-size:11.5px;color:var(--color-fog-veil);margin-top:4px;">Tích lũy tất cả: ${(stats.ctvProfit || 0) > 0 ? '+' : ''}${formatVnd(stats.ctvProfit || 0)}</div>` : ''}
       </div>
     </div>
 
@@ -4892,10 +4997,14 @@ function renderAdminCtvPageHtml() {
                 <td><strong style="color:var(--color-pure-white);">${escapeHtml(u.name)}</strong><div style="font-size:11px;color:var(--color-fog-veil);">SĐT: ${escapeHtml(u.phone || '—')}</div></td>
                 <td><strong>${escapeHtml(u.username)}</strong><div style="font-size:11px;color:var(--color-fog-veil);">${escapeHtml(u.email)}</div></td>
                 <td><strong style="font-size:15px;color:${u.balance > 0 ? '#28754e' : '#ab334a'};">${formatVnd(u.balance)}</strong></td>
-                <td>${u.totalOrders || 0} đơn</td>
                 <td>
-                  <div>Đã mua: ${formatVnd(u.totalSpent || 0)}</div>
-                  <div style="font-size:11px;color:${u.totalProfit < 0 ? '#ab334a' : '#28754e'};">Lãi Admin: ${u.totalProfit > 0 ? '+' : ''}${formatVnd(u.totalProfit)}</div>
+                  <strong>${(isWeekMode ? (u.weekOrders ?? u.totalOrders) : u.totalOrders) || 0} đơn</strong>
+                  ${isWeekMode ? `<div style="font-size:11px;color:var(--color-fog-veil);">Tổng: ${u.totalOrders || 0} đơn</div>` : ''}
+                </td>
+                <td>
+                  <div>${isWeekMode ? 'Tuần này' : 'Đã mua'}: ${formatVnd((isWeekMode ? (u.weekSpent ?? u.totalSpent) : u.totalSpent) || 0)}</div>
+                  <div style="font-size:11px;color:${((isWeekMode ? (u.weekProfit ?? u.totalProfit) : u.totalProfit) || 0) < 0 ? '#ab334a' : '#28754e'};">${isWeekMode ? 'Lãi tuần' : 'Lãi Admin'}: ${((isWeekMode ? (u.weekProfit ?? u.totalProfit) : u.totalProfit) || 0) > 0 ? '+' : ''}${formatVnd((isWeekMode ? (u.weekProfit ?? u.totalProfit) : u.totalProfit) || 0)}</div>
+                  ${isWeekMode ? `<div style="font-size:10.5px;color:var(--color-fog-veil);">Tích lũy: ${formatVnd(u.totalSpent || 0)}</div>` : ''}
                 </td>
                 <td>
                   <span class="badge-tag ${u.isLocked ? 'red' : u.balance > 0 && !isMaintenance ? 'green' : 'amber'}">
@@ -4955,6 +5064,20 @@ function bindAdminCtvEvents() {
     const fields = Array.from(document.querySelectorAll('#mainViewContainer input')).map(el => [el.id, el.value]);
     renderCurrentView();
     for (const [id, value] of fields) { const input = document.getElementById(id); if (input) input.value = value; }
+  });
+  document.getElementById('btnCtvPeriodWeek')?.addEventListener('click', async () => {
+    state.adminOverviewPeriod = 'week';
+    renderCurrentView();
+  });
+  document.getElementById('btnCtvPeriodAll')?.addEventListener('click', () => {
+    state.adminOverviewPeriod = 'all';
+    renderCurrentView();
+  });
+  document.getElementById('adminCtvWeekSelect')?.addEventListener('change', async (ev) => {
+    state.adminOverviewWeekStart = ev.target.value || '';
+    state.adminOverviewPeriod = 'week';
+    await loadAdminOverview();
+    renderCurrentView();
   });
   document.getElementById('btnGotoStorageSetup')?.addEventListener('click', () => {
     switchView('admin_system');

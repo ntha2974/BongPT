@@ -2079,10 +2079,65 @@ let catalogCache = {
 };
 const catalogResponseCache = new Map();
 
-function getCurrentMondayStr() {
-  const monday = new Date(Date.now() + 7 * 60 * 60 * 1000);
-  monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
-  return monday.toISOString().slice(0, 10);
+const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+function getVnMondayWeekRange(weekStartStr = null, nowMs = Date.now()) {
+  let startVnMs;
+  if (typeof weekStartStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(weekStartStr.trim())) {
+    const [y, m, d] = weekStartStr.trim().split('-').map(Number);
+    const parsed = new Date(Date.UTC(y, m - 1, d));
+    if (Number.isFinite(parsed.getTime())) {
+      const offsetToMon = (parsed.getUTCDay() + 6) % 7;
+      startVnMs = Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate() - offsetToMon);
+    }
+  }
+  if (!Number.isFinite(startVnMs)) {
+    const vnNow = new Date(nowMs + VN_OFFSET_MS);
+    const offsetToMon = (vnNow.getUTCDay() + 6) % 7;
+    startVnMs = Date.UTC(vnNow.getUTCFullYear(), vnNow.getUTCMonth(), vnNow.getUTCDate() - offsetToMon);
+  }
+  const endVnMs = startVnMs + 6 * 86400 * 1000;
+  const startUtcMs = startVnMs - VN_OFFSET_MS;
+  const endExclusiveUtcMs = startUtcMs + WEEK_MS;
+  return {
+    weekStart: new Date(startVnMs).toISOString().slice(0, 10),
+    weekEnd: new Date(endVnMs).toISOString().slice(0, 10),
+    startMs: startUtcMs,
+    endExclusiveMs: endExclusiveUtcMs,
+    startIso: new Date(startUtcMs).toISOString(),
+    endExclusiveIso: new Date(endExclusiveUtcMs).toISOString(),
+  };
+}
+
+function getCurrentMondayStr(nowMs = Date.now()) {
+  return getVnMondayWeekRange(null, nowMs).weekStart;
+}
+
+function isTimestampInWeek(isoOrMs, weekRange) {
+  const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs || '');
+  return Number.isFinite(ms) && ms >= weekRange.startMs && ms < weekRange.endExclusiveMs;
+}
+
+function listAvailableWeekStarts(nowMs = Date.now()) {
+  const cur = getVnMondayWeekRange(null, nowMs);
+  const prev = getVnMondayWeekRange(null, cur.startMs - 1000);
+  const weeks = new Map();
+  weeks.set(cur.weekStart, { weekStart: cur.weekStart, weekEnd: cur.weekEnd, current: true });
+  weeks.set(prev.weekStart, { weekStart: prev.weekStart, weekEnd: prev.weekEnd, current: false });
+  const addTs = (iso) => {
+    const ms = Date.parse(iso || '');
+    if (!Number.isFinite(ms)) return;
+    const r = getVnMondayWeekRange(null, ms);
+    if (!weeks.has(r.weekStart)) {
+      weeks.set(r.weekStart, { weekStart: r.weekStart, weekEnd: r.weekEnd, current: r.weekStart === cur.weekStart });
+    }
+  };
+  for (const o of db?.localOrders || []) addTs(o?.createdAt);
+  for (const t of db?.transactions || []) addTs(t?.createdAt);
+  return Array.from(weeks.values())
+    .sort((a, b) => b.weekStart.localeCompare(a.weekStart))
+    .slice(0, 26);
 }
 
 const SETTINGS_KEYS_PATH =
@@ -4674,6 +4729,10 @@ function listPage(req, lists) {
   return result;
 }
 
+function isFullyRefundedCancellation(order) {
+  return order?.status === 'cancelled' && Number(order?.refundedAmount || 0) >= Number(order?.sellPrice || 0);
+}
+
 app.get('/api/settlements', requireAuth, async (req, res) => {
   try {
     const user = req.user;
@@ -4682,38 +4741,99 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
       const sLimit = settlementUserLimiter.hit(user.id, 60000, 45);
       if (!sLimit.allowed) return sendRateLimited(res, sLimit.retryAfterSec);
     }
-    const weekStart = String(req.query.week_start || getCurrentMondayStr());
+    const weekRange = getVnMondayWeekRange(req.query.week_start);
+    const weekStart = weekRange.weekStart;
+    const weekEnd = weekRange.weekEnd;
+    const weekOnly = req.query.week_only === '1';
+    const availableWeeks = listAvailableWeekStarts();
+
+    const baseTrx = isAdmin ? db.transactions : db.transactions.filter(t => t.userId === user.id);
+    const weekTrx = baseTrx.filter(t => isTimestampInWeek(t.createdAt, weekRange));
+    const displayTrx = weekOnly ? weekTrx : baseTrx;
 
     if (req.query.paged === '1' && req.query.only === 'transactions') {
-      const rows = isAdmin ? db.transactions : db.transactions.filter(t => t.userId === user.id);
-      return res.json({ success: true, ...listPage(req, { transactions: rows }) });
+      return res.json({ success: true, weekStart, weekEnd, ...listPage(req, { transactions: displayTrx }) });
     }
     if (isAdmin) {
       const hnSettle = await hnApiCall(`/api/seller-settlements?week_start=${encodeURIComponent(weekStart)}`, 'GET', null, true, 5500).catch(
         () => ({ data: null })
       );
+      const ctvIds = new Set(db.users.filter(u => u.role === 'ctv').map(u => u.id));
+      let orderCount = 0;
+      let ctvOrderCount = 0;
+      let ctvRevenue = 0;
+      let ctvCost = 0;
+      let ctvProfit = 0;
+      let totalRevenue = 0;
+      let totalCost = 0;
+      for (const o of db.localOrders) {
+        if (!isTimestampInWeek(o.createdAt, weekRange)) continue;
+        const { revenue, cost, profit } = netOrderAmounts(o);
+        const counted = !isFullyRefundedCancellation(o);
+        if (counted) orderCount += 1;
+        totalRevenue += revenue;
+        totalCost += cost;
+        if (ctvIds.has(o.placedBy?.id) || o.placedBy?.role === 'ctv') {
+          if (counted) ctvOrderCount += 1;
+          ctvRevenue += revenue;
+          ctvCost += cost;
+          ctvProfit += profit;
+        }
+      }
+      const totalTopup = weekTrx
+        .filter(t => t.type === 'admin_topup' && Number(t.amount) > 0)
+        .reduce((sum, t) => sum + Number(t.amount || 0), 0);
       res.json({
         success: true,
         mode: 'admin',
         weekStart,
+        weekEnd,
+        availableWeeks,
+        weekSummary: {
+          weekStart,
+          weekEnd,
+          orderCount,
+          ctvOrderCount,
+          ctvRevenue,
+          ctvCost,
+          ctvProfit,
+          totalRevenue,
+          totalCost,
+          totalProfit: totalRevenue - totalCost,
+          totalTopup,
+          transactionCount: weekTrx.length,
+        },
         hnSettlement: req.query.paged === '1' ? { weekly_limit: hnSettle?.data?.weekly_limit } : hnSettle?.data || null,
-        ...(req.query.paged === '1' ? listPage(req, { transactions: db.transactions }) : { localOrders: db.localOrders, transactions: db.transactions.slice(0, 100) }),
+        ...(req.query.paged === '1' ? listPage(req, { transactions: displayTrx }) : { localOrders: db.localOrders, transactions: displayTrx.slice(0, 100) }),
       });
     } else {
       const myOrders = db.localOrders.filter((o) => o.status !== 'cancelled' && o.placedBy?.id === user.id);
-      const myTrx = db.transactions.filter((t) => t.userId === user.id);
-      const totalSpent = Math.max(0, -db.transactions.filter(t => t.userId === user.id && ['order_debit', 'order_hold', 'order_release', 'order_refund'].includes(t.type)).reduce((sum, t) => sum + Number(t.amount || 0), 0));
+      const myWeekOrders = myOrders.filter((o) => isTimestampInWeek(o.createdAt, weekRange));
+      const totalSpent = Math.max(0, -baseTrx.filter(t => ['order_debit', 'order_hold', 'order_release', 'order_refund'].includes(t.type)).reduce((sum, t) => sum + Number(t.amount || 0), 0));
+      const weekSpent = Math.max(0, -weekTrx.filter(t => ['order_debit', 'order_hold', 'order_release', 'order_refund'].includes(t.type)).reduce((sum, t) => sum + Number(t.amount || 0), 0));
+      const weekTopup = weekTrx.filter(t => t.type === 'admin_topup' && Number(t.amount) > 0).reduce((sum, t) => sum + Number(t.amount || 0), 0);
       res.json({
         success: true,
         mode: 'ctv',
         weekStart,
+        weekEnd,
+        availableWeeks,
         summary: {
           orderCount: myOrders.length,
           totalSpent,
           currentBalance: user.balance,
         },
-        ...(req.query.paged === '1' ? listPage(req, { transactions: myTrx }) : {
-          orders: myOrders.map(order => publicOrder({ ...order, note: null }, false)), transactions: myTrx.slice(0, 100),
+        weekSummary: {
+          weekStart,
+          weekEnd,
+          orderCount: myWeekOrders.length,
+          totalSpent: weekSpent,
+          totalTopup: weekTopup,
+          currentBalance: user.balance,
+          transactionCount: weekTrx.length,
+        },
+        ...(req.query.paged === '1' ? listPage(req, { transactions: displayTrx }) : {
+          orders: myOrders.map(order => publicOrder({ ...order, note: null }, false)), transactions: displayTrx.slice(0, 100),
         }),
       });
     }
@@ -4736,20 +4856,44 @@ function netOrderAmounts(order) {
 }
 
 app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
-  const weekStart = getCurrentMondayStr();
+  const weekRange = getVnMondayWeekRange(req.query.week_start);
+  const weekStart = weekRange.weekStart;
+  const weekEnd = weekRange.weekEnd;
   const settlement = req.query.only ? null : await hnApiCall(`/api/seller-settlements?week_start=${weekStart}`, 'GET', null, true, 4500).catch(() => null);
   const spent = settlement?.data?.weekly_limit?.spent;
   const sourceSpent = (typeof spent === 'number' || (typeof spent === 'string' && /^\d+$/.test(spent))) && Number.isSafeInteger(Number(spent)) && Number(spent) >= 0
     ? Number(spent) : null;
   const orderStatsByCtv = new Map();
+  let weekOrderTotal = 0;
+  let weekCtvSell = 0;
+  let weekCtvCost = 0;
+  let weekCtvProfit = 0;
+  const activeCtvIds = new Set(db.users.filter(u => u.role === 'ctv').map(u => u.id));
   for (const o of db.localOrders) {
     const uid = o.placedBy?.id;
+    const { revenue, cost, profit } = netOrderAmounts(o);
+    const inWeek = isTimestampInWeek(o.createdAt, weekRange);
+    const countedInWeek = inWeek && !isFullyRefundedCancellation(o);
+    if (inWeek && (activeCtvIds.has(uid) || o.placedBy?.role === 'ctv')) {
+      if (countedInWeek) weekOrderTotal += 1;
+      weekCtvSell += revenue;
+      weekCtvCost += cost;
+      weekCtvProfit += profit;
+    }
     if (!uid) continue;
-    const st = orderStatsByCtv.get(uid) || { orderCount: 0, totalSell: 0, totalProfit: 0, lastOrderAt: null };
+    const st = orderStatsByCtv.get(uid) || {
+      orderCount: 0, totalSell: 0, totalProfit: 0,
+      weekOrderCount: 0, weekSell: 0, weekProfit: 0,
+      lastOrderAt: null,
+    };
     st.orderCount += 1;
-    const { revenue, profit } = netOrderAmounts(o);
     st.totalSell += revenue;
     st.totalProfit += profit;
+    if (inWeek) {
+      if (countedInWeek) st.weekOrderCount += 1;
+      st.weekSell += revenue;
+      st.weekProfit += profit;
+    }
     if (!st.lastOrderAt || String(o.createdAt || '') > st.lastOrderAt) st.lastOrderAt = o.createdAt || null;
     orderStatsByCtv.set(uid, st);
   }
@@ -4757,12 +4901,18 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
     .filter(u => u.role === 'ctv')
     .map(u => {
       const base = sanitizeUser(u);
-      const st = orderStatsByCtv.get(u.id) || { orderCount: 0, totalSell: 0, totalProfit: 0, lastOrderAt: null };
+      const st = orderStatsByCtv.get(u.id) || {
+        orderCount: 0, totalSell: 0, totalProfit: 0,
+        weekOrderCount: 0, weekSell: 0, weekProfit: 0,
+        lastOrderAt: null,
+      };
       return { ...base, ...st };
     });
   const totalBalance = ctvs.reduce((sum, ctv) => sum + Number(ctv.balance || 0), 0);
   res.json({ success: true, storageHealthy,
-    payment: { weekStart, sourceSpent, totalBalance, amount: sourceSpent === null ? null : sourceSpent + totalBalance },
+    weekSummary: { weekStart, weekEnd, orderCount: weekOrderTotal, ctvSell: weekCtvSell, ctvCost: weekCtvCost, ctvProfit: weekCtvProfit },
+    availableWeeks: listAvailableWeekStarts(),
+    payment: { weekStart, weekEnd, sourceSpent, totalBalance, amount: sourceSpent === null ? null : sourceSpent + totalBalance },
     ...listPage(req, {
       ctvs,
       intents: db.orderIntents.filter(i => ['processing', 'uncertain'].includes(i.status) || i.requiresReview),
@@ -4777,6 +4927,7 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
   if (!ctv) {
     return res.status(404).json({ success: false, message: 'Không tìm thấy tài khoản CTV này.' });
   }
+  const weekRange = getVnMondayWeekRange(req.query.week_start);
   const ctvOrders = db.localOrders
     .filter(o => o.placedBy?.id === ctv.id)
     .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
@@ -4787,22 +4938,43 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
   let completedCount = 0;
   let runningCount = 0;
   let cancelledCount = 0;
+  let weekOrderCount = 0;
+  let weekCompletedCount = 0;
+  let weekRunningCount = 0;
+  let weekCancelledCount = 0;
+  let weekSell = 0;
+  let weekCost = 0;
+  let weekProfit = 0;
   for (const o of ctvOrders) {
     const amounts = netOrderAmounts(o);
+    const inWeek = isTimestampInWeek(o.createdAt, weekRange);
     totalSell += amounts.revenue;
     totalCost += amounts.cost;
     totalProfit += amounts.profit;
     if (o.status === 'cancelled') {
       cancelledCount += 1;
+    } else if (o.status === 'completed') {
+      completedCount += 1;
     } else {
-      if (o.status === 'completed') completedCount += 1;
-      else runningCount += 1;
+      runningCount += 1;
+    }
+    if (inWeek) {
+      if (!isFullyRefundedCancellation(o)) weekOrderCount += 1;
+      weekSell += amounts.revenue;
+      weekCost += amounts.cost;
+      weekProfit += amounts.profit;
+      if (o.status === 'cancelled') weekCancelledCount += 1;
+      else if (o.status === 'completed') weekCompletedCount += 1;
+      else weekRunningCount += 1;
     }
   }
 
   const ctvTransactions = db.transactions.filter(t => t.userId === ctv.id);
   const totalTopup = ctvTransactions
     .filter(t => t.type === 'admin_topup' && Number(t.amount) > 0)
+    .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+  const weekTopup = ctvTransactions
+    .filter(t => t.type === 'admin_topup' && Number(t.amount) > 0 && isTimestampInWeek(t.createdAt, weekRange))
     .reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
   const ctvEvents = db.auditLog
@@ -4822,6 +4994,8 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
     ctv: sanitizeUser(ctv),
     summary: {
       balance: Number(ctv.balance || 0),
+      weekStart: weekRange.weekStart,
+      weekEnd: weekRange.weekEnd,
       orderCount: ctvOrders.length,
       completedCount,
       runningCount,
@@ -4830,6 +5004,14 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
       totalCost,
       totalProfit,
       totalTopup,
+      weekOrderCount,
+      weekCompletedCount,
+      weekRunningCount,
+      weekCancelledCount,
+      weekSell,
+      weekCost,
+      weekProfit,
+      weekTopup,
       lastOrderAt: ctvOrders[0]?.createdAt || null,
     },
     ...page,
@@ -4977,8 +5159,11 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     }
   } catch {}
 
+  const weekRange = getVnMondayWeekRange(req.query.week_start);
   const ctvList = db.users.filter(u => u.role === 'ctv').map(u => ({
-    ...sanitizeUser(u), totalOrders: 0, totalSpent: 0, totalProfit: 0,
+    ...sanitizeUser(u),
+    totalOrders: 0, totalSpent: 0, totalProfit: 0,
+    weekOrders: 0, weekSpent: 0, weekProfit: 0,
   }));
   if (req.query.selected) {
     const index = ctvList.findIndex(u => u.id === req.query.selected);
@@ -4989,24 +5174,48 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
   let ctvProfit = 0;
   let totalRevenue = 0;
   let totalCost = 0;
+  let weekCtvRevenue = 0;
+  let weekCtvProfit = 0;
+  let weekCtvOrders = 0;
+  let weekTotalRevenue = 0;
+  let weekTotalCost = 0;
+  let weekTotalOrders = 0;
   for (const order of db.localOrders) {
     const { revenue, cost, profit } = netOrderAmounts(order);
+    const inWeek = isTimestampInWeek(order.createdAt, weekRange);
+    const countedInWeek = inWeek && !isFullyRefundedCancellation(order);
     totalRevenue += revenue;
     totalCost += cost;
+    if (inWeek) {
+      weekTotalRevenue += revenue;
+      weekTotalCost += cost;
+      if (countedInWeek) weekTotalOrders += 1;
+    }
     const ctv = ctvById.get(order.placedBy?.id);
     if (ctv || order.placedBy?.role === 'ctv') {
       ctvRevenue += revenue;
       ctvProfit += profit;
+      if (inWeek) {
+        weekCtvRevenue += revenue;
+        weekCtvProfit += profit;
+        if (countedInWeek) weekCtvOrders += 1;
+      }
     }
     if (ctv) {
       ctv.totalOrders++;
       ctv.totalSpent += revenue;
       ctv.totalProfit += profit;
+      if (inWeek) {
+        if (countedInWeek) ctv.weekOrders++;
+        ctv.weekSpent += revenue;
+        ctv.weekProfit += profit;
+      }
     }
   }
 
   const totalLocalOrders = db.localOrders.length;
   const totalProfit = totalRevenue - totalCost;
+  const weekTotalProfit = weekTotalRevenue - weekTotalCost;
   if (req.query.paged === '1' && req.query.only === 'ctvs') {
     return res.json({ success: true, ...listPage(req, { ctvs: ctvList }) });
   }
@@ -5046,6 +5255,16 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
       },
     },
     stats: {
+      weekStart: weekRange.weekStart,
+      weekEnd: weekRange.weekEnd,
+      availableWeeks: listAvailableWeekStarts(),
+      weekCtvRevenue,
+      weekCtvProfit,
+      weekCtvOrders,
+      weekTotalOrders,
+      weekTotalRevenue,
+      weekTotalCost,
+      weekTotalProfit,
       ctvRevenue,
       ctvProfit,
       totalLocalOrders,

@@ -2404,3 +2404,86 @@ test('DDoS shield keeps /api/health and logged-in sessions alive, drops unknown 
   assert.equal((await fetch(`${server.base}/api/health`)).status, 200);
   assert.equal((await fetch(`${server.base}/api/auth/me`, { headers: { Authorization: `Bearer ${ctvToken}` } })).status, 200);
 });
+
+test('weekly accounting isolates current Monday-Sunday VN week from prior week across overview, monitor, and settlements', async t => {
+  // Compute exact current Monday 00:00 VN (UTC+7) so test stays deterministic on any date
+  const VN = 7 * 60 * 60 * 1000;
+  const vnNow = new Date(Date.now() + VN);
+  const offsetMon = (vnNow.getUTCDay() + 6) % 7;
+  const monVnMs = Date.UTC(vnNow.getUTCFullYear(), vnNow.getUTCMonth(), vnNow.getUTCDate() - offsetMon);
+  const monUtcMs = monVnMs - VN;
+  const prevMonStr = new Date(monVnMs - 7 * 86400 * 1000).toISOString().slice(0, 10);
+  const curMonStr = new Date(monVnMs).toISOString().slice(0, 10);
+
+  const lastWeekIso = new Date(monUtcMs - 1000).toISOString(); // Sunday 23:59:59 VN
+  const thisWeekIso = new Date(monUtcMs + 1000).toISOString(); // Monday 00:00:01 VN
+
+  const server = await startTestServer(t, async (url) => {
+    const u = new URL(url);
+    if (u.pathname === '/api/seller-settlements') {
+      const ws = u.searchParams.get('week_start');
+      return { ok: true, status: 200, json: async () => ({ data: { weekly_limit: { limit: 50000000, spent: ws === curMonStr ? 10000 : 500000, remaining: 49990000 } } }) };
+    }
+    return financeSource()(url, {});
+  }, {
+    seed(data) {
+      data.localOrders.push(
+        { id: 'ord-prev', remoteOrderId: 1, category: 'buff_tim', categoryName: 'Buff Tim', summary: 'Old', sellPrice: 550000, costPrice: 500000, markupAmount: 50000, status: 'completed', isActive: false, placedBy: { id: 'seller', name: 'Seller', role: 'ctv' }, createdAt: lastWeekIso },
+        { id: 'ord-cur', remoteOrderId: 2, category: 'buff_tim', categoryName: 'Buff Tim', summary: 'New', sellPrice: 12000, costPrice: 10000, markupAmount: 2000, status: 'pending', isActive: true, placedBy: { id: 'seller', name: 'Seller', role: 'ctv' }, createdAt: thisWeekIso },
+        { id: 'ord-cur-cancelled', remoteOrderId: 3, category: 'buff_tim', categoryName: 'Buff Tim', summary: 'Refunded', sellPrice: 8000, costPrice: 6000, refundedAmount: 8000, sourceRefunded: 6000, markupAmount: 2000, status: 'cancelled', isActive: false, placedBy: { id: 'seller', name: 'Seller', role: 'ctv' }, createdAt: thisWeekIso }
+      );
+      data.transactions.push(
+        { id: 'tx-prev', userId: 'seller', userName: 'Seller', type: 'order_debit', amount: -550000, balanceAfter: 50000, note: 'Old week', createdAt: lastWeekIso },
+        { id: 'tx-cur', userId: 'seller', userName: 'Seller', type: 'order_debit', amount: -12000, balanceAfter: 38000, note: 'New week', createdAt: thisWeekIso }
+      );
+    },
+  });
+
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+  const seller = (await server.login('seller', 'seller-test-password')).body.token;
+
+  // 1. Overview defaults to current week (only 12,000 revenue / 2,000 profit / 1 order) while preserving all-time totals
+  const ovCur = (await server.request('/api/admin/overview', 'GET', admin)).body;
+  assert.equal(ovCur.stats.weekStart, curMonStr);
+  assert.equal(ovCur.stats.weekCtvRevenue, 12000);
+  assert.equal(ovCur.stats.weekCtvProfit, 2000);
+  assert.equal(ovCur.stats.weekCtvOrders, 1);
+  assert.equal(ovCur.stats.ctvRevenue, 562000);
+  assert.equal(ovCur.ctvs[0].weekOrders, 1);
+  assert.equal(ovCur.ctvs[0].weekSpent, 12000);
+  assert.equal(ovCur.ctvs[0].weekProfit, 2000);
+  assert.equal(ovCur.ctvs[0].totalSpent, 562000);
+
+  // 2. Overview for previous week returns exact previous-week figures (550,000 / 50,000)
+  const ovPrev = (await server.request(`/api/admin/overview?week_start=${prevMonStr}`, 'GET', admin)).body;
+  assert.equal(ovPrev.stats.weekStart, prevMonStr);
+  assert.equal(ovPrev.stats.weekCtvRevenue, 550000);
+  assert.equal(ovPrev.stats.weekCtvProfit, 50000);
+  assert.equal(ovPrev.stats.weekCtvOrders, 1);
+
+  // 3. Monitor & per-CTV detail report exact weekly numbers
+  const mon = (await server.request('/api/admin/monitor', 'GET', admin)).body;
+  assert.equal(mon.weekSummary.ctvSell, 12000);
+  assert.equal(mon.weekSummary.ctvProfit, 2000);
+  assert.equal(mon.weekSummary.orderCount, 1);
+  assert.equal(mon.ctvs[0].weekSell, 12000);
+  assert.equal(mon.ctvs[0].weekOrderCount, 1);
+
+  const det = (await server.request('/api/admin/monitor/ctv/seller', 'GET', admin)).body;
+  assert.equal(det.summary.weekSell, 12000);
+  assert.equal(det.summary.weekProfit, 2000);
+  assert.equal(det.summary.weekOrderCount, 1);
+
+  // 4. Settlements with week_only=1 filters transactions & weekly totals strictly to selected week
+  const settleAdmin = (await server.request('/api/settlements?paged=1&week_only=1', 'GET', admin)).body;
+  assert.equal(settleAdmin.weekStart, curMonStr);
+  assert.equal(settleAdmin.weekSummary.ctvRevenue, 12000);
+  assert.equal(settleAdmin.weekSummary.ctvProfit, 2000);
+  assert.deepEqual(settleAdmin.transactions.map(x => x.id), ['tx-cur']);
+
+  const settleCtvPrev = (await server.request(`/api/settlements?paged=1&week_only=1&week_start=${prevMonStr}`, 'GET', seller)).body;
+  assert.equal(settleCtvPrev.weekStart, prevMonStr);
+  assert.equal(settleCtvPrev.weekSummary.orderCount, 1);
+  assert.equal(settleCtvPrev.weekSummary.totalSpent, 550000);
+  assert.deepEqual(settleCtvPrev.transactions.map(x => x.id), ['tx-prev']);
+});
