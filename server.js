@@ -769,6 +769,160 @@ function readSeed(requireFile = false) {
   }
 }
 
+const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const DATA_RETENTION_DAYS = 14;
+const DATA_RETENTION_MS = DATA_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const RETENTION_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const PRUNABLE_TX_TYPES = new Set(['order_debit', 'order_hold', 'order_release', 'order_refund']);
+let lastRetentionPruneAt = 0;
+
+function getVnMondayWeekRange(weekStartStr = null, nowMs = Date.now()) {
+  let startVnMs;
+  if (typeof weekStartStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(weekStartStr.trim())) {
+    const [y, m, d] = weekStartStr.trim().split('-').map(Number);
+    const parsed = new Date(Date.UTC(y, m - 1, d));
+    if (Number.isFinite(parsed.getTime())) {
+      const offsetToMon = (parsed.getUTCDay() + 6) % 7;
+      startVnMs = Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate() - offsetToMon);
+    }
+  }
+  if (!Number.isFinite(startVnMs)) {
+    const vnNow = new Date(nowMs + VN_OFFSET_MS);
+    const offsetToMon = (vnNow.getUTCDay() + 6) % 7;
+    startVnMs = Date.UTC(vnNow.getUTCFullYear(), vnNow.getUTCMonth(), vnNow.getUTCDate() - offsetToMon);
+  }
+  const endVnMs = startVnMs + 6 * 86400 * 1000;
+  const startUtcMs = startVnMs - VN_OFFSET_MS;
+  const endExclusiveUtcMs = startUtcMs + WEEK_MS;
+  return {
+    weekStart: new Date(startVnMs).toISOString().slice(0, 10),
+    weekEnd: new Date(endVnMs).toISOString().slice(0, 10),
+    startMs: startUtcMs,
+    endExclusiveMs: endExclusiveUtcMs,
+    startIso: new Date(startUtcMs).toISOString(),
+    endExclusiveIso: new Date(endExclusiveUtcMs).toISOString(),
+  };
+}
+
+function getCurrentMondayStr(nowMs = Date.now()) {
+  return getVnMondayWeekRange(null, nowMs).weekStart;
+}
+
+function isTimestampInWeek(isoOrMs, weekRange) {
+  const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs || '');
+  return Number.isFinite(ms) && ms >= weekRange.startMs && ms < weekRange.endExclusiveMs;
+}
+
+function listAvailableWeekStarts(nowMs = Date.now()) {
+  const cur = getVnMondayWeekRange(null, nowMs);
+  const prev = getVnMondayWeekRange(null, cur.startMs - 1000);
+  const weeks = new Map();
+  weeks.set(cur.weekStart, { weekStart: cur.weekStart, weekEnd: cur.weekEnd, current: true });
+  weeks.set(prev.weekStart, { weekStart: prev.weekStart, weekEnd: prev.weekEnd, current: false });
+  const addTs = (iso) => {
+    const ms = Date.parse(iso || '');
+    if (!Number.isFinite(ms)) return;
+    const r = getVnMondayWeekRange(null, ms);
+    if (!weeks.has(r.weekStart)) {
+      weeks.set(r.weekStart, { weekStart: r.weekStart, weekEnd: r.weekEnd, current: r.weekStart === cur.weekStart });
+    }
+  };
+  for (const o of db?.localOrders || []) addTs(o?.createdAt);
+  for (const t of db?.transactions || []) addTs(t?.createdAt);
+  return Array.from(weeks.values())
+    .sort((a, b) => b.weekStart.localeCompare(a.weekStart))
+    .slice(0, 26);
+}
+
+function getRetentionCutoffMs(nowMs = Date.now()) {
+  // Retain at least 14 full days AND never cut inside the previous Vietnam week (Mon-Sun).
+  const curWeek = getVnMondayWeekRange(null, nowMs);
+  const prevWeekStartMs = curWeek.startMs - WEEK_MS;
+  return Math.min(prevWeekStartMs, nowMs - DATA_RETENTION_MS);
+}
+
+function isSettledOrderSafeToPrune(order, cutoffMs) {
+  const ts = Date.parse(order?.createdAt || '');
+  if (!Number.isFinite(ts) || ts >= cutoffMs) return false;
+  if (!['completed', 'cancelled'].includes(order.status)) return false;
+  if (order.weatherDeletePending || order.requiresReview || order.refundPending || order.cancelRequested) return false;
+  if (order.status === 'cancelled' && Number(order.refundedAmount || 0) < Number(order.sellPrice || 0)) return false;
+  return true;
+}
+
+// Keep Admin & CTV accounts, wallet balances, settings, top-up/deduct records, and active orders permanently;
+// auto-prune settled orders, order-level ledger noise, settled intents, audit logs, and expired sessions > 14 days.
+function pruneExpiredData(nowMs = Date.now()) {
+  if (!db) return { changed: false, removedOrders: 0, removedTransactions: 0, removedIntents: 0, removedAudit: 0, removedSessions: 0 };
+  const cutoffMs = getRetentionCutoffMs(nowMs);
+  lastRetentionPruneAt = nowMs;
+
+  const keptOrders = [];
+  const protectedIds = new Set();
+  for (const order of db.localOrders || []) {
+    if (isSettledOrderSafeToPrune(order, cutoffMs)) continue;
+    keptOrders.push(order);
+    if (order?.id) protectedIds.add(order.id);
+    if (order?.intentId) protectedIds.add(order.intentId);
+  }
+  const removedOrders = (db.localOrders?.length || 0) - keptOrders.length;
+
+  const keptIntents = [];
+  for (const intent of db.orderIntents || []) {
+    const ts = Date.parse(intent?.createdAt || '');
+    const oldSettled =
+      Number.isFinite(ts) &&
+      ts < cutoffMs &&
+      !['processing', 'uncertain'].includes(intent.status) &&
+      !intent.requiresReview &&
+      !protectedIds.has(intent.id);
+    if (oldSettled) continue;
+    keptIntents.push(intent);
+    if (intent?.id) protectedIds.add(intent.id);
+  }
+  const removedIntents = (db.orderIntents?.length || 0) - keptIntents.length;
+
+  const keptTransactions = [];
+  for (const tx of db.transactions || []) {
+    const ts = Date.parse(tx?.createdAt || '');
+    const isOldOrderTx =
+      Number.isFinite(ts) &&
+      ts < cutoffMs &&
+      PRUNABLE_TX_TYPES.has(tx?.type) &&
+      !protectedIds.has(tx.id) &&
+      (!tx.intentId || !protectedIds.has(tx.intentId)) &&
+      (!tx.orderId || !protectedIds.has(tx.orderId));
+    if (isOldOrderTx) continue;
+    keptTransactions.push(tx);
+  }
+  const removedTransactions = (db.transactions?.length || 0) - keptTransactions.length;
+
+  let keptAudit = (db.auditLog || []).filter((e) => {
+    const ts = Date.parse(e?.createdAt || '');
+    return !Number.isFinite(ts) || ts >= cutoffMs;
+  });
+  if (keptAudit.length > 2000) keptAudit = keptAudit.slice(0, 2000);
+  const removedAudit = (db.auditLog?.length || 0) - keptAudit.length;
+
+  let removedSessions = 0;
+  for (const [tok, sess] of Object.entries(db.sessions || {})) {
+    if (!sess || !Number.isFinite(sess.createdAt) || nowMs - Number(sess.createdAt) > SESSION_TTL_MS) {
+      delete db.sessions[tok];
+      removedSessions += 1;
+    }
+  }
+
+  const changed = removedOrders > 0 || removedTransactions > 0 || removedIntents > 0 || removedAudit > 0 || removedSessions > 0;
+  if (changed) {
+    db.localOrders = keptOrders;
+    db.orderIntents = keptIntents;
+    db.transactions = keptTransactions;
+    db.auditLog = keptAudit;
+  }
+  return { changed, removedOrders, removedTransactions, removedIntents, removedAudit, removedSessions };
+}
+
 const importOnly = process.argv?.includes('--import-json');
 if (importOnly && !process.env.DATABASE_URL) throw new Error('Cần DATABASE_URL để nhập PostgreSQL.');
 let db;
@@ -783,11 +937,13 @@ if (process.env.DATABASE_URL) {
   }
   const loaded = normalizeDb(postgres.state);
   db = loaded.data;
-  if (loaded.migrated) await saveDb(db);
+  const pruned = pruneExpiredData();
+  if (loaded.migrated || pruned.changed) await saveDb(db);
 } else {
   const loaded = readSeed();
   db = loaded.data;
-  if (loaded.migrated) await saveDb(db);
+  const pruned = pruneExpiredData();
+  if (loaded.migrated || pruned.changed) await saveDb(db);
 }
 
 function pushAuditRecord(actor, action, details = {}) {
@@ -796,7 +952,7 @@ function pushAuditRecord(actor, action, details = {}) {
     actorRole: actor.role, action: String(action).slice(0, 160), details,
     createdAt: new Date().toISOString(),
   });
-  if (db.auditLog.length > 5000) db.auditLog = db.auditLog.slice(0, 5000);
+  if (db.auditLog.length > 2000) db.auditLog = db.auditLog.slice(0, 2000);
 }
 
 function validMoney(value, allowZero = true) {
@@ -2078,67 +2234,6 @@ let catalogCache = {
   raw: null,
 };
 const catalogResponseCache = new Map();
-
-const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
-const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
-
-function getVnMondayWeekRange(weekStartStr = null, nowMs = Date.now()) {
-  let startVnMs;
-  if (typeof weekStartStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(weekStartStr.trim())) {
-    const [y, m, d] = weekStartStr.trim().split('-').map(Number);
-    const parsed = new Date(Date.UTC(y, m - 1, d));
-    if (Number.isFinite(parsed.getTime())) {
-      const offsetToMon = (parsed.getUTCDay() + 6) % 7;
-      startVnMs = Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate() - offsetToMon);
-    }
-  }
-  if (!Number.isFinite(startVnMs)) {
-    const vnNow = new Date(nowMs + VN_OFFSET_MS);
-    const offsetToMon = (vnNow.getUTCDay() + 6) % 7;
-    startVnMs = Date.UTC(vnNow.getUTCFullYear(), vnNow.getUTCMonth(), vnNow.getUTCDate() - offsetToMon);
-  }
-  const endVnMs = startVnMs + 6 * 86400 * 1000;
-  const startUtcMs = startVnMs - VN_OFFSET_MS;
-  const endExclusiveUtcMs = startUtcMs + WEEK_MS;
-  return {
-    weekStart: new Date(startVnMs).toISOString().slice(0, 10),
-    weekEnd: new Date(endVnMs).toISOString().slice(0, 10),
-    startMs: startUtcMs,
-    endExclusiveMs: endExclusiveUtcMs,
-    startIso: new Date(startUtcMs).toISOString(),
-    endExclusiveIso: new Date(endExclusiveUtcMs).toISOString(),
-  };
-}
-
-function getCurrentMondayStr(nowMs = Date.now()) {
-  return getVnMondayWeekRange(null, nowMs).weekStart;
-}
-
-function isTimestampInWeek(isoOrMs, weekRange) {
-  const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs || '');
-  return Number.isFinite(ms) && ms >= weekRange.startMs && ms < weekRange.endExclusiveMs;
-}
-
-function listAvailableWeekStarts(nowMs = Date.now()) {
-  const cur = getVnMondayWeekRange(null, nowMs);
-  const prev = getVnMondayWeekRange(null, cur.startMs - 1000);
-  const weeks = new Map();
-  weeks.set(cur.weekStart, { weekStart: cur.weekStart, weekEnd: cur.weekEnd, current: true });
-  weeks.set(prev.weekStart, { weekStart: prev.weekStart, weekEnd: prev.weekEnd, current: false });
-  const addTs = (iso) => {
-    const ms = Date.parse(iso || '');
-    if (!Number.isFinite(ms)) return;
-    const r = getVnMondayWeekRange(null, ms);
-    if (!weeks.has(r.weekStart)) {
-      weeks.set(r.weekStart, { weekStart: r.weekStart, weekEnd: r.weekEnd, current: r.weekStart === cur.weekStart });
-    }
-  };
-  for (const o of db?.localOrders || []) addTs(o?.createdAt);
-  for (const t of db?.transactions || []) addTs(t?.createdAt);
-  return Array.from(weeks.values())
-    .sort((a, b) => b.weekStart.localeCompare(a.weekStart))
-    .slice(0, 26);
-}
 
 const SETTINGS_KEYS_PATH =
   '/api/settings?keys=is_send_task,is_send_fruitorder,is_send_fruitorder_coin,is_send_fruitorder_fruit,is_send_farmgiftorder,is_send_mailgiftorder,is_send_guestbookorder,is_send_bufftimorder,is_send_buffluotxemorder,is_send_buffsaoorder,is_send_weatherbufforder,min_coin_per_fruit,max_coin_for_fruit_order,max_fruits_per_customer_per_day,is_buff_sao_custom_quantity,is_buff_tim_custom_quantity';
@@ -4741,7 +4836,10 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
       const sLimit = settlementUserLimiter.hit(user.id, 60000, 45);
       if (!sLimit.allowed) return sendRateLimited(res, sLimit.retryAfterSec);
     }
-    const weekRange = getVnMondayWeekRange(req.query.week_start);
+    if (Date.now() - lastRetentionPruneAt >= RETENTION_CHECK_INTERVAL_MS && storageHealthy) {
+    if (pruneExpiredData().changed) req.needsSave = true;
+  }
+  const weekRange = getVnMondayWeekRange(req.query.week_start);
     const weekStart = weekRange.weekStart;
     const weekEnd = weekRange.weekEnd;
     const weekOnly = req.query.week_only === '1';
@@ -4856,6 +4954,9 @@ function netOrderAmounts(order) {
 }
 
 app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
+  if (Date.now() - lastRetentionPruneAt >= RETENTION_CHECK_INTERVAL_MS && storageHealthy) {
+    if (pruneExpiredData().changed) req.needsSave = true;
+  }
   const weekRange = getVnMondayWeekRange(req.query.week_start);
   const weekStart = weekRange.weekStart;
   const weekEnd = weekRange.weekEnd;
@@ -4926,6 +5027,9 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
   const ctv = db.users.find(u => u.id === req.params.id && u.role === 'ctv');
   if (!ctv) {
     return res.status(404).json({ success: false, message: 'Không tìm thấy tài khoản CTV này.' });
+  }
+  if (Date.now() - lastRetentionPruneAt >= RETENTION_CHECK_INTERVAL_MS && storageHealthy) {
+    if (pruneExpiredData().changed) req.needsSave = true;
   }
   const weekRange = getVnMondayWeekRange(req.query.week_start);
   const ctvOrders = db.localOrders
@@ -5159,6 +5263,9 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     }
   } catch {}
 
+  if (Date.now() - lastRetentionPruneAt >= RETENTION_CHECK_INTERVAL_MS && storageHealthy) {
+    if (pruneExpiredData().changed) req.needsSave = true;
+  }
   const weekRange = getVnMondayWeekRange(req.query.week_start);
   const ctvList = db.users.filter(u => u.role === 'ctv').map(u => ({
     ...sanitizeUser(u),
@@ -5830,6 +5937,16 @@ app.use((req, res) => {
 const httpServer = app.listen(PORT, HOST, async () => {
   ensureProtectedAssets();
   console.log(`ebongiu Server running at http://localhost:${PORT} (storage: ${postgres ? 'postgresql' : 'json'})`);
+  if (typeof setInterval === 'function') {
+    const retentionTimer = setInterval(() => {
+      if (!storageHealthy) return;
+      const pruned = pruneExpiredData();
+      if (pruned.changed) {
+        saveDb(db).catch(err => console.warn('Retention cleanup save warning:', err?.message || err));
+      }
+    }, RETENTION_CHECK_INTERVAL_MS);
+    retentionTimer.unref?.();
+  }
   try {
     await hnApiCall('/api/settings?keys=is_send_task', 'GET', null, true, 5500);
     console.log('HoanNguyen API verified via HTTPS.');

@@ -2487,3 +2487,61 @@ test('weekly accounting isolates current Monday-Sunday VN week from prior week a
   assert.equal(settleCtvPrev.weekSummary.totalSpent, 550000);
   assert.deepEqual(settleCtvPrev.transactions.map(x => x.id), ['tx-prev']);
 });
+
+test('14-day auto-retention prunes old settled orders, order-tx noise, intents, audit logs, and expired sessions while preserving CTV/Admin accounts, balances, topups, and active orders', async t => {
+  const now = Date.now();
+  const oldIso = new Date(now - 20 * 24 * 60 * 60 * 1000).toISOString(); // 20 days ago (> 14 days)
+  const recentIso = new Date(now - 3 * 24 * 60 * 60 * 1000).toISOString(); // 3 days ago (< 14 days)
+
+  const server = await startTestServer(t, financeSource(), {
+    seed(data) {
+      data.localOrders.push(
+        // Should be PRUNED (20d old, completed)
+        { id: 'old-done', intentId: 'int-old-done', remoteOrderId: 11, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'completed', placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
+        // Should be PRUNED (20d old, cancelled & fully refunded)
+        { id: 'old-cancel-refunded', remoteOrderId: 12, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, refundedAmount: 10000, sourceRefunded: 8000, status: 'cancelled', placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
+        // Should be KEPT (20d old, STILL pending/running!)
+        { id: 'old-running', intentId: 'int-old-run', remoteOrderId: 13, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'pending', isActive: true, placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
+        // Should be KEPT (20d old, cancelled but NOT yet refunded!)
+        { id: 'old-cancel-unrefunded', remoteOrderId: 14, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, refundedAmount: 0, status: 'cancelled', refundPending: true, placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
+        // Should be KEPT (3d old, within 14 days)
+        { id: 'recent-done', intentId: 'int-recent', remoteOrderId: 15, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'completed', placedBy: { id: 'seller', role: 'ctv' }, createdAt: recentIso }
+      );
+      data.orderIntents = [
+        { id: 'int-old-done', userId: 'seller', status: 'completed', createdAt: oldIso },
+        { id: 'int-old-run', userId: 'seller', status: 'completed', createdAt: oldIso }, // linked to kept order!
+        { id: 'int-old-uncertain', userId: 'seller', status: 'uncertain', createdAt: oldIso }, // unresolved!
+        { id: 'int-recent', userId: 'seller', status: 'completed', createdAt: recentIso },
+      ];
+      data.transactions.push(
+        { id: 'tx-old-topup', userId: 'seller', type: 'admin_topup', amount: 500000, balanceAfter: 500000, note: 'Nap dau tien', createdAt: oldIso },
+        { id: 'tx-old-deduct', userId: 'seller', type: 'admin_deduct', amount: -50000, balanceAfter: 450000, note: 'Tru thu cong', createdAt: oldIso },
+        { id: 'tx-old-debit', userId: 'seller', type: 'order_debit', intentId: 'int-old-done', amount: -10000, balanceAfter: 440000, note: 'Don cu', createdAt: oldIso },
+        { id: 'tx-old-run-debit', userId: 'seller', type: 'order_debit', intentId: 'int-old-run', amount: -10000, balanceAfter: 430000, note: 'Don dang chay', createdAt: oldIso },
+        { id: 'tx-recent-debit', userId: 'seller', type: 'order_debit', intentId: 'int-recent', amount: -10000, balanceAfter: 420000, note: 'Don moi', createdAt: recentIso }
+      );
+      data.auditLog = [
+        { id: 'ev-old', actorId: 'seller', action: 'POST /orders/place', createdAt: oldIso },
+        { id: 'ev-recent', actorId: 'seller', action: 'POST /orders/place', createdAt: recentIso },
+      ];
+      data.sessions.expiredTok = { userId: 'seller', createdAt: now - 24 * 60 * 60 * 1000, authVersion: 2 };
+    },
+  });
+
+  // Accounts & CTV wallet balance untouched
+  assert.equal(server.db.users.find(u => u.id === 'seller').balance, 50000);
+  assert.ok(server.db.users.find(u => u.id === 'owner'));
+
+  // Only settled >14d orders removed; active/unrefunded/recent kept
+  assert.deepEqual(Array.from(server.db.localOrders, o => o.id), ['old-running', 'old-cancel-unrefunded', 'recent-done']);
+
+  // Only settled unlinked >14d intents removed; linked/uncertain/recent kept
+  assert.deepEqual(Array.from(server.db.orderIntents, i => i.id), ['int-old-run', 'int-old-uncertain', 'int-recent']);
+
+  // Topup/deduct kept permanently; old unlinked order_debit pruned; linked/recent order_debit kept
+  assert.deepEqual(Array.from(server.db.transactions, x => x.id), ['tx-old-topup', 'tx-old-deduct', 'tx-old-run-debit', 'tx-recent-debit']);
+
+  // Old auditLog pruned; recent kept; expired session removed
+  assert.deepEqual(Array.from(server.db.auditLog, e => e.id), ['ev-recent']);
+  assert.equal(server.db.sessions.expiredTok, undefined);
+});
