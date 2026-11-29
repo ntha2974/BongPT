@@ -2342,3 +2342,65 @@ test('fruit client UI renders dual coin/fruit status chips, sidebar dot, notes, 
     assert.match(element('appModalBody').innerHTML, /id="btnModalSaveOrder"[^>]*disabled/);
   }
 });
+
+test('DDoS shield keeps /api/health and logged-in sessions alive, drops unknown paths with 0-byte 404, caches immutable bundles, and enforces unauth egress cap', async t => {
+  const server = await startTestServer(t, financeSource(), {
+    env: { RENDER: 'true', UNAUTH_EGRESS_CAP_BYTES: '120000' },
+  });
+
+  // 1. Versioned bundle URLs are immutable; images are cached in RAM with ETag 304
+  const rootRes = await fetch(`${server.base}/`, { headers: { 'CF-Connecting-IP': '198.51.100.10' } });
+  assert.equal(rootRes.status, 200);
+  const html = await rootRes.text();
+  const jsMatch = html.match(/\/assets\/ebongiu\.bundle\.js\?v=[a-f0-9]+/);
+  assert.ok(jsMatch, 'Expected versioned bundle JS URL in index.html');
+  const jsRes = await fetch(`${server.base}${jsMatch[0]}`, { headers: { 'CF-Connecting-IP': '198.51.100.10' } });
+  assert.equal(jsRes.status, 200);
+  assert.match(jsRes.headers.get('cache-control'), /immutable/);
+
+  // 2. Random unknown non-root paths return 0-byte 404 (no 11KB HTML cache-busting amplification)
+  const junk = await fetch(`${server.base}/random-ddos-path-${Date.now()}`, { headers: { 'CF-Connecting-IP': '198.51.100.11' } });
+  assert.equal(junk.status, 404);
+  assert.equal((await junk.text()).length, 0);
+
+  // 3. Log in a CTV from IP 198.51.100.20, then trigger IP temp-ban on the SAME IP via scanner probes
+  const loginRes = await fetch(`${server.base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.20' },
+    body: JSON.stringify({ identifier: 'seller', password: 'seller-test-password' }),
+  });
+  const loginBody = await loginRes.json();
+  assert.equal(loginRes.status, 200);
+  const ctvToken = loginBody.token;
+
+  let scannerBanned = false;
+  for (let i = 0; i < 10; i++) {
+    const r = await fetch(`${server.base}/wp-login.php?i=${i}`, { headers: { 'CF-Connecting-IP': '198.51.100.20' } });
+    if (r.status === 429) {
+      scannerBanned = true;
+      assert.equal((await r.text()).length, 0, 'Banned non-API flood must drop with 0-byte body');
+    }
+  }
+  assert.equal(scannerBanned, true);
+
+  // Even while IP is banned, /api/health ALWAYS returns 200 immediately (zero Render health-check timeout)
+  const healthDuringBan = await fetch(`${server.base}/api/health`, { headers: { 'CF-Connecting-IP': '198.51.100.20' } });
+  assert.equal(healthDuringBan.status, 200);
+  const healthHead = await fetch(`${server.base}/api/health`, { method: 'HEAD', headers: { 'CF-Connecting-IP': '198.51.100.20' } });
+  assert.equal(healthHead.status, 200);
+
+  // Even while IP is banned, logged-in CTV with valid Bearer token keeps working smoothly
+  const meDuringBan = await fetch(`${server.base}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${ctvToken}`, 'CF-Connecting-IP': '198.51.100.20' },
+  });
+  assert.equal(meDuringBan.status, 200);
+
+  // 4. Unauthenticated heavy image flood hits global egress circuit breaker with 0-byte 429
+  const imgHit = await fetch(`${server.base}/kitty-shop.jpg`, { headers: { 'CF-Connecting-IP': '198.51.100.30' } });
+  assert.equal(imgHit.status, 429, 'Expected 365KB unauth image to trip tight 120KB test egress cap');
+  assert.equal((await imgHit.text()).length, 0);
+
+  // Health check and authenticated session STILL succeed even when unauth egress breaker is tripped
+  assert.equal((await fetch(`${server.base}/api/health`)).status, 200);
+  assert.equal((await fetch(`${server.base}/api/auth/me`, { headers: { Authorization: `Bearer ${ctvToken}` } })).status, 200);
+});

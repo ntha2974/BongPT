@@ -41,33 +41,83 @@ app.use((req, res, next) => {
 });
 
 // ============================================================================
-// ANTI-DDOS, SCANNER FIREWALL & BOUNDED-MEMORY RATE LIMITERS
+// ANTI-DDOS, SCANNER FIREWALL & O(1) BOUNDED-MEMORY RATE LIMITERS
 // ============================================================================
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const SCANNER_PATH_RE = /(?:^|\/)(?:wp-admin|wp-login|wp-content|wp-includes|xmlrpc\.php|phpmyadmin|pma|adminer|cgi-bin|actuator|\.aws|\.kube|vendor\/phpunit|boaform|HNAP1)(?:\/|$|\?)|\.php(?:$|\?)|(?:^|\/)\.(?:env|git)(?:\/|$)/i;
 
-function getClientIp(req) {
-  const raw = String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
-  return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+// Reject unsupported methods & oversized URLs first, then answer Render health
+// probes immediately BEFORE any rate-limiter, IP ban, JSON parser, or DB flush.
+app.use((req, res, next) => {
+  if (!ALLOWED_HTTP_METHODS.has(req.method)) {
+    return res.status(405).json({ success: false, message: 'Phương thức HTTP không được hỗ trợ.' });
+  }
+  if (String(req.originalUrl || req.url || '').length > 2048) {
+    return res.status(414).json({ success: false, message: 'Đường dẫn yêu cầu quá dài.' });
+  }
+  next();
+});
+
+app.get('/api/health', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.status(storageHealthy ? 200 : 503).end(JSON.stringify({
+    success: storageHealthy,
+    storage: postgres ? 'postgresql' : 'json',
+    persistent: Boolean(postgres || process.env.DATA_DIR),
+    upstream: { connected: upstreamStatus.connected, checkedAt: upstreamStatus.lastCheckedAt },
+  }));
+});
+app.head('/api/health', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(storageHealthy ? 200 : 503).end();
+});
+
+function normalizeIp(raw) {
+  const cleaned = String(raw || '').trim().slice(0, 64);
+  if (!cleaned) return '';
+  return cleaned.startsWith('::ffff:') ? cleaned.slice(7) : cleaned;
 }
 
-function createWindowCounter(maxEntries = 10000) {
+function getClientIp(req) {
+  if (process.env.RENDER === 'true') {
+    const cfIp = normalizeIp(req.headers['cf-connecting-ip'] || req.headers['true-client-ip']);
+    if (cfIp && /^[0-9a-fA-F:.]+$/.test(cfIp)) return cfIp;
+    const xffIp = normalizeIp(String(req.headers['x-forwarded-for'] || '').split(',')[0]);
+    if (xffIp && /^[0-9a-fA-F:.]+$/.test(xffIp)) return xffIp;
+  }
+  return normalizeIp(req.ip || req.socket?.remoteAddress) || 'unknown';
+}
+
+function hasValidSession(req) {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) return false;
+  const token = authHeader.slice(7).trim();
+  const sess = token && db?.sessions?.[token];
+  if (!sess || sess.authVersion !== AUTH_VERSION || !Number.isFinite(sess.createdAt)) return false;
+  return Date.now() - sess.createdAt <= SESSION_TTL_MS;
+}
+
+function createWindowCounter(maxEntries = 4096) {
   const store = new Map();
-  function prune(now) {
+  function evictIfFull(now) {
     if (store.size < maxEntries) return;
+    // Strict O(1) bounded eviction (never scan all entries under distributed DDoS)
+    let checked = 0;
     for (const [k, v] of store) {
-      if (now >= v.resetAt) store.delete(k);
-    }
-    while (store.size >= maxEntries) {
-      store.delete(store.keys().next().value);
+      if (now >= v.resetAt || store.size >= maxEntries) {
+        store.delete(k);
+      }
+      checked += 1;
+      if (store.size < maxEntries || checked >= 8) break;
     }
   }
   return {
     hit(key, windowMs, limit, weight = 1) {
       const now = Date.now();
-      prune(now);
       let entry = store.get(key);
       if (!entry || now >= entry.resetAt) {
+        evictIfFull(now);
         entry = { count: 0, resetAt: now + windowMs };
       }
       entry.count += weight;
@@ -90,24 +140,53 @@ function createWindowCounter(maxEntries = 10000) {
   };
 }
 
-const globalIpLimiter = createWindowCounter(10000);
-const pingIpLimiter = createWindowCounter(10000);
-const abuseStrikeCounter = createWindowCounter(10000);
+const globalIpLimiter = createWindowCounter(4096);
+const authUserLimiter = createWindowCounter(2048);
+const unauthStaticIpLimiter = createWindowCounter(4096);
+const pingIpLimiter = createWindowCounter(4096);
+const abuseStrikeCounter = createWindowCounter(4096);
 const ipTempBan = new Map();
-const loginIpLimiter = createWindowCounter(10000);
-const loginAccountFailures = createWindowCounter(10000);
-const loginAuditThrottle = createWindowCounter(10000);
-const assetMissIpLimiter = createWindowCounter(10000);
-const refreshUserLimiter = createWindowCounter(5000);
-const settlementUserLimiter = createWindowCounter(5000);
+const loginIpLimiter = createWindowCounter(4096);
+const loginAccountFailures = createWindowCounter(4096);
+const loginAuditThrottle = createWindowCounter(4096);
+const assetMissIpLimiter = createWindowCounter(4096);
+const refreshUserLimiter = createWindowCounter(2048);
+const settlementUserLimiter = createWindowCounter(2048);
+
+// Global unauthenticated bandwidth circuit breaker (stops TB-scale static DDoS
+// amplification while leaving logged-in Admin/CTV traffic and /api/health untouched).
+const UNAUTH_EGRESS_WINDOW_MS = 10000;
+const UNAUTH_EGRESS_CAP_BYTES = Number(process.env.UNAUTH_EGRESS_CAP_BYTES) || (process.env.RENDER === 'true' ? 20 * 1024 * 1024 : 256 * 1024 * 1024);
+let unauthEgressWindowStart = 0;
+let unauthEgressBytes = 0;
+
+function consumeUnauthEgress(bytes) {
+  const now = Date.now();
+  if (now - unauthEgressWindowStart >= UNAUTH_EGRESS_WINDOW_MS) {
+    unauthEgressWindowStart = now;
+    unauthEgressBytes = 0;
+  }
+  if (unauthEgressBytes + bytes > UNAUTH_EGRESS_CAP_BYTES) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((unauthEgressWindowStart + UNAUTH_EGRESS_WINDOW_MS - now) / 1000)),
+    };
+  }
+  unauthEgressBytes += bytes;
+  return { allowed: true, retryAfterSec: 0 };
+}
 
 function recordAbuseStrike(ip, weight = 1) {
   const res = abuseStrikeCounter.hit(ip, 120000, 40, weight);
   if (!res.allowed) {
     const now = Date.now();
-    if (ipTempBan.size >= 10000) {
-      for (const [k, until] of ipTempBan) if (now >= until) ipTempBan.delete(k);
-      if (ipTempBan.size >= 10000) ipTempBan.delete(ipTempBan.keys().next().value);
+    if (ipTempBan.size >= 4096) {
+      let checked = 0;
+      for (const [k, until] of ipTempBan) {
+        if (now >= until || ipTempBan.size >= 4096) ipTempBan.delete(k);
+        checked += 1;
+        if (ipTempBan.size < 4096 || checked >= 8) break;
+      }
     }
     ipTempBan.set(ip, now + 5 * 60 * 1000);
   }
@@ -118,43 +197,57 @@ function sendRateLimited(res, retryAfterSec, message = 'Quá nhiều yêu cầu 
   return res.status(429).json({ success: false, code: 'RATE_LIMITED', message });
 }
 
+function dropRateLimited(req, res, retryAfterSec, message) {
+  const sec = Math.max(1, Number(retryAfterSec) || 60);
+  if (req.path.startsWith('/api/')) {
+    return sendRateLimited(res, sec, message);
+  }
+  res.setHeader('Retry-After', String(sec));
+  return res.status(429).end();
+}
+
 app.use((req, res, next) => {
-  if (!ALLOWED_HTTP_METHODS.has(req.method)) {
-    return res.status(405).json({ success: false, message: 'Phương thức HTTP không được hỗ trợ.' });
-  }
-  if (String(req.originalUrl || req.url || '').length > 2048) {
-    return res.status(414).json({ success: false, message: 'Đường dẫn yêu cầu quá dài.' });
-  }
   if (req.path === '/robots.txt' && (req.method === 'GET' || req.method === 'HEAD')) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=86400');
     return res.send('User-agent: *\nDisallow: /\n');
   }
+  if (req.path === '/favicon.ico' && (req.method === 'GET' || req.method === 'HEAD')) {
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.status(204).end();
+  }
 
+  const authed = hasValidSession(req);
   const ip = getClientIp(req);
   const now = Date.now();
-  const banUntil = ipTempBan.get(ip);
-  if (banUntil) {
-    if (now < banUntil) {
-      return sendRateLimited(res, Math.ceil((banUntil - now) / 1000), 'Địa chỉ mạng đang bị tạm chặn do gửi quá nhiều yêu cầu bất thường.');
+
+  if (!authed) {
+    const banUntil = ipTempBan.get(ip);
+    if (banUntil) {
+      if (now < banUntil) {
+        return dropRateLimited(req, res, Math.ceil((banUntil - now) / 1000), 'Địa chỉ mạng đang bị tạm chặn do gửi quá nhiều yêu cầu bất thường.');
+      }
+      ipTempBan.delete(ip);
     }
-    ipTempBan.delete(ip);
+
+    if (SCANNER_PATH_RE.test(req.path)) {
+      recordAbuseStrike(ip, 5);
+      return res.status(404).end();
+    }
   }
 
-  if (SCANNER_PATH_RE.test(req.path)) {
-    recordAbuseStrike(ip, 5);
-    return res.status(404).end();
-  }
-
-  const isLightProbe = (req.path === '/api/ping' || req.path === '/api/health') && (req.method === 'GET' || req.method === 'HEAD');
-  if (isLightProbe) {
+  const isLightProbe = req.path === '/api/ping' && (req.method === 'GET' || req.method === 'HEAD');
+  if (authed) {
+    const aHit = authUserLimiter.hit(ip, 60000, 600);
+    if (!aHit.allowed) return sendRateLimited(res, aHit.retryAfterSec);
+  } else if (isLightProbe) {
     const pHit = pingIpLimiter.hit(ip, 60000, 300);
     if (!pHit.allowed) return sendRateLimited(res, pHit.retryAfterSec);
   } else {
-    const gHit = globalIpLimiter.hit(ip, 60000, 240);
+    const gHit = globalIpLimiter.hit(ip, 60000, 180);
     if (!gHit.allowed) {
       recordAbuseStrike(ip, 3);
-      return sendRateLimited(res, gHit.retryAfterSec);
+      return dropRateLimited(req, res, gHit.retryAfterSec);
     }
   }
 
@@ -166,11 +259,11 @@ app.use((req, res, next) => {
         const originHost = new URL(origin).host.toLowerCase();
         const reqHost = String((process.env.RENDER === 'true' ? req.headers['x-forwarded-host'] : '') || req.headers.host || '').split(',')[0].trim().toLowerCase();
         if (reqHost && originHost !== reqHost) {
-          recordAbuseStrike(ip, 5);
+          if (!authed) recordAbuseStrike(ip, 5);
           return res.status(403).json({ success: false, message: 'Nguồn gốc yêu cầu không hợp lệ.' });
         }
       } catch {
-        recordAbuseStrike(ip, 5);
+        if (!authed) recordAbuseStrike(ip, 5);
         return res.status(403).json({ success: false, message: 'Nguồn gốc yêu cầu không hợp lệ.' });
       }
     }
@@ -187,22 +280,28 @@ function sendJsonPayload(req, res, sendOriginal, body) {
   if (!HAS_ZLIB) return sendOriginal(body);
   const accept = String(req.headers['accept-encoding'] || '');
   const jsonStr = JSON.stringify(body);
-  if (jsonStr.length < 1024 || (!accept.includes('br') && !accept.includes('gzip'))) {
+  if (jsonStr.length < 1024 || !accept.includes('gzip')) {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     return res.send(jsonStr);
   }
+  // Fast gzip level 1 prevents synchronous Brotli CPU pauses on 0.1-vCPU containers
   const rawBuf = Buffer.from(jsonStr, 'utf8');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Vary', 'Accept-Encoding');
-  if (accept.includes('br') && typeof zlib.brotliCompressSync === 'function') {
-    const compressed = zlib.brotliCompressSync(rawBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
-    res.setHeader('Content-Encoding', 'br');
-    return res.send(compressed);
-  }
-  const compressed = zlib.gzipSync(rawBuf, { level: 6 });
+  const compressed = zlib.gzipSync(rawBuf, { level: 1 });
   res.setHeader('Content-Encoding', 'gzip');
   return res.send(compressed);
 }
+
+// Read-only POST endpoints (lookup/preview) never mutate persistent DB state.
+const READ_ONLY_POST_PATHS = new Set([
+  '/catalog/preview-fruit',
+  '/customer/search-ingame',
+  '/customer/select-ingame',
+  '/customer/resolve-role-id',
+  '/tools/identity/lookup',
+  '/tools/identity/profile',
+]);
 
 app.use('/api', (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -212,27 +311,32 @@ app.use('/api', (req, res, next) => {
     res.status(503);
     return send({ success: false, message: 'Kho dữ liệu tạm thời chưa sẵn sàng.' });
   };
+  const apiPath = req.path;
+  const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
+  const isReadOnlyPost = req.method === 'POST' && READ_ONLY_POST_PATHS.has(apiPath);
+  const isWriteMutation = isMutation && !isReadOnlyPost;
+
   res.json = body => {
     const actor = req.user || req.auditUser;
-    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
     const recordActivity = Boolean(actor && isMutation && res.statusCode !== 429 && !req.skipAudit);
     let committed = null;
     if (recordActivity) {
-      pushAuditRecord(actor, `${req.method} ${req.path}`, { status: res.statusCode, ...req.auditDetails });
-      committed = saveDb(db);
+      pushAuditRecord(actor, `${req.method} ${apiPath}`, { status: res.statusCode, ...req.auditDetails });
+      if (isWriteMutation || req.needsSave) {
+        committed = saveDb(db);
+      }
     } else if (req.needsSave) {
       committed = saveDb(db);
-    } else if (postgres?.hasPending?.()) {
+    } else if (apiPath !== '/ping' && postgres?.hasPending?.()) {
       committed = postgres.flush();
     }
     if (!committed) return send(body);
     committed.then(() => send(body), unavailable);
     return res;
   };
-  if (postgres) {
+  if (postgres && apiPath !== '/ping') {
     if (!storageHealthy) return unavailable();
-    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
-    if (isMutation) {
+    if (isWriteMutation) {
       postgres.ready().then(ready => ready && storageHealthy ? next() : unavailable(), unavailable);
       return;
     }
@@ -248,20 +352,23 @@ app.use('/api', (req, res, next) => {
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const staticCache = new Map();
 
-function packStaticBuffer(rawBuf, mime) {
-  const etag = `"${crypto.createHash('sha1').update(rawBuf).digest('hex').slice(0, 16)}"`;
-  const gzip = HAS_ZLIB ? zlib.gzipSync(rawBuf, { level: 6 }) : null;
-  const br = HAS_ZLIB && typeof zlib.brotliCompressSync === 'function'
+function packStaticBuffer(rawBuf, mime, { compress = true } = {}) {
+  const hash = crypto.createHash('sha1').update(rawBuf).digest('hex').slice(0, 16);
+  const etag = `"${hash}"`;
+  const gzip = compress && HAS_ZLIB ? zlib.gzipSync(rawBuf, { level: 6 }) : null;
+  const br = compress && HAS_ZLIB && typeof zlib.brotliCompressSync === 'function'
     ? zlib.brotliCompressSync(rawBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
     : null;
-  return { raw: rawBuf, gzip, br, etag, mime };
+  return { raw: rawBuf, gzip, br, etag, hash, mime };
 }
 
-function minifyHtmlDocument(html) {
+function minifyHtmlDocument(html, jsHash = '', cssHash = '') {
+  const cssUrl = cssHash ? `/assets/ebongiu.bundle.css?v=${cssHash}` : '/assets/ebongiu.bundle.css';
+  const jsUrl = jsHash ? `/assets/ebongiu.bundle.js?v=${jsHash}` : '/assets/ebongiu.bundle.js';
   return String(html)
     .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/href="\/styles\.css"/g, 'href="/assets/ebongiu.bundle.css"')
-    .replace(/<script\s+type="module"\s+src="\/app\.js"><\/script>/g, '<script src="/assets/ebongiu.bundle.js" defer></script>')
+    .replace(/href="\/styles\.css"/g, `href="${cssUrl}"`)
+    .replace(/<script\s+type="module"\s+src="\/app\.js"><\/script>/g, `<script src="${jsUrl}" defer></script>`)
     .replace(/>\s+</g, '><')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -291,12 +398,22 @@ function ensureProtectedAssets() {
     const cssRaw = fs.readFileSync(cssPath, 'utf8');
     const cssMin = esbuild.transformSync(cssRaw, { loader: 'css', minify: true, legalComments: 'none' }).code;
 
+    const jsPacked = packStaticBuffer(Buffer.from(jsOut), 'application/javascript; charset=utf-8');
+    const cssPacked = packStaticBuffer(Buffer.from(cssMin, 'utf8'), 'text/css; charset=utf-8');
+
     const htmlRaw = fs.readFileSync(htmlPath, 'utf8');
-    const htmlMin = minifyHtmlDocument(htmlRaw);
+    const htmlMin = minifyHtmlDocument(htmlRaw, jsPacked.hash, cssPacked.hash);
 
     staticCache.set('index.html', packStaticBuffer(Buffer.from(htmlMin, 'utf8'), 'text/html; charset=utf-8'));
-    staticCache.set('assets/ebongiu.bundle.js', packStaticBuffer(Buffer.from(jsOut), 'application/javascript; charset=utf-8'));
-    staticCache.set('assets/ebongiu.bundle.css', packStaticBuffer(Buffer.from(cssMin, 'utf8'), 'text/css; charset=utf-8'));
+    staticCache.set('assets/ebongiu.bundle.js', jsPacked);
+    staticCache.set('assets/ebongiu.bundle.css', cssPacked);
+
+    for (const [imgFile, mime] of [['kitty-shop.jpg', 'image/jpeg'], ['logo.jpg', 'image/jpeg']]) {
+      const imgPath = path.join(PUBLIC_DIR, imgFile);
+      if (fs.existsSync(imgPath)) {
+        staticCache.set(imgFile, packStaticBuffer(fs.readFileSync(imgPath), mime, { compress: false }));
+      }
+    }
   } catch (err) {
     console.error('Asset bundle build failed:', err.message);
   }
@@ -306,26 +423,56 @@ function serveCachedStatic(req, res, cacheKey) {
   ensureProtectedAssets();
   const asset = staticCache.get(cacheKey);
   if (!asset) return false;
+
+  const isHtml = cacheKey === 'index.html';
+  const isVersionedBundle = (cacheKey === 'assets/ebongiu.bundle.js' || cacheKey === 'assets/ebongiu.bundle.css');
+  let cacheControl = 'public, max-age=604800, immutable';
+  if (isHtml) {
+    cacheControl = 'public, max-age=30, stale-while-revalidate=120';
+  } else if (isVersionedBundle) {
+    cacheControl = req.query?.v === asset.hash ? 'public, max-age=31536000, immutable' : 'public, max-age=300';
+  }
+
   res.setHeader('Content-Type', asset.mime);
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', cacheControl);
   res.setHeader('ETag', asset.etag);
-  res.setHeader('Vary', 'Accept-Encoding');
+  if (asset.gzip || asset.br) res.setHeader('Vary', 'Accept-Encoding');
+
   if (req.headers['if-none-match'] === asset.etag) {
     res.status(304).end();
     return true;
   }
+
   const accept = String(req.headers['accept-encoding'] || '');
+  let payload = asset.raw;
+  let encoding = '';
   if (asset.br && accept.includes('br')) {
-    res.setHeader('Content-Encoding', 'br');
-    res.send(asset.br);
-    return true;
+    payload = asset.br;
+    encoding = 'br';
+  } else if (asset.gzip && accept.includes('gzip')) {
+    payload = asset.gzip;
+    encoding = 'gzip';
   }
-  if (asset.gzip && accept.includes('gzip')) {
-    res.setHeader('Content-Encoding', 'gzip');
-    res.send(asset.gzip);
-    return true;
+
+  if (!hasValidSession(req)) {
+    const ip = getClientIp(req);
+    const staticHit = unauthStaticIpLimiter.hit(ip, 60000, 45);
+    if (!staticHit.allowed) {
+      recordAbuseStrike(ip, 4);
+      res.setHeader('Retry-After', String(staticHit.retryAfterSec));
+      res.status(429).end();
+      return true;
+    }
+    const egress = consumeUnauthEgress(payload.length);
+    if (!egress.allowed) {
+      res.setHeader('Retry-After', String(egress.retryAfterSec));
+      res.status(429).end();
+      return true;
+    }
   }
-  res.send(asset.raw);
+
+  if (encoding) res.setHeader('Content-Encoding', encoding);
+  res.send(payload);
   return true;
 }
 
@@ -341,7 +488,8 @@ app.use((req, res, next) => {
   if (req.path === '/') {
     if (serveCachedStatic(req, res, 'index.html')) return;
   }
-  if (cleanPath === 'assets/ebongiu.bundle.js' || cleanPath === 'assets/ebongiu.bundle.css') {
+  if (cleanPath === 'assets/ebongiu.bundle.js' || cleanPath === 'assets/ebongiu.bundle.css' ||
+      cleanPath === 'kitty-shop.jpg' || cleanPath === 'logo.jpg') {
     if (serveCachedStatic(req, res, cleanPath)) return;
   }
   if ((HAS_ESBUILD && BLOCKED_RAW_PATHS.has(cleanPath)) || BLOCKED_EXTENSIONS.test(cleanPath)) {
@@ -1674,7 +1822,7 @@ function sanitizeUser(u) {
 const assetProxyCache = new Map();
 let assetProxyBytes = 0;
 const ASSET_PROXY_MAX_ENTRIES = 300;
-const ASSET_PROXY_MAX_BYTES = 25 * 1024 * 1024;
+const ASSET_PROXY_MAX_BYTES = 12 * 1024 * 1024;
 const assetProxyMissCache = new Map();
 const assetProxyPending = new Map();
 let activeAssetFetches = 0;
@@ -1687,21 +1835,45 @@ function cacheAssetProxyBuffer(assetPath, buf) {
     (assetProxyBytes + buf.length > ASSET_PROXY_MAX_BYTES && assetProxyCache.size > 0)
   ) {
     const oldestKey = assetProxyCache.keys().next().value;
-    const oldestBuf = assetProxyCache.get(oldestKey);
+    const oldestEntry = assetProxyCache.get(oldestKey);
     assetProxyCache.delete(oldestKey);
-    assetProxyBytes = Math.max(0, assetProxyBytes - (oldestBuf?.length || 0));
+    assetProxyBytes = Math.max(0, assetProxyBytes - (oldestEntry?.buf?.length || 0));
   }
-  assetProxyCache.set(assetPath, buf);
+  const etag = `"${crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16)}"`;
+  const entry = { buf, etag };
+  assetProxyCache.set(assetPath, entry);
   assetProxyBytes += buf.length;
+  return entry;
 }
 
 function cacheAssetMiss(assetPath) {
   const now = Date.now();
   if (assetProxyMissCache.size >= 2000) {
-    for (const [k, until] of assetProxyMissCache) if (now >= until) assetProxyMissCache.delete(k);
-    if (assetProxyMissCache.size >= 2000) assetProxyMissCache.delete(assetProxyMissCache.keys().next().value);
+    let checked = 0;
+    for (const [k, until] of assetProxyMissCache) {
+      if (now >= until || assetProxyMissCache.size >= 2000) assetProxyMissCache.delete(k);
+      checked += 1;
+      if (assetProxyMissCache.size < 2000 || checked >= 8) break;
+    }
   }
   assetProxyMissCache.set(assetPath, now + 5 * 60 * 1000);
+}
+
+function sendProxyPng(req, res, entry) {
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+  res.setHeader('ETag', entry.etag);
+  if (req.headers['if-none-match'] === entry.etag) {
+    return res.status(304).end();
+  }
+  if (!hasValidSession(req)) {
+    const egress = consumeUnauthEgress(entry.buf.length);
+    if (!egress.allowed) {
+      res.setHeader('Retry-After', String(egress.retryAfterSec));
+      return res.status(429).end();
+    }
+  }
+  return res.send(entry.buf);
 }
 
 app.get('/assets/playtogether/*', async (req, res) => {
@@ -1711,9 +1883,7 @@ app.get('/assets/playtogether/*', async (req, res) => {
   }
   const cached = assetProxyCache.get(assetPath);
   if (cached) {
-    res.setHeader('Content-Type', 'image/png');
-    res.setHeader('Cache-Control', 'public, max-age=604800');
-    return res.send(cached);
+    return sendProxyPng(req, res, cached);
   }
   const missUntil = assetProxyMissCache.get(assetPath);
   if (missUntil && Date.now() < missUntil) {
@@ -1746,8 +1916,7 @@ app.get('/assets/playtogether/*', async (req, res) => {
             cacheAssetMiss(assetPath);
             return null;
           }
-          cacheAssetProxyBuffer(assetPath, buf);
-          return buf;
+          return cacheAssetProxyBuffer(assetPath, buf);
         } catch {
           return null;
         } finally {
@@ -1757,18 +1926,16 @@ app.get('/assets/playtogether/*', async (req, res) => {
       })();
       assetProxyPending.set(assetPath, pending);
     }
-    const buf = await pending;
-    if (!buf) return res.status(404).end();
-    res.setHeader('Content-Type', 'image/png');
-    res.setHeader('Cache-Control', 'public, max-age=604800');
-    res.send(buf);
+    const entry = await pending;
+    if (!entry) return res.status(404).end();
+    return sendProxyPng(req, res, entry);
   } catch {
     res.status(404).end();
   }
 });
 
 // ============================================================================
-// AUTH & HEALTH ENDPOINTS
+// AUTH & PING ENDPOINTS (/api/health is mounted at top of app for zero-delay probes)
 // ============================================================================
 app.get('/api/ping', (req, res) => {
   res.json({
@@ -1777,15 +1944,6 @@ app.get('/api/ping', (req, res) => {
     pricingVersion: settingsVersion,
     updateVersion: Number(db?.settings?.clientUpdateVersion || 0),
     ts: Date.now(),
-  });
-});
-
-app.get('/api/health', (req, res) => {
-  res.status(storageHealthy ? 200 : 503).json({
-    success: storageHealthy,
-    storage: postgres ? 'postgresql' : 'json',
-    persistent: Boolean(postgres || process.env.DATA_DIR),
-    upstream: { connected: upstreamStatus.connected, checkedAt: upstreamStatus.lastCheckedAt },
   });
 });
 
@@ -5427,7 +5585,7 @@ app.delete('/api/admin/ctv/:id', requireAdmin, asyncRoute(async (req, res) => {
   });
 }));
 
-// SPA Fallback
+// SPA Root Fallback + 0-byte 404 for unknown paths (stops cache-busting DDoS amplification)
 app.use('/api', (req, res) => {
   if (!req.user) recordAbuseStrike(getClientIp(req), 2);
   res.status(404).json({ success: false, message: 'API không tồn tại.' });
@@ -5441,9 +5599,13 @@ app.use((err, req, res, next) => {
   const message = status === 503 || status === 429 ? err.message : 'Yêu cầu không hợp lệ. Vui lòng kiểm tra lại dữ liệu.';
   res.status(status).json({ success: false, message });
 });
-app.get('*', (req, res) => {
+app.get('/', (req, res) => {
   if (serveCachedStatic(req, res, 'index.html')) return;
   res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
+});
+app.use((req, res) => {
+  if (!hasValidSession(req)) recordAbuseStrike(getClientIp(req), 1);
+  res.status(404).end();
 });
 
 const httpServer = app.listen(PORT, HOST, async () => {
@@ -5457,11 +5619,11 @@ const httpServer = app.listen(PORT, HOST, async () => {
   }
 });
 
-// Slowloris & HTTP socket flood protection
+// Render reverse proxy compatibility & Slowloris/flood socket protection
 if (httpServer && typeof httpServer === 'object') {
-  httpServer.headersTimeout = 10000;
-  httpServer.requestTimeout = 20000;
-  httpServer.keepAliveTimeout = 5000;
+  httpServer.keepAliveTimeout = 65000;
+  httpServer.headersTimeout = 66000;
+  httpServer.requestTimeout = 30000;
   httpServer.maxRequestsPerSocket = 100;
   httpServer.maxHeadersCount = 60;
 }
