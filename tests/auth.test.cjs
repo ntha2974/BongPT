@@ -2574,3 +2574,59 @@ test('weekly settlements UI renders Sunday 00:00 archives with Load More and mut
   assert.match(modalBody.innerHTML, /id="btnMoreMutRows"/);
   assert.match(modalBody.innerHTML, /10\/19/);
 });
+
+test('CTV and Admin heavy daily visits never trigger IP temp-ban, survive shared CGNAT scanner noise, and Render isolates visitors via CF-Connecting-IP', async t => {
+  const server = await startTestServer(t, undefined, { env: { RENDER: 'true' } });
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+  const seller = (await server.login('seller', 'seller-test-password')).body.token;
+
+  // 1. Heavy page loads + static bundle/icon hits (> 260 requests) NEVER trigger 429 or IP temp-ban!
+  for (let i = 0; i < 260; i++) {
+    const r = await fetch(`${server.base}/`, { headers: { 'CF-Connecting-IP': '113.160.10.25' } });
+    assert.equal(r.status, 200);
+  }
+  for (let i = 0; i < 120; i++) {
+    const r = await fetch(`${server.base}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${seller}`, 'CF-Connecting-IP': '113.160.10.25' },
+    });
+    assert.equal(r.status, 200);
+  }
+
+  // 2. Scanner flood from a shared mobile 4G CGNAT IP bans the scanner (/wp-login.php -> 429)
+  //    WITHOUT locking out legitimate CTV/Admin opening /, loading JS bundle, calling authenticated APIs, or logging in!
+  let scannerBanned = false;
+  for (let i = 0; i < 10; i++) {
+    const r = await fetch(`${server.base}/wp-login.php?p=${i}`, { headers: { 'CF-Connecting-IP': '14.232.99.88' } });
+    if (r.status === 429) scannerBanned = true;
+  }
+  assert.equal(scannerBanned, true);
+
+  // Legitimate visitor on same shared 4G IP can still open home page HTML (never raw JSON error!)
+  const pageRes = await fetch(`${server.base}/`, { headers: { 'CF-Connecting-IP': '14.232.99.88', Accept: 'text/html' } });
+  assert.equal(pageRes.status, 200);
+  assert.match(pageRes.headers.get('content-type') || '', /text\/html/);
+
+  // Authenticated CTV & Admin on same shared 4G IP continue working seamlessly
+  const ctvMe = await fetch(`${server.base}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${seller}`, 'CF-Connecting-IP': '14.232.99.88' },
+  });
+  assert.equal(ctvMe.status, 200);
+  const admMe = await fetch(`${server.base}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${admin}`, 'CF-Connecting-IP': '14.232.99.88' },
+  });
+  assert.equal(admMe.status, 200);
+
+  // Another Render visitor with a distinct CF-Connecting-IP is completely unaffected even on unauthenticated endpoints
+  const otherVisitor = await fetch(`${server.base}/wp-login.php?probe=1`, {
+    headers: { 'CF-Connecting-IP': '27.72.11.44' },
+  });
+  assert.equal(otherVisitor.status, 404);
+
+  // Successful login from the shared IP clears lingering IP temp-ban
+  const loginRes = await fetch(`${server.base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '14.232.99.88' },
+    body: JSON.stringify({ identifier: 'seller', password: 'seller-test-password' }),
+  });
+  assert.equal(loginRes.status, 200);
+});

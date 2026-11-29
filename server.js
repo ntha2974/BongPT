@@ -46,9 +46,24 @@ app.use((req, res, next) => {
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 const SCANNER_PATH_RE = /(?:^|\/)(?:wp-admin|wp-login|wp-content|wp-includes|xmlrpc\.php|phpmyadmin|pma|adminer|cgi-bin|actuator|\.aws|\.kube|vendor\/phpunit|boaform|HNAP1)(?:\/|$|\?)|\.php(?:$|\?)|(?:^|\/)\.(?:env|git)(?:\/|$)/i;
 
+const VALID_IP_RE = /^[0-9a-fA-F:.]{3,64}$/;
+function normalizeIpCandidate(raw) {
+  const first = String(raw || '').split(',')[0].trim();
+  const clean = first.startsWith('::ffff:') ? first.slice(7) : first;
+  return VALID_IP_RE.test(clean) ? clean : '';
+}
+
 function getClientIp(req) {
-  const raw = String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
-  return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+  if (process.env.RENDER === 'true') {
+    // Render sits behind Cloudflare + internal load balancer; prefer edge-injected real visitor IP
+    // so CTVs, Admins, and bots never collide on a shared Cloudflare proxy IP.
+    const edgeIp =
+      normalizeIpCandidate(req.headers['cf-connecting-ip']) ||
+      normalizeIpCandidate(req.headers['true-client-ip']) ||
+      normalizeIpCandidate(req.headers['x-forwarded-for']);
+    if (edgeIp) return edgeIp;
+  }
+  return normalizeIpCandidate(req.ip || req.socket?.remoteAddress) || 'unknown';
 }
 
 function createWindowCounter(maxEntries = 10000) {
@@ -91,6 +106,8 @@ function createWindowCounter(maxEntries = 10000) {
 }
 
 const globalIpLimiter = createWindowCounter(10000);
+const staticIpLimiter = createWindowCounter(10000);
+const authUserLimiter = createWindowCounter(5000);
 const pingIpLimiter = createWindowCounter(10000);
 const abuseStrikeCounter = createWindowCounter(10000);
 const ipTempBan = new Map();
@@ -109,12 +126,18 @@ function recordAbuseStrike(ip, weight = 1) {
       for (const [k, until] of ipTempBan) if (now >= until) ipTempBan.delete(k);
       if (ipTempBan.size >= 10000) ipTempBan.delete(ipTempBan.keys().next().value);
     }
-    ipTempBan.set(ip, now + 5 * 60 * 1000);
+    ipTempBan.set(ip, now + 2 * 60 * 1000);
   }
 }
 
-function sendRateLimited(res, retryAfterSec, message = 'Quá nhiều yêu cầu từ kết nối của bạn. Vui lòng thử lại sau ít phút.') {
-  res.setHeader('Retry-After', String(Math.max(1, Number(retryAfterSec) || 60)));
+function sendRateLimited(res, retryAfterSec, message = 'Quá nhiều yêu cầu từ kết nối của bạn. Vui lòng thử lại sau ít giây.', req = null) {
+  const wait = Math.max(1, Number(retryAfterSec) || 15);
+  res.setHeader('Retry-After', String(wait));
+  const wantsHtml = req && !req.path.startsWith('/api/') && req.method === 'GET' && String(req.headers.accept || '').includes('text/html');
+  if (wantsHtml) {
+    res.status(429).setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(`<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ebongiu — Đang tạm giới hạn</title><style>body{font-family:system-ui,-apple-system,sans-serif;background:#fff0f6;color:#4a154b;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}.card{background:#fff;border:2px solid #fbcfe8;border-radius:18px;padding:24px 28px;max-width:420px;text-align:center;box-shadow:0 12px 30px rgba(236,72,153,.12)}h2{margin:0 0 8px;font-size:19px}p{margin:0 0 18px;font-size:14px;line-height:1.5;color:#6b2158}a{display:inline-block;padding:10px 18px;border-radius:12px;background:#ec4899;color:#fff;text-decoration:none;font-weight:700}</style></head><body><div class="card"><h2>Kết nối đang tải nhanh quá mức</h2><p>${message} Vui lòng đợi khoảng ${wait} giây rồi tải lại trang.</p><a href="/">Tải lại trang ngay</a></div></body></html>`);
+  }
   return res.status(429).json({ success: false, code: 'RATE_LIMITED', message });
 }
 
@@ -133,28 +156,46 @@ app.use((req, res, next) => {
 
   const ip = getClientIp(req);
   const now = Date.now();
+  const authUser = getAuthUser(req);
+  const isScannerPath = SCANNER_PATH_RE.test(req.path);
+  const isNormalWebAsset = !isScannerPath && (req.method === 'GET' || req.method === 'HEAD') &&
+    (req.path === '/' || req.path === '/favicon.ico' || req.path.startsWith('/assets/'));
+  const isLoginEndpoint = req.path === '/api/auth/login' && req.method === 'POST';
+
+  // Enforce IP temp-ban ONLY on unauthenticated suspicious/API traffic — NEVER lock out logged-in CTV/Admin,
+  // login attempts (which have dedicated brute-force protection), or normal website page/asset loads!
   const banUntil = ipTempBan.get(ip);
   if (banUntil) {
-    if (now < banUntil) {
-      return sendRateLimited(res, Math.ceil((banUntil - now) / 1000), 'Địa chỉ mạng đang bị tạm chặn do gửi quá nhiều yêu cầu bất thường.');
+    if (now >= banUntil) {
+      ipTempBan.delete(ip);
+    } else if (!authUser && !isNormalWebAsset && !isLoginEndpoint) {
+      return sendRateLimited(res, Math.ceil((banUntil - now) / 1000), 'Địa chỉ mạng đang bị tạm chặn do gửi quá nhiều yêu cầu bất thường.', req);
     }
-    ipTempBan.delete(ip);
   }
 
-  if (SCANNER_PATH_RE.test(req.path)) {
-    recordAbuseStrike(ip, 5);
+  if (isScannerPath) {
+    if (!authUser) recordAbuseStrike(ip, 5);
     return res.status(404).end();
   }
 
   const isLightProbe = (req.path === '/api/ping' || req.path === '/api/health') && (req.method === 'GET' || req.method === 'HEAD');
   if (isLightProbe) {
-    const pHit = pingIpLimiter.hit(ip, 60000, 300);
-    if (!pHit.allowed) return sendRateLimited(res, pHit.retryAfterSec);
+    const pHit = pingIpLimiter.hit(ip, 60000, 1200);
+    if (!pHit.allowed) return sendRateLimited(res, pHit.retryAfterSec, undefined, req);
+  } else if (authUser) {
+    // Verified Admin/CTV gets an isolated, generous per-user quota (never blocked by shared Wi-Fi / 4G CGNAT IP!).
+    const userQuota = authUser.role === 'admin' ? 2000 : 1200;
+    const uHit = authUserLimiter.hit(authUser.id, 60000, userQuota);
+    if (!uHit.allowed) return sendRateLimited(res, uHit.retryAfterSec, 'Bạn đang gửi yêu cầu quá nhanh. Vui lòng đợi vài giây.', req);
+  } else if (isNormalWebAsset) {
+    // Static bundles, HTML, and icons use their own generous ceiling and NEVER escalate into an IP ban.
+    const sHit = staticIpLimiter.hit(ip, 60000, 1500);
+    if (!sHit.allowed) return sendRateLimited(res, sHit.retryAfterSec, undefined, req);
   } else {
-    const gHit = globalIpLimiter.hit(ip, 60000, 240);
+    // Unauthenticated API calls: gentle rate limit without escalating normal bursts into a 5-minute ban.
+    const gHit = globalIpLimiter.hit(ip, 60000, 300);
     if (!gHit.allowed) {
-      recordAbuseStrike(ip, 3);
-      return sendRateLimited(res, gHit.retryAfterSec);
+      return sendRateLimited(res, gHit.retryAfterSec, undefined, req);
     }
   }
 
@@ -170,11 +211,11 @@ app.use((req, res, next) => {
       try {
         const sourceHost = new URL(sourceUrl).host.toLowerCase();
         if (reqHost && sourceHost !== reqHost) {
-          recordAbuseStrike(ip, 5);
+          if (!authUser) recordAbuseStrike(ip, 5);
           return res.status(403).json({ success: false, message: 'Nguồn gốc yêu cầu không hợp lệ.' });
         }
       } catch {
-        recordAbuseStrike(ip, 5);
+        if (!authUser) recordAbuseStrike(ip, 5);
         return res.status(403).json({ success: false, message: 'Nguồn gốc yêu cầu không hợp lệ.' });
       }
     }
@@ -412,7 +453,7 @@ function verifyPasswordAsync(plain, stored) {
 }
 
 function checkLoginRateLimit(ip) {
-  return loginIpLimiter.hit(ip, 60000, 15);
+  return loginIpLimiter.hit(ip, 60000, 30);
 }
 
 // ============================================================================
@@ -1113,6 +1154,7 @@ function lookupPage(req, field, rows) {
 const chosenCustomers = new Map();
 const actionLimits = new Map();
 function limitInteractive(req, res, next) {
+  if (req.user?.role === 'admin') return next();
   const key = req.user.id;
   const now = Date.now();
   if (actionLimits.size > 1000) {
@@ -1120,7 +1162,7 @@ function limitInteractive(req, res, next) {
     if (actionLimits.size > 1000) actionLimits.delete(actionLimits.keys().next().value);
   }
   const entry = actionLimits.get(key);
-  if (entry && entry.until > now && entry.count >= 30) return res.status(429).json({ success: false, message: 'Bạn thao tác quá nhanh. Vui lòng đợi một phút.' });
+  if (entry && entry.until > now && entry.count >= 90) return res.status(429).json({ success: false, message: 'Bạn thao tác quá nhanh. Vui lòng đợi vài giây.' });
   if (!entry || entry.until <= now) actionLimits.set(key, { until: now + 60000, count: 1 });
   else entry.count += 1;
   next();
@@ -2033,6 +2075,7 @@ function requestProfileDetailByWebSocket(suid, timeoutMs = 3500) {
 // AUTH & STRICT WALLET ENFORCEMENT MIDDLEWARE
 // ============================================================================
 function getAuthUser(req) {
+  if (!db?.sessions || !db?.users) return null;
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
   if (!token || !db.sessions[token]) return null;
@@ -2216,7 +2259,6 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
   const ipLimit = checkLoginRateLimit(ip);
   if (!ipLimit.allowed) {
     req.skipAudit = true;
-    recordAbuseStrike(ip, 4);
     return sendRateLimited(res, ipLimit.retryAfterSec, 'Bạn đã thử đăng nhập quá nhiều lần. Vui lòng đợi 1 phút rồi thử lại.');
   }
 
@@ -2242,7 +2284,6 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
 
   if (!user || !(await verifyPasswordAsync(pwd, user.password)) || !db.users.includes(user)) {
     loginAccountFailures.hit(loginKey, 10 * 60 * 1000, 10);
-    recordAbuseStrike(ip, 2);
     // Only persist first 3 failed-login audit entries per IP/minute so attackers cannot flood auditLog/DB
     const auditAllowed = loginAuditThrottle.hit(ip, 60000, 3).allowed;
     if (auditAllowed) {
@@ -2256,6 +2297,8 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
     });
   }
   loginAccountFailures.clear(loginKey);
+  abuseStrikeCounter.clear(ip);
+  ipTempBan.delete(ip);
 
   if (user.isLocked) {
     return res.status(403).json({
@@ -2736,7 +2779,7 @@ app.get('/api/catalog', requireAuth, async (req, res) => {
     // Pre-order / manual refresh (?refresh=1): ALWAYS fetch live from HoanNguyen (deduplicated, 1.5s burst guard for CTV, hard 5.5s deadline < 7s!).
     const wantRefresh = req.query.refresh === '1';
     if (wantRefresh && !isAdmin) {
-      const rLimit = refreshUserLimiter.hit(`cat:${user.id}`, 60000, 25);
+      const rLimit = refreshUserLimiter.hit(`cat:${user.id}`, 60000, 60);
       if (!rLimit.allowed) {
         return sendRateLimited(res, rLimit.retryAfterSec, 'Bạn đang làm mới bảng giá quá nhanh. Vui lòng đợi ít giây.');
       }
@@ -4166,7 +4209,7 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     const categoryFilter = req.query.category || 'all';
     const wantRefresh = req.query.refresh === '1';
     if (wantRefresh && !isAdmin) {
-      const rLimit = refreshUserLimiter.hit(`ord:${user.id}`, 60000, 25);
+      const rLimit = refreshUserLimiter.hit(`ord:${user.id}`, 60000, 60);
       if (!rLimit.allowed) {
         return sendRateLimited(res, rLimit.retryAfterSec, 'Bạn đang làm mới đơn hàng quá nhanh. Vui lòng đợi ít giây.');
       }
@@ -4908,7 +4951,7 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
     const user = req.user;
     const isAdmin = user.role === 'admin';
     if (!isAdmin) {
-      const sLimit = settlementUserLimiter.hit(user.id, 60000, 45);
+      const sLimit = settlementUserLimiter.hit(user.id, 60000, 90);
       if (!sLimit.allowed) return sendRateLimited(res, sLimit.retryAfterSec);
     }
     const weekStart = String(req.query.week_start || getCurrentMondayStr());
@@ -5862,7 +5905,7 @@ app.delete('/api/admin/ctv/:id', requireAdmin, asyncRoute(async (req, res) => {
 
 // SPA Fallback
 app.use('/api', (req, res) => {
-  if (!req.user) recordAbuseStrike(getClientIp(req), 2);
+  if (!req.user) recordAbuseStrike(getClientIp(req), 1);
   res.status(404).json({ success: false, message: 'API không tồn tại.' });
 });
 app.use((err, req, res, next) => {
