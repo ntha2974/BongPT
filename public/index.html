@@ -5,52 +5,31 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ebongiu — Hệ Thống Chạy Đơn Play Together</title>
-  <link rel="icon" type="image/svg+xml"
-    href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 80'><path d='M40 40 C10 10, 0 35, 10 55 C20 75, 40 50, 40 40 Z' fill='%23ff4081' stroke='%23e6005c' stroke-width='4'/><path d='M60 40 C90 10, 100 35, 90 55 C80 75, 60 50, 60 40 Z' fill='%23ff4081' stroke='%23e6005c' stroke-width='4'/><ellipse cx='50' cy='42' rx='14' ry='12' fill='%23ff1493' stroke='%23e6005c' stroke-width='4'/></svg>" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Comfortaa:wght@500;600;700&family=JetBrains+Mono:wght@500;700&family=Nunito:wght@400;600;700;800;900&display=swap" rel="stylesheet" />
+  <link rel="icon" type="image/jpeg" href="/kitty-shop.jpg" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 
 <body>
-  <!-- Top Kawaii Pink-Rose Accent Ribbon (from embongnongdan.site) -->
-  <div class="kawaii-top-ribbon" aria-hidden="true"></div>
 
   <!-- ========================================================================
        LOGIN GATE SCREEN (SHOWN WHEN NOT LOGGED IN)
        ======================================================================== -->
   <div class="auth-gate-screen" id="authGateScreen" style="display:flex;">
     <div class="login-frame">
-      <div class="login-art" aria-hidden="true">
-        <span class="sakura-float sakura-1">
-          <svg viewBox="0 0 100 100" fill="#ff80bf" xmlns="http://www.w3.org/2000/svg"><circle cx="50" cy="30" r="16"/><circle cx="68" cy="43" r="16"/><circle cx="62" cy="65" r="16"/><circle cx="38" cy="65" r="16"/><circle cx="32" cy="43" r="16"/><circle cx="50" cy="50" r="8" fill="#ff4081"/></svg>
-        </span>
-        <span class="sakura-float sakura-2">
-          <svg viewBox="0 0 100 100" fill="#ffa6c4" xmlns="http://www.w3.org/2000/svg"><circle cx="50" cy="30" r="16"/><circle cx="68" cy="43" r="16"/><circle cx="62" cy="65" r="16"/><circle cx="38" cy="65" r="16"/><circle cx="32" cy="43" r="16"/><circle cx="50" cy="50" r="8" fill="#ff4081"/></svg>
-        </span>
-        <div class="login-art-pill">
-          <svg class="kawaii-svg-kitty" viewBox="0 0 120 100" fill="none" xmlns="http://www.w3.org/2000/svg"><ellipse cx="60" cy="55" rx="52" ry="42" fill="#ffffff" stroke="#ff80bf" stroke-width="4"/><path d="M22 30 C12 10, 20 2, 38 18 Z" fill="#ffffff" stroke="#ff80bf" stroke-width="4"/><path d="M98 30 C108 10, 100 2, 82 18 Z" fill="#ffffff" stroke="#ff80bf" stroke-width="4"/><ellipse cx="38" cy="55" rx="4.5" ry="6.5" fill="#333333"/><ellipse cx="82" cy="55" rx="4.5" ry="6.5" fill="#333333"/><ellipse cx="60" cy="62" rx="5.5" ry="4" fill="#ffcc00" stroke="#ff9900" stroke-width="1.5"/><line x1="8" y1="50" x2="25" y2="52" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><line x1="7" y1="60" x2="24" y2="60" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><line x1="10" y1="70" x2="26" y2="67" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><line x1="112" y1="50" x2="95" y2="52" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><line x1="113" y1="60" x2="96" y2="60" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><line x1="110" y1="70" x2="94" y2="67" stroke="#333333" stroke-width="2.5" stroke-linecap="round"/><g transform="translate(68, 5) scale(0.4)"><path d="M40 40 C10 10, 0 35, 10 55 C20 75, 40 50, 40 40 Z" fill="#ff4081" stroke="#e6005c" stroke-width="4"/><path d="M60 40 C90 10, 100 35, 90 55 C80 75, 60 50, 60 40 Z" fill="#ff4081" stroke="#e6005c" stroke-width="4"/><ellipse cx="50" cy="42" rx="14" ry="12" fill="#ff1493" stroke="#e6005c" stroke-width="4"/></g></svg>
-          <span>Play Together Service</span>
-        </div>
-      </div>
-
+      <div class="login-art" aria-hidden="true"></div>
       <form class="auth-gate-card" id="gateLoginForm">
-        <div class="login-brand-row">
-          <div class="login-avatar-wrap">
-            <img src="/kitty-shop.jpg" alt="ebongiu Logo" class="brand-logo-img brand-logo-lg" />
-            <svg class="login-brand-crown" viewBox="0 0 100 70" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10 55 L20 20 L40 40 L50 15 L60 40 L80 20 L90 55 Z" fill="#ffc107" stroke="#e65100" stroke-width="3"/><ellipse cx="20" cy="18" rx="4" ry="4" fill="#e91e63"/><ellipse cx="50" cy="13" rx="4.5" ry="4.5" fill="#00e676"/><ellipse cx="80" cy="18" rx="4" ry="4" fill="#2979ff"/><rect x="10" y="55" width="80" height="10" rx="3" fill="#ffa000" stroke="#e65100" stroke-width="2"/></svg>
-          </div>
+        <div style="display:flex;align-items:center;gap:14px;">
+          <img src="/kitty-shop.jpg" alt="ebongiu Logo" class="brand-logo-img brand-logo-lg" />
           <div>
-            <div class="brand-title" style="font-size:25px;">ebongiu</div>
-            <div class="login-brand-sub">Hệ thống quản lý &amp; chạy đơn Play Together</div>
+            <div class="brand-title" style="font-size:23px;">ebongiu</div>
+            <div style="font-size:12px;color:var(--color-fog-veil);">Hệ thống quản lý & chạy đơn Play Together</div>
           </div>
         </div>
 
-        <div class="kawaii-divider"></div>
+        <div style="height:1px;background:var(--color-glass-edge);"></div>
 
         <div>
-          <label class="form-field-label" for="gateLoginId">
+          <label style="font-size:12px;color:var(--color-moon-mist);display:block;margin-bottom:6px;" for="gateLoginId">
             Email hoặc Tên đăng nhập
           </label>
           <input type="text" id="gateLoginId" class="input-box" placeholder="Nhập username hoặc email..."
@@ -58,23 +37,19 @@
         </div>
 
         <div>
-          <label class="form-field-label" for="gateLoginPw">
+          <label style="font-size:12px;color:var(--color-moon-mist);display:block;margin-bottom:6px;" for="gateLoginPw">
             Mật khẩu
           </label>
           <input type="password" id="gateLoginPw" class="input-box" placeholder="••••••••"
             autocomplete="current-password" />
         </div>
 
-        <div id="gateLoginError" style="color:var(--color-ember-glow);font-size:12.5px;font-weight:700;display:none;"></div>
+        <div id="gateLoginError" style="color:var(--color-ember-glow);font-size:12px;display:none;"></div>
 
-        <button type="submit" class="btn-violet" id="btnGateSubmitLogin" style="width:100%;padding:12px;">
+        <button type="submit" class="btn-violet" id="btnGateSubmitLogin" style="width:100%;padding:11px;">
           Đăng nhập hệ thống →
         </button>
 
-        <div class="login-cute-foot">
-          <svg class="kawaii-bow-sm" viewBox="0 0 100 80" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M40 40 C10 10, 0 35, 10 55 C20 75, 40 50, 40 40 Z" fill="#ff4081" stroke="#e6005c" stroke-width="4"/><circle cx="25" cy="40" r="5" fill="#ff80bf" opacity="0.6"/><path d="M60 40 C90 10, 100 35, 90 55 C80 75, 60 50, 60 40 Z" fill="#ff4081" stroke="#e6005c" stroke-width="4"/><circle cx="75" cy="40" r="5" fill="#ff80bf" opacity="0.6"/><ellipse cx="50" cy="42" rx="14" ry="12" fill="#ff1493" stroke="#e6005c" stroke-width="4"/><ellipse cx="48" cy="39" rx="5" ry="3" fill="#ffffff" opacity="0.7"/></svg>
-          <span>Nhanh chóng · Ổn định · Bảo mật 100%</span>
-        </div>
       </form>
     </div>
   </div>
@@ -87,18 +62,12 @@
     <!-- Mobile Sidebar Backdrop -->
     <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
 
-    <!-- LEFT SIDEBAR NAVIGATION (KAWAII PINK & GRADIENT ICON TILES) -->
+    <!-- LEFT SIDEBAR NAVIGATION (EXACT STRUCTURE FROM SCREENSHOTS) -->
     <aside class="app-sidebar" id="appSidebar">
       <div class="sidebar-brand">
         <a href="#" class="brand-logo-wrap" id="brandHomeLink">
-          <span class="sidebar-kitty-avatar">
-            <img src="/kitty-shop.jpg" alt="ebongiu Logo" class="brand-logo-img" />
-            <svg class="sidebar-brand-crown" viewBox="0 0 100 70" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10 55 L20 20 L40 40 L50 15 L60 40 L80 20 L90 55 Z" fill="#ffc107" stroke="#e65100" stroke-width="3"/><ellipse cx="20" cy="18" rx="4" ry="4" fill="#e91e63"/><ellipse cx="50" cy="13" rx="4.5" ry="4.5" fill="#00e676"/><ellipse cx="80" cy="18" rx="4" ry="4" fill="#2979ff"/><rect x="10" y="55" width="80" height="10" rx="3" fill="#ffa000" stroke="#e65100" stroke-width="2"/></svg>
-          </span>
-          <span class="brand-name-stack">
-            <span class="brand-title">ebongiu</span>
-            <span class="brand-sub-tag">Play Together</span>
-          </span>
+          <img src="/kitty-shop.jpg" alt="ebongiu Logo" class="brand-logo-img" />
+          <span class="brand-title">ebongiu</span>
         </a>
         <span class="badge-tag violet" id="sidebarRoleBadge">CTV</span>
       </div>
@@ -107,9 +76,7 @@
         <!-- Bảng điều khiển -->
         <button type="button" class="sidebar-item" data-view="dashboard">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-pink" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-            </span>
+            <span class="sidebar-icon">🏠</span>
             <span>Bảng điều khiển</span>
           </span>
           <span class="badge-tag red" id="sidebarActiveOrdersCount" hidden>0</span>
@@ -120,9 +87,7 @@
 
         <button type="button" class="sidebar-item" data-view="farm_gift">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-emerald" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5"/></svg>
-            </span>
+            <span class="sidebar-icon">🎁</span>
             <span>Quà nông trại</span>
           </span>
           <span class="sidebar-status-dot is-loading" id="dot_farm_gift" title="Đang đồng bộ trạng thái..."></span>
@@ -130,9 +95,7 @@
 
         <button type="button" class="sidebar-item" data-view="mail_gift">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-rose" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
-            </span>
+            <span class="sidebar-icon">💌</span>
             <span>Quà thư</span>
           </span>
           <span class="sidebar-status-dot is-loading" id="dot_mail_gift" title="Đang đồng bộ trạng thái..."></span>
@@ -140,9 +103,7 @@
 
         <button type="button" class="sidebar-item" data-view="guestbook">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-violet" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M13 8H7"/><path d="M17 12H7"/></svg>
-            </span>
+            <span class="sidebar-icon">📰</span>
             <span>Bài viết</span>
           </span>
           <span class="sidebar-status-dot is-loading" id="dot_guestbook" title="Đang đồng bộ trạng thái..."></span>
@@ -150,9 +111,7 @@
 
         <button type="button" class="sidebar-item" data-view="buff_tim">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-heart" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
-            </span>
+            <span class="sidebar-icon">💗</span>
             <span>Buff Tim</span>
           </span>
           <span class="sidebar-status-dot is-loading" id="dot_buff_tim" title="Đang đồng bộ trạng thái..."></span>
@@ -160,9 +119,7 @@
 
         <button type="button" class="sidebar-item" data-view="buff_luot_xem">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-sky" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
-            </span>
+            <span class="sidebar-icon">👁️</span>
             <span>Tăng lượt xem hồ sơ</span>
           </span>
           <span class="sidebar-status-dot is-loading" id="dot_buff_luot_xem" title="Đang đồng bộ trạng thái..."></span>
@@ -170,9 +127,7 @@
 
         <button type="button" class="sidebar-item" data-view="buff_sao">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-amber" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
-            </span>
+            <span class="sidebar-icon">🌟</span>
             <span>Buff Sao</span>
           </span>
           <span class="sidebar-status-dot is-loading" id="dot_buff_sao" title="Đang đồng bộ trạng thái..."></span>
@@ -180,9 +135,7 @@
 
         <button type="button" class="sidebar-item" data-view="weather_buff">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-sun" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="M20 12h2"/><path d="m19.07 4.93-1.41 1.41"/><path d="M15.947 12.65a4 4 0 0 0-5.925-4.128"/><path d="M13 22H7a5 5 0 1 1 4.9-6H13a3 3 0 0 1 0 6Z"/></svg>
-            </span>
+            <span class="sidebar-icon">☁️</span>
             <span>Buff Thời Tiết</span>
           </span>
           <span class="sidebar-status-dot is-loading" id="dot_weather_buff" title="Đang đồng bộ trạng thái..."></span>
@@ -190,9 +143,7 @@
 
         <button type="button" class="sidebar-item is-active" data-view="fruit_coin">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-sprout" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.94c1.5 0 2.75 1.06 4 1.06 3 0 6-8 6-12.22A4.91 4.91 0 0 0 17 5c-2.22 0-4 1.44-5 2-1-.56-2.78-2-5-2a4.9 4.9 0 0 0-5 4.78C2 14 5 22 8 22c1.25 0 2.5-1.06 4-1.06Z"/><path d="M10 2c1 .5 2 2 2 5"/></svg>
-            </span>
+            <span class="sidebar-icon">🍎</span>
             <span>Trái cây</span>
           </span>
           <span class="sidebar-status-dot is-loading" id="dot_fruit_coin" title="Đang đồng bộ trạng thái..."></span>
@@ -200,18 +151,14 @@
 
         <button type="button" class="sidebar-item" data-view="weekly_settlements">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-teal" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/></svg>
-            </span>
+            <span class="sidebar-icon">💲</span>
             <span>Đối soát tuần</span>
           </span>
         </button>
 
         <button type="button" class="sidebar-item" data-view="order_history">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-fuchsia" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4"/><path d="M12 16h4"/><path d="M8 11h.01"/><path d="M8 16h.01"/></svg>
-            </span>
+            <span class="sidebar-icon">📄</span>
             <span>Lịch sử đơn hàng</span>
           </span>
         </button>
@@ -221,48 +168,36 @@
 
         <button type="button" class="sidebar-item" data-view="identity_tools">
           <span class="sidebar-item-left">
-            <span class="sidebar-icon icon-tile-indigo" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-            </span>
+            <span class="sidebar-icon">🔎</span>
             <span>Trích xuất ID Game / Tên nhân vật</span>
           </span>
         </button>
 
         <!-- QUẢN TRỊ ADMIN (ONLY VISIBLE FOR ADMIN — COMPLETELY HIDDEN FOR CTV) -->
         <div id="sidebarAdminSection" style="display:none;flex-direction:column;gap:4px;">
-          <div class="sidebar-section-label" style="color:#be185d;">QUẢN TRỊ EBONGIU</div>
+          <div class="sidebar-section-label" style="color:#9b3765;">QUẢN TRỊ EBONGIU</div>
           <button type="button" class="sidebar-item" data-view="admin_monitor">
-            <span class="sidebar-item-left">
-              <span class="sidebar-icon icon-tile-violet" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
-              </span>
-              <span>Giám sát &amp; đối soát CTV</span>
-            </span>
+            <span class="sidebar-item-left"><span class="sidebar-icon">🛡️</span><span>Giám sát & đối soát
+                CTV</span></span>
           </button>
 
           <button type="button" class="sidebar-item" data-view="admin_pricing">
             <span class="sidebar-item-left">
-              <span class="sidebar-icon icon-tile-amber" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>
-              </span>
+              <span class="sidebar-icon">🏷️</span>
               <span>Tùy chỉnh Giá Sản phẩm</span>
             </span>
           </button>
 
           <button type="button" class="sidebar-item" data-view="admin_ctv">
             <span class="sidebar-item-left">
-              <span class="sidebar-icon icon-tile-pink" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-              </span>
+              <span class="sidebar-icon">👥</span>
               <span>Quản lý Tài khoản CTV</span>
             </span>
           </button>
 
           <button type="button" class="sidebar-item" data-view="admin_system">
             <span class="sidebar-item-left">
-              <span class="sidebar-icon icon-tile-fuchsia" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
-              </span>
+              <span class="sidebar-icon">⚙️</span>
               <span>Cấu hình Nguồn API</span>
             </span>
           </button>
@@ -272,32 +207,27 @@
 
     <!-- MAIN CONTENT AREA -->
     <div class="app-main">
-      <!-- Top Navbar (Kawaii Frosted Pink-Rose Header) -->
+      <!-- Top Navbar -->
       <header class="top-navbar">
         <div class="navbar-heading">
           <button type="button" class="mobile-menu-btn" id="btnToggleMobileSidebar" aria-label="Menu điều hướng"
-            aria-controls="appSidebar" aria-expanded="false">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
-          </button>
-          <svg class="navbar-bow-icon" viewBox="0 0 100 80" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M40 40 C10 10, 0 35, 10 55 C20 75, 40 50, 40 40 Z" fill="#ff4081" stroke="#e6005c" stroke-width="4"/><circle cx="25" cy="40" r="5" fill="#ff80bf" opacity="0.6"/><path d="M60 40 C90 10, 100 35, 90 55 C80 75, 60 50, 60 40 Z" fill="#ff4081" stroke="#e6005c" stroke-width="4"/><circle cx="75" cy="40" r="5" fill="#ff80bf" opacity="0.6"/><ellipse cx="50" cy="42" rx="14" ry="12" fill="#ff1493" stroke="#e6005c" stroke-width="4"/><ellipse cx="48" cy="39" rx="5" ry="3" fill="#ffffff" opacity="0.7"/></svg>
-          <div class="navbar-view-title" id="topNavbarViewTitle">
+            aria-controls="appSidebar" aria-expanded="false">☰</button>
+          <div style="font-weight:600;color:var(--color-pure-white);font-size:15px;" id="topNavbarViewTitle">
             Đơn trái cây
           </div>
         </div>
 
         <div class="navbar-details">
-          <!-- Wallet / Weekly Limit Pill -->
+          <!-- Wallet / Weekly Limit Pill (Matches Screenshot 1 Top-Right) -->
           <div class="wallet-pill-box" id="topWalletPill">
-            <svg class="wallet-pill-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/></svg>
             <span id="topWalletText">Số dư ví: 0đ</span>
           </div>
 
           <!-- User Profile & Logout -->
           <div class="navbar-account">
-            <span class="badge-tag violet navbar-user-pill" id="topUserNameBadge">—</span>
-            <button type="button" class="btn-frost navbar-logout-btn" id="btnTopLogout">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
-              <span>Đăng xuất</span>
+            <span class="badge-tag violet" id="topUserNameBadge">—</span>
+            <button type="button" class="btn-frost" id="btnTopLogout" style="font-size:12px;padding:6px 10px;">
+              Đăng xuất
             </button>
           </div>
         </div>
@@ -307,15 +237,6 @@
       <main class="page-body" id="mainViewContainer">
         <!-- Rendered dynamically by app.js based on active sidebar item -->
       </main>
-
-      <!-- Kawaii Footer Ribbon (inspired by embongnongdan.site) -->
-      <footer class="kawaii-shell-footer">
-        <div class="kawaii-footer-pill">
-          <svg class="kawaii-bow-sm" viewBox="0 0 100 80" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M40 40 C10 10, 0 35, 10 55 C20 75, 40 50, 40 40 Z" fill="#ff4081" stroke="#e6005c" stroke-width="4"/><circle cx="25" cy="40" r="5" fill="#ff80bf" opacity="0.6"/><path d="M60 40 C90 10, 100 35, 90 55 C80 75, 60 50, 60 40 Z" fill="#ff4081" stroke="#e6005c" stroke-width="4"/><circle cx="75" cy="40" r="5" fill="#ff80bf" opacity="0.6"/><ellipse cx="50" cy="42" rx="14" ry="12" fill="#ff1493" stroke="#e6005c" stroke-width="4"/><ellipse cx="48" cy="39" rx="5" ry="3" fill="#ffffff" opacity="0.7"/></svg>
-          <span>ebongiu · Play Together Service — Cùng nhau chạy đơn thật vui nhé!</span>
-          <svg class="kawaii-sakura-sm" viewBox="0 0 100 100" fill="#ff4081" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><circle cx="50" cy="30" r="16"/><circle cx="68" cy="43" r="16"/><circle cx="62" cy="65" r="16"/><circle cx="38" cy="65" r="16"/><circle cx="32" cy="43" r="16"/><circle cx="50" cy="50" r="8" fill="#ffffff"/></svg>
-        </div>
-      </footer>
     </div>
   </div>
 
@@ -325,10 +246,11 @@
   <div class="modal-overlay" id="appModalOverlay" style="display:none;">
     <div class="modal-box" id="appModalBox" role="dialog" aria-modal="true" aria-labelledby="appModalTitle">
       <div class="modal-heading">
-        <h3 class="modal-heading-title" id="appModalTitle">
+        <h3 style="font-family:var(--font-display);font-size:18px;font-weight:600;color:var(--color-pure-white);"
+          id="appModalTitle">
           Thêm đơn hàng
         </h3>
-        <button type="button" class="btn-frost" id="btnCloseAppModal" style="padding:6px 12px;font-size:12px;">
+        <button type="button" class="btn-frost" id="btnCloseAppModal" style="padding:5px 10px;font-size:12px;">
           ✕ Đóng
         </button>
       </div>

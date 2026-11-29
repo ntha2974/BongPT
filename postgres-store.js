@@ -3,52 +3,17 @@ import pg from 'pg';
 
 // Keep one row per business record. The index preserves the order of legacy
 // arrays and any additional fields from older installations.
-const collections = ['users', 'localOrders', 'transactions', 'orderIntents', 'auditLog', 'weeklyArchives'];
-const serializedRecordCache = new WeakMap();
-
-function serializeRecord(collectionName, record) {
-  if (collectionName === 'auditLog' || (collectionName === 'weeklyArchives' && record.frozen)) {
-    let cached = serializedRecordCache.get(record);
-    if (!cached) {
-      cached = JSON.stringify(record);
-      serializedRecordCache.set(record, cached);
-    }
-    return cached;
-  }
-  if (collectionName === 'transactions' && record.type && record.type !== 'order_hold') {
-    const entry = serializedRecordCache.get(record);
-    if (
-      entry &&
-      entry.type === record.type &&
-      entry.note === record.note &&
-      entry.amount === record.amount &&
-      entry.balanceAfter === record.balanceAfter
-    ) {
-      return entry.json;
-    }
-    const json = JSON.stringify(record);
-    serializedRecordCache.set(record, {
-      type: record.type,
-      note: record.note,
-      amount: record.amount,
-      balanceAfter: record.balanceAfter,
-      json,
-    });
-    return json;
-  }
-  return JSON.stringify(record);
-}
+const collections = ['users', 'localOrders', 'transactions', 'orderIntents', 'auditLog'];
 
 function encode(state) {
   const index = { ...state };
   const rows = new Map();
   for (const name of collections) {
-    const items = Array.isArray(state[name]) ? state[name] : [];
-    index[name] = items.map(record => {
+    index[name] = state[name].map(record => {
       if (!record?.id) throw new Error('Bản ghi thiếu mã định danh.');
       const key = name + '/' + record.id;
       if (rows.has(key)) throw new Error('Có mã bản ghi bị trùng.');
-      rows.set(key, serializeRecord(name, record));
+      rows.set(key, JSON.stringify(record));
       return record.id;
     });
   }
@@ -61,10 +26,6 @@ function decode(rows) {
   const state = values.get('index');
   if (!state) throw new Error('Thiếu chỉ mục PostgreSQL.');
   for (const name of collections) {
-    if (!Array.isArray(state[name])) {
-      state[name] = [];
-      continue;
-    }
     state[name] = state[name].map(id => {
       const record = values.get(name + '/' + id);
       if (!record || record.id !== id) throw new Error('Bản ghi PostgreSQL không khớp chỉ mục.');
@@ -109,11 +70,11 @@ export async function openPostgres(connectionString, seed, { importOnly = false 
   const poolConfig = {
     max: 3,
     idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 25000,
+    connectionTimeoutMillis: 15000,
     keepAlive: true,
     keepAliveInitialDelayMillis: 10000,
-    statement_timeout: 25000,
-    query_timeout: 30000,
+    statement_timeout: 15000,
+    query_timeout: 20000,
     application_name: 'ebongiu',
   };
 
