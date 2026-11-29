@@ -293,20 +293,25 @@ app.use('/api', (req, res, next) => {
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const staticCache = new Map();
 
+const FAVICON_SVG = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 80'><path d='M40 40 C10 10, 0 35, 10 55 C20 75, 40 50, 40 40 Z' fill='#ff4081' stroke='#e6005c' stroke-width='4'/><path d='M60 40 C90 10, 100 35, 90 55 C80 75, 60 50, 60 40 Z' fill='#ff4081' stroke='#e6005c' stroke-width='4'/><ellipse cx='50' cy='42' rx='14' ry='12' fill='#ff1493' stroke='#e6005c' stroke-width='4'/></svg>", 'utf8');
+
 function packStaticBuffer(rawBuf, mime) {
-  const etag = `"${crypto.createHash('sha1').update(rawBuf).digest('hex').slice(0, 16)}"`;
+  const hash = crypto.createHash('sha1').update(rawBuf).digest('hex').slice(0, 16);
+  const etag = `"${hash}"`;
   const gzip = HAS_ZLIB ? zlib.gzipSync(rawBuf, { level: 6 }) : null;
   const br = HAS_ZLIB && typeof zlib.brotliCompressSync === 'function'
     ? zlib.brotliCompressSync(rawBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
     : null;
-  return { raw: rawBuf, gzip, br, etag, mime };
+  return { raw: rawBuf, gzip, br, hash, etag, mime };
 }
 
-function minifyHtmlDocument(html) {
+function minifyHtmlDocument(html, hashes = {}) {
+  const cssSuffix = hashes.cssHash ? `?v=${hashes.cssHash}` : '';
+  const jsSuffix = hashes.jsHash ? `?v=${hashes.jsHash}` : '';
   return String(html)
     .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/href="\/styles\.css"/g, 'href="/assets/ebongiu.bundle.css"')
-    .replace(/<script\s+type="module"\s+src="\/app\.js"><\/script>/g, '<script src="/assets/ebongiu.bundle.js" defer></script>')
+    .replace(/href="\/styles\.css"/g, `href="/assets/ebongiu.bundle.css${cssSuffix}"`)
+    .replace(/<script\s+type="module"\s+src="\/app\.js"><\/script>/g, `<script src="/assets/ebongiu.bundle.js${jsSuffix}" defer></script>`)
     .replace(/>\s+</g, '><')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -336,12 +341,15 @@ function ensureProtectedAssets() {
     const cssRaw = fs.readFileSync(cssPath, 'utf8');
     const cssMin = esbuild.transformSync(cssRaw, { loader: 'css', minify: true, legalComments: 'none' }).code;
 
+    const jsAsset = packStaticBuffer(Buffer.from(jsOut), 'application/javascript; charset=utf-8');
+    const cssAsset = packStaticBuffer(Buffer.from(cssMin, 'utf8'), 'text/css; charset=utf-8');
+
     const htmlRaw = fs.readFileSync(htmlPath, 'utf8');
-    const htmlMin = minifyHtmlDocument(htmlRaw);
+    const htmlMin = minifyHtmlDocument(htmlRaw, { jsHash: jsAsset.hash, cssHash: cssAsset.hash });
 
     staticCache.set('index.html', packStaticBuffer(Buffer.from(htmlMin, 'utf8'), 'text/html; charset=utf-8'));
-    staticCache.set('assets/ebongiu.bundle.js', packStaticBuffer(Buffer.from(jsOut), 'application/javascript; charset=utf-8'));
-    staticCache.set('assets/ebongiu.bundle.css', packStaticBuffer(Buffer.from(cssMin, 'utf8'), 'text/css; charset=utf-8'));
+    staticCache.set('assets/ebongiu.bundle.js', jsAsset);
+    staticCache.set('assets/ebongiu.bundle.css', cssAsset);
   } catch (err) {
     console.error('Asset bundle build failed:', err.message);
   }
@@ -351,8 +359,11 @@ function serveCachedStatic(req, res, cacheKey) {
   ensureProtectedAssets();
   const asset = staticCache.get(cacheKey);
   if (!asset) return false;
+  const isImmutableVersioned =
+    (cacheKey === 'assets/ebongiu.bundle.js' || cacheKey === 'assets/ebongiu.bundle.css') &&
+    String(req.query?.v || '') === asset.hash;
   res.setHeader('Content-Type', asset.mime);
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', isImmutableVersioned ? 'public, max-age=31536000, immutable' : 'no-cache');
   res.setHeader('ETag', asset.etag);
   res.setHeader('Vary', 'Accept-Encoding');
   if (req.headers['if-none-match'] === asset.etag) {
@@ -382,6 +393,11 @@ app.use((req, res, next) => {
   const cleanPath = req.path.replace(/^\/+/, '');
   if (cleanPath.startsWith('.') || cleanPath.includes('/.')) {
     return res.status(404).end();
+  }
+  if (req.path === '/favicon.ico') {
+    res.setHeader('Content-Type', 'image/svg+xml');
+    res.setHeader('Cache-Control', 'public, max-age=604800');
+    return res.send(FAVICON_SVG);
   }
   if (req.path === '/') {
     if (serveCachedStatic(req, res, 'index.html')) return;
@@ -5923,6 +5939,7 @@ app.get('*', (req, res) => {
 });
 
 let sundayProtectionTimer = null;
+let startupProtectionTimer = null;
 const httpServer = app.listen(PORT, HOST, async () => {
   ensureProtectedAssets();
   console.log(`ebongiu Server running at http://localhost:${PORT} (storage: ${postgres ? 'postgresql' : 'json'})`);
@@ -5932,33 +5949,46 @@ const httpServer = app.listen(PORT, HOST, async () => {
   } catch (err) {
     console.warn('Initial HoanNguyen login warning:', err.message);
   }
-  // Proactive Sunday 00:00 VN reset shield: sync active CTV order progress + freeze/archive weekly summaries every 15 minutes
-  runSundayResetProtectionSync({ reason: 'startup' }).catch(() => {});
+  // Defer initial background Sunday-reset sync by 30s so Render startup & health checks finish with zero contention
+  startupProtectionTimer = setTimeout(() => {
+    startupProtectionTimer = null;
+    runSundayResetProtectionSync({ reason: 'startup' }).catch(() => {});
+  }, 30000);
+  if (typeof startupProtectionTimer.unref === 'function') startupProtectionTimer.unref();
   sundayProtectionTimer = setInterval(() => {
     runSundayResetProtectionSync({ reason: 'scheduled' }).catch(() => {});
   }, 15 * 60 * 1000);
   if (typeof sundayProtectionTimer.unref === 'function') sundayProtectionTimer.unref();
 });
 
-// Slowloris & HTTP socket flood protection
+// Render/Cloudflare reverse-proxy compatible timeouts (prevents intermittent 502 Bad Gateway from premature socket close!)
 if (httpServer && typeof httpServer === 'object') {
-  httpServer.headersTimeout = 10000;
-  httpServer.requestTimeout = 20000;
-  httpServer.keepAliveTimeout = 5000;
-  httpServer.maxRequestsPerSocket = 100;
-  httpServer.maxHeadersCount = 60;
+  httpServer.keepAliveTimeout = 120000;
+  httpServer.headersTimeout = 125000;
+  httpServer.requestTimeout = 60000;
+  httpServer.maxRequestsPerSocket = 0;
+  httpServer.maxHeadersCount = 120;
 }
 
 let shuttingDown = false;
 async function gracefulShutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (startupProtectionTimer) {
+    clearTimeout(startupProtectionTimer);
+    startupProtectionTimer = null;
+  }
   if (sundayProtectionTimer) {
     clearInterval(sundayProtectionTimer);
     sundayProtectionTimer = null;
   }
   try {
-    if (httpServer && typeof httpServer.close === 'function') httpServer.close();
+    if (httpServer && typeof httpServer.close === 'function') {
+      await Promise.race([
+        new Promise((resolve) => httpServer.close(() => resolve())),
+        new Promise((resolve) => setTimeout(resolve, 8000)),
+      ]);
+    }
     if (postgres) {
       await postgres.flush().catch(() => {});
       await postgres.close().catch(() => {});

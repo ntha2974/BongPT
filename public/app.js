@@ -241,24 +241,36 @@ async function apiFetch(url, method = 'GET', body = null, timeoutMs = 0) {
     headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
-  let controller = null;
-  let timer = null;
-  if (timeoutMs > 0 && typeof AbortController !== 'undefined') {
-    controller = new AbortController();
-    opts.signal = controller.signal;
-    timer = setTimeout(() => controller.abort(), timeoutMs);
-  }
   let res;
-  try {
-    res = await fetch(url, opts);
-  } catch (err) {
-    if (err && err.name === 'AbortError') {
-      const sec = timeoutMs > 0 ? (timeoutMs / 1000).toFixed(1).replace(/\.0$/, '') : '6.5';
-      throw Object.assign(new Error(`Tải dữ liệu quá thời gian (quá ${sec} giây). Vui lòng bấm Thử lại.`), { code: 'TIMEOUT', status: 504 });
+  const doFetch = async () => {
+    let controller = null;
+    let timer = null;
+    const reqOpts = { ...opts };
+    if (timeoutMs > 0 && typeof AbortController !== 'undefined') {
+      controller = new AbortController();
+      reqOpts.signal = controller.signal;
+      timer = setTimeout(() => controller.abort(), timeoutMs);
     }
-    throw err;
-  } finally {
-    if (timer) clearTimeout(timer);
+    try {
+      return await fetch(url, reqOpts);
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        const sec = timeoutMs > 0 ? (timeoutMs / 1000).toFixed(1).replace(/\.0$/, '') : '6.5';
+        throw Object.assign(new Error(`Tải dữ liệu quá thời gian (quá ${sec} giây). Vui lòng bấm Thử lại.`), { code: 'TIMEOUT', status: 504 });
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  res = await doFetch();
+  // Silently recover once from transient Render proxy 502/504 gateway blips on safe read-only GET requests
+  if (method === 'GET' && (res.status === 502 || res.status === 504)) {
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    if (requestToken && state.token !== requestToken) {
+      throw new Error('Phiên đăng nhập đã thay đổi. Vui lòng thử lại.');
+    }
+    res = await doFetch();
   }
   const data = await res.json().catch(() => null);
   if (requestToken && state.token !== requestToken) {
@@ -5638,7 +5650,7 @@ function bindGlobalEvents() {
     } catch {}
   }, 60000);
 
-  // Ultra-light maintenance & update check every 10s for CTVs (zero DB load)
+  // Ultra-light maintenance & update check every 30s for CTVs (zero DB load, minimal proxy chatter)
   const checkCtvMaintenance = async () => {
     if (!state.token || state.user?.role === 'admin' || document.hidden) return;
     try {
@@ -5664,7 +5676,7 @@ function bindGlobalEvents() {
       }
     } catch {}
   };
-  setInterval(checkCtvMaintenance, 10000);
+  setInterval(checkCtvMaintenance, 30000);
 
   // When returning to tab, refresh only if stale (> 1 min for Admin, > 10 min for CTV).
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {

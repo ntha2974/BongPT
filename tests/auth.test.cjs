@@ -2629,4 +2629,15 @@ test('CTV and Admin heavy daily visits never trigger IP temp-ban, survive shared
     body: JSON.stringify({ identifier: 'seller', password: 'seller-test-password' }),
   });
   assert.equal(loginRes.status, 200);
+
+  // Versioned static bundles use immutable caching and /favicon.ico returns 200 (zero 404 noise)
+  const htmlRes = await fetch(`${server.base}/`, { headers: { 'CF-Connecting-IP': '113.160.10.25' } });
+  const html = await htmlRes.text();
+  const jsMatch = html.match(/src="(\/assets\/ebongiu\.bundle\.js\?v=[0-9a-f]+)"/);
+  assert.ok(jsMatch, 'Expected versioned JS bundle URL in HTML');
+  const immJs = await fetch(`${server.base}${jsMatch[1]}`, { headers: { 'CF-Connecting-IP': '113.160.10.25' } });
+  assert.equal(immJs.status, 200);
+  assert.match(immJs.headers.get('cache-control') || '', /immutable/);
+  const fav = await fetch(`${server.base}/favicon.ico`, { headers: { 'CF-Connecting-IP': '113.160.10.25' } });
+  assert.equal(fav.status, 200);
 });
