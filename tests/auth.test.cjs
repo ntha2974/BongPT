@@ -1446,14 +1446,16 @@ test('permanent deletion revokes access while retaining net CTV sales and wallet
 test('admin per-CTV monitor endpoint returns isolated orders, wallet transactions, and activity logs without secrets', async t => {
   const server = await startTestServer(t, financeSource(), {
     seed(data) {
+      const recentOrderIso = new Date(Date.now() - 2 * 86400 * 1000).toISOString();
+      const recentTopupIso = new Date(Date.now() - 3 * 86400 * 1000).toISOString();
       data.users.push({ id: 'seller2', username: 'seller2', password: 'seller2-test-password', role: 'ctv', name: 'Seller Two', balance: 20000 });
       data.localOrders.push(
-        { id: 'ord-s1', remoteOrderId: 101, category: 'buff_tim', categoryName: 'Buff Tim', summary: 'Buff 100 Tim', customer: { nickname: 'KhachA', suid: '111' }, sellPrice: 15000, costPrice: 10000, markupAmount: 5000, status: 'completed', isActive: false, placedBy: { id: 'seller', name: 'Seller', role: 'ctv' }, createdAt: '2026-11-22T10:00:00Z' },
-        { id: 'ord-s2', remoteOrderId: 202, category: 'buff_sao', categoryName: 'Buff Sao', summary: 'Buff 50 Sao', customer: { nickname: 'KhachB', suid: '222' }, sellPrice: 12000, costPrice: 8000, markupAmount: 4000, status: 'pending', isActive: true, placedBy: { id: 'seller2', name: 'Seller Two', role: 'ctv' }, createdAt: '2026-11-22T10:05:00Z' }
+        { id: 'ord-s1', remoteOrderId: 101, category: 'buff_tim', categoryName: 'Buff Tim', summary: 'Buff 100 Tim', customer: { nickname: 'KhachA', suid: '111' }, sellPrice: 15000, costPrice: 10000, markupAmount: 5000, status: 'completed', isActive: false, placedBy: { id: 'seller', name: 'Seller', role: 'ctv' }, createdAt: recentOrderIso },
+        { id: 'ord-s2', remoteOrderId: 202, category: 'buff_sao', categoryName: 'Buff Sao', summary: 'Buff 50 Sao', customer: { nickname: 'KhachB', suid: '222' }, sellPrice: 12000, costPrice: 8000, markupAmount: 4000, status: 'pending', isActive: true, placedBy: { id: 'seller2', name: 'Seller Two', role: 'ctv' }, createdAt: recentOrderIso }
       );
       data.transactions.push(
-        { id: 'tx-s1', userId: 'seller', type: 'admin_topup', amount: 50000, balanceAfter: 50000, note: 'Nap cho seller 1', createdAt: '2026-11-22T09:00:00Z' },
-        { id: 'tx-s2', userId: 'seller2', type: 'admin_topup', amount: 20000, balanceAfter: 20000, note: 'Nap cho seller 2', createdAt: '2026-11-22T09:01:00Z' }
+        { id: 'tx-s1', userId: 'seller', type: 'admin_topup', amount: 50000, balanceAfter: 50000, note: 'Nap cho seller 1', createdAt: recentTopupIso },
+        { id: 'tx-s2', userId: 'seller2', type: 'admin_topup', amount: 20000, balanceAfter: 20000, note: 'Nap cho seller 2', createdAt: recentTopupIso }
       );
     },
   });
@@ -1920,11 +1922,15 @@ test('category reads request source pages of ten only when needed and isolate se
   assert.ok(paths.every(p => p.startsWith('/api/buff-tim-orders?') && p.includes('page=1&per_page=10')));
   const b = await read(2);
   assert.equal(b.orders.length, 20);
+  assert.equal(b.more, false);
+  assert.equal(b.cappedAtLimit, true);
   assert.equal(paths.length, 3);
   assert.match(paths.at(-1), /page=2&per_page=10/);
   const c = await read(3);
-  assert.equal(new Set(c.orders.map(o => o.id)).size, 23);
+  assert.equal(c.orders.length, 20);
   assert.equal(c.more, false);
+  assert.equal(c.cappedAtLimit, true);
+  assert.equal(paths.length, 3);
 });
 
 test('paged order window recovers multi-page depth, skips completed stream when running, and keeps stale rows on refresh error', async t => {
@@ -1946,10 +1952,11 @@ test('paged order window recovers multi-page depth, skips completed stream when 
     return { ok: true, status: 200, json: async () => ({ data: { data, total: active ? 24 : 0, last_page: active ? 3 : 1 } }) };
   });
   const admin = (await app.login('owner', 'owner-test-password')).body.token;
-  // Cold start directly at depth=2 with progress=running should skip completed stream and load both pages
+  // Cold start directly at depth=2 with progress=running should skip completed stream and load both pages (capped at 20)
   const res = (await app.request('/api/orders?paged=1&category=buff_tim&depth=2&progress=running', 'GET', admin)).body;
   assert.equal(res.orders.length, 20);
-  assert.equal(res.more, true);
+  assert.equal(res.more, false);
+  assert.equal(res.cappedAtLimit, true);
   assert.equal(paths.length, 2);
   assert.ok(paths.every(p => p.includes('status_group=active')));
 
@@ -2488,30 +2495,30 @@ test('weekly accounting isolates current Monday-Sunday VN week from prior week a
   assert.deepEqual(settleCtvPrev.transactions.map(x => x.id), ['tx-prev']);
 });
 
-test('14-day auto-retention prunes old settled orders, order-tx noise, intents, audit logs, and expired sessions while preserving CTV/Admin accounts, balances, topups, and active orders', async t => {
+test('10-day auto-retention prunes >10d settled orders, order-tx noise, intents, audit logs, and expired sessions while preserving CTV/Admin balances and cumulative totals', async t => {
   const now = Date.now();
-  const oldIso = new Date(now - 20 * 24 * 60 * 60 * 1000).toISOString(); // 20 days ago (> 14 days)
-  const recentIso = new Date(now - 3 * 24 * 60 * 60 * 1000).toISOString(); // 3 days ago (< 14 days)
+  const oldIso = new Date(now - 11 * 24 * 60 * 60 * 1000).toISOString(); // 11 days ago (> 10 days -> pruned!)
+  const recentIso = new Date(now - 8 * 24 * 60 * 60 * 1000).toISOString(); // 8 days ago (< 10 days -> kept!)
 
   const server = await startTestServer(t, financeSource(), {
     seed(data) {
       data.localOrders.push(
-        // Should be PRUNED (20d old, completed)
+        // Should be PRUNED (11d old, completed) — its 10,000 sell / 8,000 cost / +2,000 profit MUST be preserved in archivedStats!
         { id: 'old-done', intentId: 'int-old-done', remoteOrderId: 11, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'completed', placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
-        // Should be PRUNED (20d old, cancelled & fully refunded)
+        // Should be PRUNED (11d old, cancelled & fully refunded -> 0 net revenue/profit)
         { id: 'old-cancel-refunded', remoteOrderId: 12, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, refundedAmount: 10000, sourceRefunded: 8000, status: 'cancelled', placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
-        // Should be KEPT (20d old, STILL pending/running!)
+        // Should be KEPT (11d old, STILL pending/running!)
         { id: 'old-running', intentId: 'int-old-run', remoteOrderId: 13, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'pending', isActive: true, placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
-        // Should be KEPT (20d old, cancelled but NOT yet refunded!)
+        // Should be KEPT (11d old, cancelled but NOT yet refunded!)
         { id: 'old-cancel-unrefunded', remoteOrderId: 14, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, refundedAmount: 0, status: 'cancelled', refundPending: true, placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
-        // Should be KEPT (3d old, within 14 days)
+        // Should be KEPT (8d old, within 10 days)
         { id: 'recent-done', intentId: 'int-recent', remoteOrderId: 15, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'completed', placedBy: { id: 'seller', role: 'ctv' }, createdAt: recentIso }
       );
       data.orderIntents = [
         { id: 'int-old-done', userId: 'seller', status: 'completed', createdAt: oldIso },
         { id: 'int-old-run', userId: 'seller', status: 'completed', createdAt: oldIso }, // linked to kept order!
         { id: 'int-old-uncertain', userId: 'seller', status: 'uncertain', createdAt: oldIso }, // unresolved!
-        { id: 'int-recent', userId: 'seller', status: 'completed', createdAt: recentIso },
+        { id: 'int-recent', userId: 'seller', status: 'completed', response: { success: true }, createdAt: recentIso },
       ];
       data.transactions.push(
         { id: 'tx-old-topup', userId: 'seller', type: 'admin_topup', amount: 500000, balanceAfter: 500000, note: 'Nap dau tien', createdAt: oldIso },
@@ -2532,11 +2539,12 @@ test('14-day auto-retention prunes old settled orders, order-tx noise, intents, 
   assert.equal(server.db.users.find(u => u.id === 'seller').balance, 50000);
   assert.ok(server.db.users.find(u => u.id === 'owner'));
 
-  // Only settled >14d orders removed; active/unrefunded/recent kept
+  // Only settled >10d orders removed; active/unrefunded/<10d kept
   assert.deepEqual(Array.from(server.db.localOrders, o => o.id), ['old-running', 'old-cancel-unrefunded', 'recent-done']);
 
-  // Only settled unlinked >14d intents removed; linked/uncertain/recent kept
+  // Only settled unlinked >10d intents removed; linked/uncertain/recent kept (and >2h completed response cache stripped)
   assert.deepEqual(Array.from(server.db.orderIntents, i => i.id), ['int-old-run', 'int-old-uncertain', 'int-recent']);
+  assert.equal(server.db.orderIntents.find(i => i.id === 'int-recent').response, undefined);
 
   // Topup/deduct kept permanently; old unlinked order_debit pruned; linked/recent order_debit kept
   assert.deepEqual(Array.from(server.db.transactions, x => x.id), ['tx-old-topup', 'tx-old-deduct', 'tx-old-run-debit', 'tx-recent-debit']);
@@ -2544,4 +2552,63 @@ test('14-day auto-retention prunes old settled orders, order-tx noise, intents, 
   // Old auditLog pruned; recent kept; expired session removed
   assert.deepEqual(Array.from(server.db.auditLog, e => e.id), ['ev-recent']);
   assert.equal(server.db.sessions.expiredTok, undefined);
+
+  // Admin & CTV cumulative totals remain 100% accurate despite pruning old-done & tx-old-debit!
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+  const seller = (await server.login('seller', 'seller-test-password')).body.token;
+
+  const ov = (await server.request('/api/admin/overview', 'GET', admin)).body;
+  // 1 pruned completed (10,000 / +2,000) + 3 kept orders (30,000 / +6,000) = 40,000 revenue & +8,000 profit!
+  assert.equal(ov.stats.ctvRevenue, 40000);
+  assert.equal(ov.stats.ctvProfit, 8000);
+  assert.equal(ov.ctvs[0].totalOrders, 4);
+  assert.equal(ov.ctvs[0].totalSpent, 40000);
+
+  const settle = (await server.request('/api/settlements?paged=1', 'GET', seller)).body;
+  assert.equal(settle.summary.currentBalance, 50000);
+  assert.equal(settle.summary.totalSpent, 30000); // 10,000 pruned + 20,000 kept order_debits
+  assert.equal(settle.summary.orderCount, 3); // 1 pruned completed + 2 kept non-cancelled orders
+});
+
+test('all CTV and Admin order pages cap displayed orders at 20 and reveal contact Admin notice on scroll', () => {
+  for (const role of ['ctv', 'admin']) {
+    const { context, state } = createClient();
+    state.user = { id: role, name: role.toUpperCase(), role, balance: 100000 };
+    state.catalogData = { systemStatus: { buff_tim: true }, catalog: { buff_tim: [] } };
+    state.orders = Array.from({ length: 28 }, (_, i) => ({
+      id: `ord-${i + 1}`,
+      remoteOrderId: 1000 + i,
+      category: 'buff_tim',
+      categoryName: 'Buff Tim',
+      summary: `Gói ${i + 1}`,
+      customer: { nickname: `Khach ${i + 1}`, suid: String(10000 + i) },
+      sellPrice: 15000,
+      costPrice: role === 'admin' ? 10000 : undefined,
+      markupAmount: role === 'admin' ? 5000 : undefined,
+      status: 'completed',
+      isActive: false,
+      totalCnt: 100,
+      completedCnt: 100,
+      createdAt: new Date(Date.now() - i * 60000).toISOString(),
+    }));
+
+    const catFiltered = context.getFilteredCatOrders('buff_tim');
+    assert.equal(catFiltered.length, 20);
+
+    const catHtml = context.renderOrderCategoryPageHtml('buff_tim');
+    assert.match(catHtml, /Nếu bạn muốn theo dõi thêm đơn khác, vui lòng liên hệ Admin/);
+    assert.doesNotMatch(catHtml, /Xem thêm đơn/);
+
+    const histRowsHtml = context.renderOrderHistoryTbodyHtml();
+    assert.equal((histRowsHtml.match(/<tr>/g) || []).length, 20);
+
+    const histHtml = context.renderOrderHistoryHtml();
+    assert.match(histHtml, /Nếu bạn muốn theo dõi thêm đơn khác, vui lòng liên hệ Admin/);
+
+    assert.equal(state.hasScrolledOrderList, false);
+    context.revealOrderLimitNotice();
+    assert.equal(state.hasScrolledOrderList, true);
+    const scrolledHtml = context.renderOrderCategoryPageHtml('buff_tim');
+    assert.match(scrolledHtml, /order-limit-notice is-visible/);
+  }
 });

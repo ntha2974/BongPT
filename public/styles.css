@@ -1822,6 +1822,29 @@ button.pkg-picker-card, .dashboard-category {
   padding: 5px 12px;
   font-size: 12px;
 }
+.order-limit-notice {
+  max-height: 0;
+  opacity: 0;
+  overflow: hidden;
+  margin-top: 0;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: rgba(182, 56, 107, 0.08);
+  border: 1px dashed rgba(182, 56, 107, 0.28);
+  color: var(--color-pure-white);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: center;
+  transform: translateY(6px);
+  transition: opacity 0.24s ease, transform 0.24s ease, max-height 0.24s ease, margin-top 0.24s ease, padding 0.24s ease;
+}
+.order-limit-notice.is-visible {
+  max-height: 72px;
+  opacity: 1;
+  margin-top: 12px;
+  padding: 10px 14px;
+  transform: translateY(0);
+}
 .warehouse-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));

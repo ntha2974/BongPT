@@ -15,6 +15,23 @@ function serializeRecord(collectionName, record) {
     }
     return cached;
   }
+  if (collectionName === 'localOrders' && record.status === 'completed' && !record.requiresReview && !record.refundPending && !record.cancelRequested) {
+    const entry = serializedRecordCache.get(record);
+    if (entry && entry.status === record.status && entry.completedCnt === record.completedCnt && entry.note === record.note) {
+      return entry.json;
+    }
+    const json = JSON.stringify(record);
+    serializedRecordCache.set(record, { status: record.status, completedCnt: record.completedCnt, note: record.note, json });
+    return json;
+  }
+  if (collectionName === 'orderIntents' && (record.status === 'completed' || record.status === 'rejected') && !record.requiresReview && !record.response) {
+    let cached = serializedRecordCache.get(record);
+    if (!cached) {
+      cached = JSON.stringify(record);
+      serializedRecordCache.set(record, cached);
+    }
+    return cached;
+  }
   if (collectionName === 'transactions' && record.type && record.type !== 'order_hold') {
     const entry = serializedRecordCache.get(record);
     if (

@@ -38,6 +38,10 @@ const state = {
 
   // Orders & Admin Data
   orders: [],
+  ordersDepth: 2,
+  ordersMore: false,
+  ordersCapped: false,
+  hasScrolledOrderList: false,
   adminOverview: null,
   adminOverviewPeriod: 'week', // 'week' | 'all'
   adminOverviewWeekStart: '',
@@ -106,6 +110,9 @@ const VIEW_TITLES = {
   admin_ctv: 'Quản trị: Quản lý Tài khoản CTV đặt đơn',
   admin_system: 'Quản trị: Cấu hình kết nối Nguồn API',
 };
+
+const MAX_VISIBLE_ORDERS = 20;
+const ORDER_LIMIT_CONTACT_TEXT = 'Nếu bạn muốn theo dõi thêm đơn khác, vui lòng liên hệ Admin';
 
 const ORDER_VIEWS = [
   'farm_gift',
@@ -415,7 +422,9 @@ function clearAuthState() {
   state.catalogWarning = '';
   state.ordersWarning = '';
   state.ordersMore = false;
-  state.ordersDepth = 1;
+  state.ordersCapped = false;
+  state.hasScrolledOrderList = false;
+  state.ordersDepth = 2;
   state.orderStats = null;
   state.orderSearch = '';
   state.orderActiveFilter = 'all';
@@ -734,15 +743,16 @@ async function loadCatalog(forceRefresh = false, scope = '', timeoutMs = 6500, o
 // LOAD ORDERS & ADMIN OVERVIEW
 // ============================================================================
 let orderRequestVersion = 0;
-async function loadOrders(forceRefresh = false, timeoutMs = 6500, options = {}) {
+async function loadOrders(forceRefresh = false, timeoutMs = 6500, _options = {}) {
   if (!state.user) return false;
   const requestToken = state.token;
   const view = state.currentView;
   if (!ORDER_VIEWS.includes(view) && !['order_history', 'dashboard'].includes(view)) return false;
   const version = ++orderRequestVersion;
-  if (forceRefresh && !options.keepDepth) state.ordersDepth = 1;
+  const targetDepth = view === 'dashboard' ? 1 : 2;
+  state.ordersDepth = targetDepth;
   const category = view === 'fruit_coin' ? 'fruit_all' : ORDER_VIEWS.includes(view) ? view : 'all';
-  const qs = new URLSearchParams({ category, paged: '1', depth: String(state.ordersDepth || 1) });
+  const qs = new URLSearchParams({ category, paged: '1', depth: String(targetDepth) });
   if (forceRefresh) qs.set('refresh', '1');
   if (view !== 'dashboard' && state.orderSearch.trim()) qs.set('q', state.orderSearch.trim());
   if (ORDER_VIEWS.includes(view)) { qs.set('active', state.orderActiveFilter); qs.set('progress', state.orderProgressFilter); }
@@ -750,9 +760,10 @@ async function loadOrders(forceRefresh = false, timeoutMs = 6500, options = {}) 
   try {
     const r = await apiFetch('/api/orders?' + qs, 'GET', null, timeoutMs);
     if (r.success && version === orderRequestVersion && state.currentView === view && state.token === requestToken) {
-      state.ordersMore = !!r.more;
+      state.ordersMore = false;
+      state.ordersCapped = Boolean(r.cappedAtLimit);
       state.orderStats = r.orderStats || null;
-      const nextOrders = r.orders || [];
+      const nextOrders = (r.orders || []).slice(0, MAX_VISIBLE_ORDERS);
       const sig = `${nextOrders.length}:${nextOrders.map(o => `${o.id}:${o.status}:${o.isActive}:${o.completedCnt}:${o.sendingCnt}:${o.failedCnt}:${o.cancelRequested ? 1 : 0}:${o.weatherDeleteAt || ''}`).join('|')}`;
       const changed = sig !== state.lastOrdersSig;
       state.lastOrdersSig = sig;
@@ -818,8 +829,10 @@ function switchView(viewKey) {
     viewKey = 'fruit_coin';
   }
   state.currentView = viewKey;
-  state.ordersDepth = 1;
+  state.ordersDepth = viewKey === 'dashboard' ? 1 : 2;
   state.ordersMore = false;
+  state.ordersCapped = false;
+  state.hasScrolledOrderList = false;
   state.orders = [];
   state.orderStats = null;
   state.remoteSummaries = {};
@@ -1232,7 +1245,10 @@ function renderOrderCategoryPageHtml(catKey) {
 
     <div class="glass-panel">
       <div class="panel-title-row">
-        <span class="panel-title-text">Quản lý đơn hàng</span>
+        <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+          <span class="panel-title-text">Quản lý đơn hàng</span>
+          <span class="tool-note">(Hiển thị tối đa ${MAX_VISIBLE_ORDERS} đơn gần nhất)</span>
+        </div>
         <button type="button" class="btn-violet" id="btnOpenAddOrderModal">
           + Thêm Đơn Hàng
         </button>
@@ -1290,34 +1306,34 @@ function renderOrderCategoryPageHtml(catKey) {
           </tbody>
         </table>
       </div>
+      <div class="order-limit-notice ${state.hasScrolledOrderList ? 'is-visible' : ''}" id="orderLimitNotice" role="note">
+        <span>📌 ${escapeHtml(ORDER_LIMIT_CONTACT_TEXT)}</span>
+      </div>
     </div>
   `;
+}
+
+function revealOrderLimitNotice() {
+  state.hasScrolledOrderList = true;
+  const el = typeof document !== 'undefined' ? document.getElementById('orderLimitNotice') : null;
+  if (el?.classList?.toggle) el.classList.toggle('is-visible', true);
 }
 
 function bindMoreOrders(container) {
   const table = container?.querySelector?.('#catOrdersTbody, #histOrdersTbody')?.closest?.('.table-wrap');
   if (!table) return;
   if (table.nextElementSibling?.classList?.contains('list-more')) table.nextElementSibling.remove();
-  if (!state.ordersMore) return;
-  const loaded = state.orders.length;
-  const total = Number(state.orderStats?.total_orders || 0);
-  const label = loaded === 0
-    ? 'Xem thêm đơn từ nguồn'
-    : total > loaded && !state.orderSearch.trim() && state.orderActiveFilter === 'all' && state.orderProgressFilter === 'all'
-    ? `Xem thêm (${loaded}/${total}${state.orderStats?.partial ? '+' : ''})`
-    : 'Xem thêm';
-  table.insertAdjacentHTML('afterend', `<button class="btn-frost list-more" type="button">${escapeHtml(label)}</button>`);
-  const btn = table.nextElementSibling;
-  btn.onclick = async () => {
-    if (btn.disabled) return;
-    btn.disabled = true;
-    btn.textContent = 'Đang tải…';
-    const depth = state.ordersDepth || 1;
-    state.ordersDepth = depth + 1;
-    await loadOrders();
-    if (state.ordersWarning && btn.isConnected) state.ordersDepth = depth;
-    if (btn.isConnected) renderCurrentView();
-  };
+  const notice = container?.querySelector?.('#orderLimitNotice');
+  if (!notice) return;
+  if (state.hasScrolledOrderList || (typeof window !== 'undefined' && Number(window.scrollY || 0) > 16)) {
+    revealOrderLimitNotice();
+  }
+  if (!table.dataset.boundScrollNotice && typeof table.addEventListener === 'function') {
+    table.dataset.boundScrollNotice = '1';
+    table.addEventListener('scroll', () => {
+      if (table.scrollTop > 8) revealOrderLimitNotice();
+    }, { passive: true });
+  }
 }
 
 function getFilteredCatOrders(catKey) {
@@ -1340,7 +1356,7 @@ function getFilteredCatOrders(catKey) {
       if (!matchName && !matchSuid && !matchId && !matchLink) return false;
     }
     return true;
-  });
+  }).slice(0, MAX_VISIBLE_ORDERS);
 }
 
 function renderCatOrdersTbodyHtml(catKey) {
@@ -3422,13 +3438,13 @@ function bindDashboardEvents() {
 // ============================================================================
 async function renderWeeklySettlementsView(container, zeroBannerHtml, previous = null) {
   try {
-    const params = new URLSearchParams({ paged: '1' });
+    const params = new URLSearchParams({ paged: '1', keep_transactions: String(MAX_VISIBLE_ORDERS) });
     if (state.settlementWeekStart) params.set('week_start', state.settlementWeekStart);
     if (state.settlementWeekOnly) params.set('week_only', '1');
     const r = previous || await apiFetch('/api/settlements?' + params.toString());
     if (state.currentView !== 'weekly_settlements') return;
     const isAdmin = state.user.role === 'admin';
-    const trxList = r.transactions || [];
+    const trxList = (r.transactions || []).slice(0, MAX_VISIBLE_ORDERS);
     const weekLabel = formatWeekRangeLabel(r.weekStart, r.weekEnd);
     const weeks = Array.isArray(r.availableWeeks) && r.availableWeeks.length
       ? r.availableWeeks
@@ -3562,10 +3578,14 @@ async function renderWeeklySettlementsView(container, zeroBannerHtml, previous =
             </tbody>
           </table>
         </div>
+        <div class="order-limit-notice ${state.hasScrolledOrderList ? 'is-visible' : ''}" id="orderLimitNotice" role="note">
+          <span>📌 ${escapeHtml(ORDER_LIMIT_CONTACT_TEXT)}</span>
+        </div>
       </div>
     `;
-    container.lastElementChild.insertAdjacentHTML('beforeend', moreButton(r, 'transactions'));
-    bindMore(container, r, () => renderWeeklySettlementsView(container, zeroBannerHtml, r));
+    if (state.hasScrolledOrderList || (typeof window !== 'undefined' && Number(window.scrollY || 0) > 16)) {
+      revealOrderLimitNotice();
+    }
     document.getElementById('settlementWeekSelect')?.addEventListener('change', (ev) => {
       state.settlementWeekStart = ev.target.value || '';
       renderWeeklySettlementsView(container, zeroBannerHtml);
@@ -3585,7 +3605,10 @@ function renderOrderHistoryHtml() {
     ${state.ordersWarning ? `<p class="tool-warning" role="status">${escapeHtml(state.ordersWarning)}</p>` : ''}
     <div class="glass-panel">
       <div class="panel-title-row">
-        <span class="panel-title-text">📄 Toàn bộ Lịch sử đơn hàng (${state.orderStats?.total_orders ?? state.orders.length}${state.orderStats?.partial ? '+' : ''} đơn)</span>
+        <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+          <span class="panel-title-text">📄 Lịch sử đơn hàng gần nhất</span>
+          <span class="tool-note">(Hiển thị tối đa ${MAX_VISIBLE_ORDERS} đơn gần nhất)</span>
+        </div>
         <input type="text" id="histSearchInput" class="input-box" style="max-width:280px;" placeholder="🔍 Tìm tên khách, mã đơn, SUID..." value="${escapeHtml(state.orderSearch)}" />
       </div>
       <div class="table-wrap">
@@ -3608,6 +3631,9 @@ function renderOrderHistoryHtml() {
           </tbody>
         </table>
       </div>
+      <div class="order-limit-notice ${state.hasScrolledOrderList ? 'is-visible' : ''}" id="orderLimitNotice" role="note">
+        <span>📌 ${escapeHtml(ORDER_LIMIT_CONTACT_TEXT)}</span>
+      </div>
     </div>
   `;
 }
@@ -3621,7 +3647,7 @@ function renderOrderHistoryTbodyHtml() {
       String(o.customer?.suid || '').toLowerCase().includes(q) ||
       String(o.remoteOrderId || o.id).toLowerCase().includes(q)
     );
-  });
+  }).slice(0, MAX_VISIBLE_ORDERS);
   const colSpan = state.user?.role === 'admin' ? 9 : 8;
   if (list.length === 0) {
     return `<tr><td colspan="${colSpan}" style="text-align:center;padding:28px;color:var(--color-fog-veil);">${state.loadingOrders ? '<span class="loading-inline"><span class="loading-dot"></span>Đang đồng bộ lịch sử đơn...</span>' : 'Không có dữ liệu'}</td></tr>`;
@@ -3631,7 +3657,7 @@ function renderOrderHistoryTbodyHtml() {
 
 async function refreshOrderFilter(view, inputId) {
   if (state.currentView !== view) return;
-  state.ordersDepth = 1;
+  state.ordersDepth = 2;
   const search = state.orderSearch;
   const activeFilter = state.orderActiveFilter;
   const progressFilter = state.orderProgressFilter;
@@ -5482,14 +5508,14 @@ function bindGlobalEvents() {
       if (result.user) { state.user = result.user; updateShellAuthUI(); }
       if (state.currentView === 'admin_monitor' && state.user?.role === 'admin' && !isUserTypingOrModalOpen()) {
         await loadAdminMonitor(true);
-      } else if ((ORDER_VIEWS.includes(state.currentView) || state.currentView === 'dashboard' || state.currentView === 'order_history') && !isUserTypingOrModalOpen()) {
+      } else if ((ORDER_VIEWS.includes(state.currentView) || state.currentView === 'order_history' || (state.currentView === 'dashboard' && (state.orderStats?.active_orders || 0) > 0)) && !isUserTypingOrModalOpen()) {
         const changed = await loadOrders(false);
         if (changed && !isUserTypingOrModalOpen()) renderCurrentView();
       }
     } catch {}
   }, 60000);
 
-  // Ultra-light maintenance & update check every 10s for CTVs (zero DB load)
+  // Ultra-light maintenance & update check every 25s for CTVs (zero DB load, saves ~60% ping bandwidth)
   const checkCtvMaintenance = async () => {
     if (!state.token || state.user?.role === 'admin' || document.hidden) return;
     try {
@@ -5515,7 +5541,25 @@ function bindGlobalEvents() {
       }
     } catch {}
   };
-  setInterval(checkCtvMaintenance, 10000);
+  setInterval(checkCtvMaintenance, 25000);
+
+  // Reveal the 20-order contact notice smoothly as soon as user scrolls down on any order/settlement page
+  const isOrderLimitedView = (v) => ORDER_VIEWS.includes(v) || v === 'order_history' || v === 'weekly_settlements';
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const onOrderPageScrollDown = () => {
+      if (!state.user || !isOrderLimitedView(state.currentView)) return;
+      if (Number(window.scrollY || 0) > 16) revealOrderLimitNotice();
+    };
+    window.addEventListener('scroll', onOrderPageScrollDown, { passive: true });
+    window.addEventListener('wheel', (ev) => {
+      if (!state.user || ev.deltaY <= 0) return;
+      if (isOrderLimitedView(state.currentView)) revealOrderLimitNotice();
+    }, { passive: true });
+    window.addEventListener('touchmove', () => {
+      if (!state.user) return;
+      if (isOrderLimitedView(state.currentView)) revealOrderLimitNotice();
+    }, { passive: true });
+  }
 
   // When returning to tab, refresh only if stale (> 1 min for Admin, > 10 min for CTV).
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
