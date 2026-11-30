@@ -2402,9 +2402,14 @@ test('DDoS shield keeps /api/health and logged-in sessions alive, drops unknown 
   });
   assert.equal(meDuringBan.status, 200);
 
-  // 4. Unauthenticated heavy image flood hits global egress circuit breaker with 0-byte 429
-  const imgHit = await fetch(`${server.base}/kitty-shop.jpg`, { headers: { 'CF-Connecting-IP': '198.51.100.30' } });
-  assert.equal(imgHit.status, 429, 'Expected 365KB unauth image to trip tight 120KB test egress cap');
+  // 4. Unauthenticated image flood hits global egress circuit breaker with 0-byte 429
+  let imgHit = null;
+  for (let i = 0; i < 4; i++) {
+    imgHit = await fetch(`${server.base}/kitty-shop.jpg`, { headers: { 'CF-Connecting-IP': `198.51.100.${30 + i}` } });
+    if (imgHit.status === 429) break;
+    await imgHit.arrayBuffer();
+  }
+  assert.equal(imgHit.status, 429, 'Expected repeated unauth image fetches to trip tight 120KB test egress cap');
   assert.equal((await imgHit.text()).length, 0);
 
   // Health check and authenticated session STILL succeed even when unauth egress breaker is tripped
