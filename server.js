@@ -337,7 +337,14 @@ app.use('/api', (req, res, next) => {
   if (postgres && apiPath !== '/ping') {
     if (!storageHealthy) return unavailable();
     if (isWriteMutation) {
-      postgres.ready().then(ready => ready && storageHealthy ? next() : unavailable(), unavailable);
+      postgres.ready().then(ready => {
+        if (!ready) {
+          storageHealthy = false;
+          console.error('PostgreSQL writer lock was taken by another instance; marking storage unhealthy for restart.');
+          return unavailable();
+        }
+        return storageHealthy ? next() : unavailable();
+      }, unavailable);
       return;
     }
     if (postgres.hasPending?.()) {
