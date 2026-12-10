@@ -98,6 +98,7 @@ const VIEW_TITLES = {
   guestbook: 'Đơn bài viết lưu bút',
   buff_tim: 'Đơn Buff Tim',
   buff_luot_xem: 'Đơn tăng lượt xem hồ sơ',
+  buff_fan: 'Đơn tăng fan',
   buff_sao: 'Đơn Buff Sao',
   weather_buff: 'Đơn Buff Thời Tiết',
   fruit_coin: 'Đơn trái cây',
@@ -120,6 +121,7 @@ const ORDER_VIEWS = [
   'guestbook',
   'buff_tim',
   'buff_luot_xem',
+  'buff_fan',
   'buff_sao',
   'weather_buff',
   'fruit_coin',
@@ -128,6 +130,7 @@ const ORDER_VIEWS = [
 const STANDARD_PACKAGE_UNITS = {
   buff_tim: 'Tim',
   buff_luot_xem: 'lượt xem',
+  buff_fan: 'Fan',
   buff_sao: 'Sao',
   guestbook: 'Bài viết',
   weather_buff: 'Lần',
@@ -617,6 +620,7 @@ function applyCatalogSideEffects(r) {
   updateDot('dot_guestbook', st.guestbook);
   updateDot('dot_buff_tim', st.buff_tim);
   updateDot('dot_buff_luot_xem', st.buff_luot_xem);
+  updateDot('dot_buff_fan', st.buff_fan);
   updateDot('dot_buff_sao', st.buff_sao);
   updateDot('dot_weather_buff', st.weather_buff);
   const fruitCoinOn = Boolean(st.fruit_coin);
@@ -702,6 +706,7 @@ async function loadCatalog(forceRefresh = false, scope = '', timeoutMs = 6500, o
       fb: (merged.catalog?.fruit_by_fruit || []).map(f => [f.id, f.unit_price, f.stock_quantity]),
       bt: (merged.catalog?.buff_tim || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
       views: (merged.catalog?.buff_luot_xem || []).map(p => [p.id, p.quantity, p.total_price]),
+      fan: (merged.catalog?.buff_fan || []).map(p => [p.id, p.quantity, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
       bs: (merged.catalog?.buff_sao || []).map(p => [p.id, p.total_price]),
       gb: (merged.catalog?.guestbook || []).map(p => [p.id, p.total_price]),
       wb: (merged.catalog?.weather_buff || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
@@ -952,6 +957,7 @@ function renderOrderCategoryPageHtml(catKey) {
     guestbook: 'guest_book_order',
     buff_tim: 'buff_tim_order',
     buff_luot_xem: 'buff_luot_xem_order',
+    buff_fan: 'buff_fan_order',
     buff_sao: 'buff_sao_order',
     weather_buff: 'weather_buff_order',
     fruit_coin: 'fruit_order',
@@ -996,6 +1002,7 @@ function renderOrderCategoryPageHtml(catKey) {
     guestbook: 'bài viết',
     buff_tim: 'tim',
     buff_luot_xem: 'lượt xem',
+    buff_fan: 'Fan',
     buff_sao: 'sao',
     weather_buff: 'lần',
     fruit_coin: 'trái',
@@ -3350,6 +3357,7 @@ function renderDashboardOverviewHtml() {
     { key: 'guestbook', icon: '📰', name: 'Bài viết', working: st.guestbook },
     { key: 'buff_tim', icon: '🤍', name: 'Buff Tim', working: st.buff_tim },
     { key: 'buff_luot_xem', icon: '👁️', name: 'Tăng lượt xem hồ sơ', working: st.buff_luot_xem },
+    { key: 'buff_fan', icon: '👥', name: 'Tăng Fan', working: st.buff_fan },
     { key: 'buff_sao', icon: '☆', name: 'Buff Sao', working: st.buff_sao },
     { key: 'weather_buff', icon: '☁️', name: 'Buff Thời Tiết', working: st.weather_buff },
     { key: 'fruit_coin', icon: '🍎', name: 'Trái cây & Xu', dualFruit: true, coinWorking: !!st.fruit_coin, fruitWorking: !!st.fruit_by_fruit },
@@ -3704,6 +3712,7 @@ const PRICING_CATEGORIES = [
   { key: 'farm_gift', icon: '🏪', label: '07. Gói Quà nông trại', unitHint: 'đơn', stepFixed: 1000, presetsFixed: [2000, 5000, 10000] },
   { key: 'weather_buff', icon: '☁️', label: '08. Gói Buff Thời Tiết', unitHint: 'đơn', stepFixed: 1000, presetsFixed: [2000, 5000, 10000] },
   { key: 'buff_luot_xem', icon: '👁️', label: '09. Tăng lượt xem hồ sơ', unitHint: 'đơn', stepFixed: 1000, presetsFixed: [2000, 3000, 5000, 10000] },
+  { key: 'buff_fan', icon: '👥', label: '10. Tăng Fan', unitHint: 'đơn', stepFixed: 1000, presetsFixed: [2000, 3000, 5000, 10000] },
 ];
 
 function computePreviewSell(cost, mode, fixedVal, pctVal) {
@@ -3766,6 +3775,7 @@ function getAllAdminFixedPackages(r) {
   pushPkgs(r?.catalog?.fruit_coin, 'fruit_coin', 'Xu Nông Trại', 'Xu');
   pushPkgs(r?.catalog?.buff_tim, 'buff_tim', 'Buff Tim', 'Tim');
   pushPkgs(r?.catalog?.buff_luot_xem, 'buff_luot_xem', 'Tăng lượt xem hồ sơ', 'lượt xem');
+  pushPkgs(r?.catalog?.buff_fan, 'buff_fan', 'Tăng Fan', 'Fan');
   pushPkgs(r?.catalog?.buff_sao, 'buff_sao', 'Buff Sao', 'Sao');
   pushPkgs(r?.catalog?.guestbook, 'guestbook', 'Bài Viết', 'Bài viết');
   pushPkgs(r?.catalog?.weather_buff, 'weather_buff', 'Buff Thời Tiết', 'Lần');
@@ -4018,6 +4028,7 @@ function renderAdminPricingPageHtml() {
             ['fruit_coin', '🪙 Xu Nông Trại'],
             ['buff_tim', '🤍 Buff Tim'],
             ['buff_luot_xem', '👁️ Tăng lượt xem hồ sơ'],
+            ['buff_fan', '👥 Tăng Fan'],
             ['buff_sao', '☆ Buff Sao'],
             ['guestbook', '📰 Bài Viết'],
             ['weather_buff', '☁️ Buff Thời Tiết'],

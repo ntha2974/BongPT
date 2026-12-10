@@ -594,6 +594,7 @@ const DEFAULT_DB = {
       fruit_by_fruit: 0, // Phí cộng thêm tùy chọn mỗi đơn Trái cây lẻ (+VNĐ/đơn)
       buff_tim: 5000,
       buff_luot_xem: 5000,
+      buff_fan: 5000,
       buff_sao: 5000,
       guestbook: 5000,
       farm_gift: 5000,
@@ -606,6 +607,7 @@ const DEFAULT_DB = {
       fruit_by_fruit: 'fixed',
       buff_tim: 'fixed',
       buff_luot_xem: 'fixed',
+      buff_fan: 'fixed',
       buff_sao: 'fixed',
       guestbook: 'fixed',
       farm_gift: 'fixed',
@@ -618,6 +620,7 @@ const DEFAULT_DB = {
       fruit_by_fruit: 0,
       buff_tim: 0,
       buff_luot_xem: 0,
+      buff_fan: 0,
       buff_sao: 0,
       guestbook: 0,
       farm_gift: 0,
@@ -1294,6 +1297,15 @@ const CATEGORY_METADATA = {
     apiOrderPath: '/api/buff-luot-xem-orders',
     settingKey: 'is_send_buffluotxemorder',
     rateKey: 'buff_luot_xem_order',
+  },
+  buff_fan: {
+    key: 'buff_fan',
+    name: 'Đơn tăng fan',
+    menuLabel: 'Tăng Fan',
+    unit: 'Fan',
+    apiOrderPath: '/api/buff-fan-orders',
+    settingKey: 'is_send_bufffanorder',
+    rateKey: 'buff_fan_order',
   },
   buff_sao: {
     key: 'buff_sao',
@@ -2327,7 +2339,7 @@ let catalogCache = {
 const catalogResponseCache = new Map();
 
 const SETTINGS_KEYS_PATH =
-  '/api/settings?keys=is_send_task,is_send_fruitorder,is_send_fruitorder_coin,is_send_fruitorder_fruit,is_send_farmgiftorder,is_send_mailgiftorder,is_send_guestbookorder,is_send_bufftimorder,is_send_buffluotxemorder,is_send_buffsaoorder,is_send_weatherbufforder,min_coin_per_fruit,max_coin_for_fruit_order,max_fruits_per_customer_per_day,is_buff_sao_custom_quantity,is_buff_tim_custom_quantity';
+  '/api/settings?keys=is_send_task,is_send_fruitorder,is_send_fruitorder_coin,is_send_fruitorder_fruit,is_send_farmgiftorder,is_send_mailgiftorder,is_send_guestbookorder,is_send_bufftimorder,is_send_buffluotxemorder,is_send_bufffanorder,is_send_buffsaoorder,is_send_weatherbufforder,min_coin_per_fruit,max_coin_for_fruit_order,max_fruits_per_customer_per_day,is_buff_sao_custom_quantity,is_buff_tim_custom_quantity';
 
 function resolveSettingFlag(hnSettings, key, fallbackKey = null) {
   if (hnSettings && Object.prototype.hasOwnProperty.call(hnSettings, key) && hnSettings[key] !== undefined) {
@@ -2352,6 +2364,7 @@ function computeSystemStatus(hnSettings) {
     guestbook: isSendTask && enabled(hnSettings?.is_send_guestbookorder),
     buff_tim: isSendTask && enabled(hnSettings?.is_send_bufftimorder),
     buff_luot_xem: isSendTask && enabled(hnSettings?.is_send_buffluotxemorder),
+    buff_fan: isSendTask && enabled(hnSettings?.is_send_bufffanorder),
     buff_sao: isSendTask && enabled(hnSettings?.is_send_buffsaoorder),
     weather_buff: isSendTask && weatherAllowed,
     fruit_coin: fruitCoinActive,
@@ -2368,6 +2381,7 @@ const VALID_CATALOG_SCOPES = new Set([
   'admin_summary',
   'buff_tim',
   'buff_luot_xem',
+  'buff_fan',
   'buff_sao',
   'guestbook',
   'farm_gift',
@@ -2387,6 +2401,7 @@ function ensureRawCatalogShell() {
       fruitStockMeta: {},
       buffTimPackages: [],
       buffLuotXemPackages: [],
+      buffFanPackages: [],
       buffSaoPackages: [],
       guestbookPackages: [],
       farmGifts: [],
@@ -2439,6 +2454,9 @@ async function fetchScopedCatalogFromHoanNguyen(scope, { force = true, maxAgeMs 
     if (scope === 'buff_luot_xem') {
       reqs.buffLuotXem = hnApiCall('/api/buff-luot-xem-price-packages?active=1', 'GET', null, true, timeoutMs).catch(error => ({ upstreamError: error }));
     }
+    if (scope === 'buff_fan') {
+      reqs.buffFan = hnApiCall('/api/buff-fan-price-packages?active=1', 'GET', null, true, timeoutMs).catch(error => ({ upstreamError: error }));
+    }
     if (scope === 'buff_sao') {
       reqs.buffSao = hnApiCall('/api/buff-sao-price-packages?active=1', 'GET', null, true, timeoutMs).catch(error => ({ upstreamError: error }));
     }
@@ -2476,6 +2494,7 @@ async function fetchScopedCatalogFromHoanNguyen(scope, { force = true, maxAgeMs 
     }
     if (results.buffTim) raw.buffTimPackages = Array.isArray(results.buffTim.data) ? results.buffTim.data : [];
     if (results.buffLuotXem) raw.buffLuotXemPackages = Array.isArray(results.buffLuotXem.data) ? results.buffLuotXem.data : [];
+    if (results.buffFan) raw.buffFanPackages = Array.isArray(results.buffFan.data) ? results.buffFan.data : [];
     if (results.buffSao) raw.buffSaoPackages = Array.isArray(results.buffSao.data) ? results.buffSao.data : [];
     if (results.guestbook) raw.guestbookPackages = Array.isArray(results.guestbook.data) ? results.guestbook.data : [];
     if (results.farmGifts) raw.farmGifts = Array.isArray(results.farmGifts.data) ? results.farmGifts.data : [];
@@ -2536,6 +2555,7 @@ async function buildRawCatalogFromHoanNguyen(force = false, opts = {}) {
     fruitStockRes,
     buffTimRes,
     buffLuotXemRes,
+    buffFanRes,
     buffSaoRes,
     guestbookRes,
     farmGiftsRes,
@@ -2551,6 +2571,7 @@ async function buildRawCatalogFromHoanNguyen(force = false, opts = {}) {
     hnApiCall('/api/fruit-stock', 'GET', null, true, timeoutMs).catch(() => ({ data: [], meta: {} })),
     hnApiCall('/api/buff-tim-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
     hnApiCall('/api/buff-luot-xem-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
+    hnApiCall('/api/buff-fan-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
     hnApiCall('/api/buff-sao-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
     hnApiCall('/api/guestbook-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
     // IMPORTANT: Only fetch active=1 gifts for seller order creation, matching HoanNguyen exactly!
@@ -2578,6 +2599,7 @@ async function buildRawCatalogFromHoanNguyen(force = false, opts = {}) {
     fruitStockMeta: fruitStockRes?.meta || {},
     buffTimPackages: Array.isArray(buffTimRes?.data) ? buffTimRes.data : [],
     buffLuotXemPackages: Array.isArray(buffLuotXemRes?.data) ? buffLuotXemRes.data : [],
+    buffFanPackages: Array.isArray(buffFanRes?.data) ? buffFanRes.data : [],
     buffSaoPackages: Array.isArray(buffSaoRes?.data) ? buffSaoRes.data : [],
     guestbookPackages: Array.isArray(guestbookRes?.data) ? guestbookRes.data : [],
     farmGifts: Array.isArray(farmGiftsRes?.data) ? farmGiftsRes.data : [],
@@ -2593,6 +2615,7 @@ async function buildRawCatalogFromHoanNguyen(force = false, opts = {}) {
   const ts = Date.now();
   catalogCache = { timestamp: ts, hasWeeklyLimit: includeAdminWeeklyLimit || Boolean(catalogCache.hasWeeklyLimit), raw };
   for (const s of VALID_CATALOG_SCOPES) catalogScopeTimestamps.set(s, ts);
+  catalogResponseCache.clear();
   return raw;
 }
 
@@ -2846,6 +2869,12 @@ app.get('/api/catalog', requireAuth, async (req, res) => {
     if (want('buff_luot_xem')) {
       catalog.buff_luot_xem = raw.buffLuotXemPackages.map(pkg => buildPublicPackage(pkg, 'buff_luot_xem', isAdmin, 0, productPrices));
     }
+    if (want('buff_fan')) {
+      catalog.buff_fan = raw.buffFanPackages
+        .filter(pkg => enabled(pkg.is_active))
+        .sort((a, b) => Number(a.quantity || 0) - Number(b.quantity || 0))
+        .map(pkg => buildPublicPackage(pkg, 'buff_fan', isAdmin, 0, productPrices));
+    }
     if (want('buff_sao')) {
       catalog.buff_sao = raw.buffSaoPackages.map((pkg) => buildPublicPackage(pkg, 'buff_sao', isAdmin, 0, productPrices));
     }
@@ -2939,7 +2968,7 @@ app.get('/api/catalog', requireAuth, async (req, res) => {
       if (isAdmin && req.query.pricingTab === 'packages') {
         const packages = [];
         const counts = {};
-        for (const key of ['fruit_coin', 'buff_tim', 'buff_luot_xem', 'buff_sao', 'guestbook', 'weather_buff', 'farm_gift', 'mail_gift']) {
+        for (const key of ['fruit_coin', 'buff_tim', 'buff_luot_xem', 'buff_fan', 'buff_sao', 'guestbook', 'weather_buff', 'farm_gift', 'mail_gift']) {
           const rows = catalog[key] || [];
           const grouped = key === 'farm_gift' || key === 'mail_gift';
           let count = 0;
@@ -3592,7 +3621,7 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
     let sellPrice = 0;
     let orderSummary = '';
     let selectedWeatherPkg = null;
-    let profileViewQuantity;
+    let selectedPackageQuantity;
 
     if (category === 'fruit_coin') {
       apiPath = '/api/fruit-coin-orders';
@@ -3697,8 +3726,27 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
       const quote = buildPublicPackage(pkg, category, true, 0, user.productPrices);
       costPrice = quote._admin.cost_effective;
       sellPrice = quote.total_price;
-      profileViewQuantity = quote.quantity;
-      orderSummary = `Gói ${profileViewQuantity.toLocaleString('vi-VN')} lượt xem hồ sơ`;
+      selectedPackageQuantity = quote.quantity;
+      orderSummary = `Gói ${selectedPackageQuantity.toLocaleString('vi-VN')} lượt xem hồ sơ`;
+      hnPayload = {
+        customer_id: Number(customer_id),
+        game_profile_id: game_profile_id ? Number(game_profile_id) : undefined,
+        price_package_id: quote.id,
+        is_active: true,
+        confirm_duplicate_customer: !!confirm_duplicate_customer,
+      };
+    } else if (category === 'buff_fan') {
+      apiPath = CATEGORY_METADATA[category].apiOrderPath;
+      const pkg = rawCatalog.buffFanPackages.find(p => Number(p.id) === Number(price_package_id));
+      if (!pkg || !enabled(pkg.is_active) || !validMoney(Number(pkg.total_price), false) ||
+        !Number.isSafeInteger(Number(pkg.quantity)) || Number(pkg.quantity) <= 0) {
+        return res.status(400).json({ success: false, message: 'Gói Tăng Fan không hợp lệ.' });
+      }
+      const quote = buildPublicPackage(pkg, category, true, 0, user.productPrices);
+      costPrice = quote._admin.cost_effective;
+      sellPrice = quote.total_price;
+      selectedPackageQuantity = quote.quantity;
+      orderSummary = `Gói ${selectedPackageQuantity.toLocaleString('vi-VN')} Fan`;
       hnPayload = {
         customer_id: Number(customer_id),
         game_profile_id: game_profile_id ? Number(game_profile_id) : undefined,
@@ -3930,7 +3978,7 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
       },
       status: createdRemoteOrder.status || 'pending',
       isActive: createdRemoteOrder.is_active ?? (isWeatherBuff ? false : true),
-      totalCnt: createdRemoteOrder.total_cnt ?? createdRemoteOrder.package_quantity ?? hnPayload.total_cnt ?? profileViewQuantity ?? (selectedWeatherPkg?.quantity || 0),
+      totalCnt: createdRemoteOrder.total_cnt ?? createdRemoteOrder.package_quantity ?? hnPayload.total_cnt ?? selectedPackageQuantity ?? (selectedWeatherPkg?.quantity || 0),
       sendingCnt: createdRemoteOrder.sending_cnt ?? 0,
       completedCnt: createdRemoteOrder.completed_cnt ?? 0,
       failedCnt: createdRemoteOrder.failed_cnt ?? 0,
@@ -3999,6 +4047,8 @@ const orderPaths = [
   '/api/weather-buff-orders?page=1&per_page=10&status_group=completed',
   '/api/buff-luot-xem-orders?page=1&per_page=20&status_group=active&include_summary=1',
   '/api/buff-luot-xem-orders?page=1&per_page=10&status_group=completed',
+  '/api/buff-fan-orders?page=1&per_page=20&status_group=active&include_summary=1',
+  '/api/buff-fan-orders?page=1&per_page=10&status_group=completed',
 ];
 
 const ORDER_FRESH_MS = 25000;
@@ -4034,8 +4084,8 @@ async function fetchRemoteOrderPages(cache) {
   return cache.result;
 }
 
-const orderCategories = ['fruit_all', 'fruit_all', 'buff_tim', 'buff_tim', 'buff_sao', 'buff_sao', 'guestbook', 'farm_gift', 'mail_gift', 'weather_buff', 'weather_buff', 'buff_luot_xem', 'buff_luot_xem'];
-const orderPathGroups = ['active', 'completed', 'active', 'completed', 'active', 'completed', 'both', 'both', 'both', 'active', 'completed', 'active', 'completed'];
+const orderCategories = ['fruit_all', 'fruit_all', 'buff_tim', 'buff_tim', 'buff_sao', 'buff_sao', 'guestbook', 'farm_gift', 'mail_gift', 'weather_buff', 'weather_buff', 'buff_luot_xem', 'buff_luot_xem', 'buff_fan', 'buff_fan'];
+const orderPathGroups = ['active', 'completed', 'active', 'completed', 'active', 'completed', 'both', 'both', 'both', 'active', 'completed', 'active', 'completed', 'active', 'completed'];
 
 // Keep only source pages actually requested (hard-capped at 20 items / depth 2).
 // For CTV, skip upstream calls for categories where all owned localOrders are already settled.
@@ -4176,6 +4226,8 @@ app.get('/api/orders', requireAuth, async (req, res) => {
       weatherCompRes,
       viewsActiveRes,
       viewsCompRes,
+      fanActiveRes,
+      fanCompRes,
     ] = remote.pages;
 
     const remoteMap = new Map();
@@ -4201,6 +4253,8 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     collectRemote(weatherCompRes, 'weather_buff');
     collectRemote(viewsActiveRes, 'buff_luot_xem');
     collectRemote(viewsCompRes, 'buff_luot_xem');
+    collectRemote(fanActiveRes, 'buff_fan');
+    collectRemote(fanCompRes, 'buff_fan');
 
     const matchedRemoteKeys = new Set();
     let newlyCompletedCount = 0;
@@ -4305,6 +4359,8 @@ app.get('/api/orders', requireAuth, async (req, res) => {
           summary = `Buff ${Number(rem.total_cnt || 0).toLocaleString('vi-VN')} Sao`;
         } else if (cat === 'buff_luot_xem') {
           summary = `Gói ${Number(rem.total_cnt || 0).toLocaleString('vi-VN')} lượt xem hồ sơ`;
+        } else if (cat === 'buff_fan') {
+          summary = `Gói ${Number(rem.total_cnt || 0).toLocaleString('vi-VN')} Fan`;
         } else if (cat === 'guestbook') {
           summary = `Bài viết: "${String(rem.guest_book_message || '').slice(0, 28)}"`;
         } else if (cat === 'weather_buff') {
@@ -4436,6 +4492,7 @@ app.get('/api/orders', requireAuth, async (req, res) => {
           buff_tim: timActiveRes?.summary || timActiveRes?.data?.summary || null,
           buff_sao: saoActiveRes?.summary || saoActiveRes?.data?.summary || null,
           buff_luot_xem: viewsActiveRes?.summary || viewsActiveRes?.data?.summary || null,
+          buff_fan: fanActiveRes?.summary || fanActiveRes?.data?.summary || null,
           weather_buff: weatherRes?.summary || weatherRes?.data?.summary || null,
         }
         : undefined,
@@ -5693,7 +5750,7 @@ app.put(['/api/admin/settings', '/api/admin/ctv/:id/pricing'], requireAdmin, asy
     const upstreamEmail = sourceEmail !== undefined ? sourceEmail : hoanNguyenEmail;
     const upstreamPassword = sourcePassword !== undefined ? sourcePassword : hoanNguyenPassword;
 
-    const catKeyPattern = /^(fruit_coin|fruit_by_fruit|buff_tim|buff_luot_xem|buff_sao|guestbook|farm_gift|mail_gift|weather_buff)$/;
+    const catKeyPattern = /^(fruit_coin|fruit_by_fruit|buff_tim|buff_luot_xem|buff_fan|buff_sao|guestbook|farm_gift|mail_gift|weather_buff)$/;
     for (const value of [defaultMarkup, defaultFruitUnitMarkup]) {
       if (value !== undefined && !validMoney(value)) throw new Error('Mức cộng giá phải là số nguyên không âm và hữu hạn.');
     }
@@ -5724,7 +5781,7 @@ app.put(['/api/admin/settings', '/api/admin/ctv/:id/pricing'], requireAdmin, asy
     }
     for (const [label, values, keyPattern] of [
       ['categoryMarkups', categoryMarkups, catKeyPattern],
-      ['packagePriceOverrides', packagePriceOverrides, /^(fruit_coin|buff_tim|buff_luot_xem|buff_sao|guestbook|farm_gift|mail_gift|weather_buff):[1-9]\d*$/],
+      ['packagePriceOverrides', packagePriceOverrides, /^(fruit_coin|buff_tim|buff_luot_xem|buff_fan|buff_sao|guestbook|farm_gift|mail_gift|weather_buff):[1-9]\d*$/],
       ['fruitUnitPrices', fruitUnitPrices, /^[1-9]\d*$/],
       ['fruitMutationPrices', fruitMutationPrices, /^[1-9]\d*:(?:[1-9]|1\d)$/],
     ]) {
