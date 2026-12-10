@@ -415,7 +415,7 @@ function ensureProtectedAssets() {
     staticCache.set('assets/ebongiu.bundle.js', jsPacked);
     staticCache.set('assets/ebongiu.bundle.css', cssPacked);
 
-    for (const [imgFile, mime] of [['kitty-shop.jpg', 'image/jpeg'], ['logo.jpg', 'image/jpeg']]) {
+    for (const [imgFile, mime] of [['kitty-shop.jpg', 'image/jpeg']]) {
       const imgPath = path.join(PUBLIC_DIR, imgFile);
       if (fs.existsSync(imgPath)) {
         staticCache.set(imgFile, packStaticBuffer(fs.readFileSync(imgPath), mime, { compress: false }));
@@ -496,7 +496,7 @@ app.use((req, res, next) => {
     if (serveCachedStatic(req, res, 'index.html')) return;
   }
   if (cleanPath === 'assets/ebongiu.bundle.js' || cleanPath === 'assets/ebongiu.bundle.css' ||
-    cleanPath === 'kitty-shop.jpg' || cleanPath === 'logo.jpg') {
+    cleanPath === 'kitty-shop.jpg') {
     if (serveCachedStatic(req, res, cleanPath)) return;
   }
   if ((HAS_ESBUILD && BLOCKED_RAW_PATHS.has(cleanPath)) || BLOCKED_EXTENSIONS.test(cleanPath)) {
@@ -1792,15 +1792,24 @@ function recordWsClientCount(count) {
 function checkGameClientsByWebSocket(timeoutMs = 4000) {
   return new Promise((resolve, reject) => {
     const wsUrl = 'wss://hoannguyenplaytogether.com/api/ws/connect?platform=web&view=seller-fruit-coin-orders';
-    const ws = new WebSocket(wsUrl);
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      reject(new Error('Không thể kết nối máy chủ client game từ nguồn.'));
+      return;
+    }
     let settled = false;
     let sawConnected = false;
     let clientCount = null;
+    let connectedDelayTimer = null;
 
     const finish = (ok, errMsg) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (connectedDelayTimer) clearTimeout(connectedDelayTimer);
+      ws.onmessage = ws.onerror = ws.onclose = ws.onopen = null;
       try { ws.close(); } catch { }
       if (ok) {
         if (clientCount !== null) recordWsClientCount(clientCount);
@@ -1836,9 +1845,9 @@ function checkGameClientsByWebSocket(timeoutMs = 4000) {
         } else if (msg.type === 'connected') {
           sawConnected = true;
           if (clientCount !== null) finish(true);
-          else {
+          else if (!connectedDelayTimer) {
             // Wait briefly for available_clients right after connected
-            setTimeout(() => { if (!settled) finish(true); }, 450);
+            connectedDelayTimer = setTimeout(() => { if (!settled) finish(true); }, 450);
           }
         } else if (msg.type === 'error') {
           finish(false, msg.message || 'Nguồn báo lỗi khi lấy trạng thái client.');
@@ -1874,24 +1883,33 @@ async function withWsSlot(userId, fn) {
   }
 }
 
-function searchInGameByWebSocket(nickname, timeoutMs = 6000) {
-  return new Promise(async (resolve, reject) => {
-    try {
-      await loginToHoanNguyen(false, 4000);
-      if (!db.settings.hoanNguyen.user?.id) await loginToHoanNguyen(true, 4000);
-    } catch (error) { reject(error); return; }
-    const userId = db.settings.hoanNguyen.user?.id;
-    if (!userId) { reject(new Error('Nguồn chưa xác nhận tài khoản tìm kiếm. Liên hệ admin.')); return; }
+async function searchInGameByWebSocket(nickname, timeoutMs = 6000) {
+  await loginToHoanNguyen(false, 4000);
+  if (!db.settings.hoanNguyen.user?.id) await loginToHoanNguyen(true, 4000);
+  const userId = db.settings.hoanNguyen.user?.id;
+  if (!userId) throw new Error('Nguồn chưa xác nhận tài khoản tìm kiếm. Liên hệ admin.');
+
+  return new Promise((resolve, reject) => {
     const wsUrl = 'wss://hoannguyenplaytogether.com/api/ws/connect?platform=web&view=seller-fruit-coin-orders';
-    const ws = new WebSocket(wsUrl);
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      reject(new Error('Không thể kết nối máy chủ tìm kiếm game'));
+      return;
+    }
     let settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      try { ws.close(); } catch { }
+      fn(val);
+    };
 
     const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        try { ws.close(); } catch { }
-        reject(new Error('Tìm kiếm nhân vật quá thời gian chờ, vui lòng thử lại.'));
-      }
+      done(reject, new Error('Tìm kiếm nhân vật quá thời gian chờ, vui lòng thử lại.'));
     }, timeoutMs);
 
     ws.onopen = () => {
@@ -1907,54 +1925,40 @@ function searchInGameByWebSocket(nickname, timeoutMs = 6000) {
         const msg = JSON.parse(ev.data);
         if (msg.available_clients !== undefined) recordWsClientCount(msg.available_clients);
         if (msg.type === 'profile_search_result') {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            try { ws.close(); } catch { }
-            resolve(Array.isArray(msg.profiles) ? msg.profiles : []);
-          }
+          done(resolve, Array.isArray(msg.profiles) ? msg.profiles : []);
         } else if (msg.type === 'error') {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            try { ws.close(); } catch { }
-            reject(new Error(msg.message || 'Lỗi khi tìm kiếm nhân vật trong game'));
-          }
+          done(reject, new Error(msg.message || 'Lỗi khi tìm kiếm nhân vật trong game'));
         }
       } catch { }
     };
 
-    ws.onerror = () => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        try { ws.close(); } catch { }
-        reject(new Error('Không thể kết nối máy chủ tìm kiếm game'));
-      }
-    };
-
-    ws.onclose = () => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(new Error('Kết nối máy chủ tìm kiếm game bị gián đoạn'));
-      }
-    };
+    ws.onerror = () => done(reject, new Error('Không thể kết nối máy chủ tìm kiếm game'));
+    ws.onclose = () => done(reject, new Error('Kết nối máy chủ tìm kiếm game bị gián đoạn'));
   });
 }
 
 function requestProfileDetailByWebSocket(suid, timeoutMs = 3500) {
   return new Promise((resolve, reject) => {
     const wsUrl = 'wss://hoannguyenplaytogether.com/api/ws/connect?platform=web&view=seller-fruit-coin-orders';
-    const ws = new WebSocket(wsUrl);
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      reject(new Error('Lỗi kết nối khi lấy chi tiết hồ sơ'));
+      return;
+    }
     let settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      try { ws.close(); } catch { }
+      fn(val);
+    };
 
     const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        try { ws.close(); } catch { }
-        reject(new Error('Không nhận được chi tiết hồ sơ từ máy chủ game'));
-      }
+      done(reject, new Error('Không nhận được chi tiết hồ sơ từ máy chủ game'));
     }, timeoutMs);
 
     ws.onopen = () => {
@@ -1969,39 +1973,15 @@ function requestProfileDetailByWebSocket(suid, timeoutMs = 3500) {
         const msg = JSON.parse(ev.data);
         if (msg.available_clients !== undefined) recordWsClientCount(msg.available_clients);
         if (msg.type === 'request_profile_result' && msg.profile) {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            try { ws.close(); } catch { }
-            resolve(msg.profile);
-          }
+          done(resolve, msg.profile);
         } else if (msg.type === 'error' && (!msg.request_context || msg.request_context === 'request_profile')) {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            try { ws.close(); } catch { }
-            reject(new Error(msg.message || 'Không thể lấy thông tin chi tiết nhân vật'));
-          }
+          done(reject, new Error(msg.message || 'Không thể lấy thông tin chi tiết nhân vật'));
         }
       } catch { }
     };
 
-    ws.onerror = () => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        try { ws.close(); } catch { }
-        reject(new Error('Lỗi kết nối khi lấy chi tiết hồ sơ'));
-      }
-    };
-
-    ws.onclose = () => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(new Error('Kết nối hồ sơ game bị gián đoạn'));
-      }
-    };
+    ws.onerror = () => done(reject, new Error('Lỗi kết nối khi lấy chi tiết hồ sơ'));
+    ws.onclose = () => done(reject, new Error('Kết nối hồ sơ game bị gián đoạn'));
   });
 }
 
@@ -3000,7 +2980,9 @@ app.get('/api/catalog', requireAuth, async (req, res) => {
       payload.pageInfo = pageInfo;
     }
     const packed = packCatalogCacheEntry(payload);
-    if (catalogResponseCache.size > 24) catalogResponseCache.clear();
+    if (catalogResponseCache.size >= 24) {
+      catalogResponseCache.delete(catalogResponseCache.keys().next().value);
+    }
     catalogResponseCache.set(pageKey, packed);
     return sendPackedCatalog(req, res, packed);
   } catch (err) {
@@ -4817,7 +4799,7 @@ function weatherDeleteAvailableAt(order) {
 
 async function findActiveWeatherOrder(remoteId) {
   let page = 1;
-  while (true) {
+  while (page <= 20) {
     const result = await hnApiCall(`/api/weather-buff-orders?status_group=active&per_page=100&page=${page}`);
     const rows = result?.data?.data;
     if (!Array.isArray(rows)) return null;
@@ -4826,6 +4808,7 @@ async function findActiveWeatherOrder(remoteId) {
     if (Number(result.data.current_page) !== page || !(page < Number(result.data.last_page))) return null;
     page++;
   }
+  return null;
 }
 
 function emptyWeatherAtSource(order) {
@@ -6117,11 +6100,16 @@ app.use((req, res) => {
   res.status(404).end();
 });
 
+let retentionTimer = null;
 const httpServer = app.listen(PORT, HOST, async () => {
   ensureProtectedAssets();
+  // Release idle esbuild child service process after startup bundle is cached (~23-59MB RAM saved)
+  if (HAS_ESBUILD && typeof esbuild.stop === 'function') {
+    Promise.resolve(esbuild.stop()).catch(() => { });
+  }
   console.log(`ebongiu Server running at http://localhost:${PORT} (storage: ${postgres ? 'postgresql' : 'json'})`);
   if (typeof setInterval === 'function') {
-    const retentionTimer = setInterval(() => {
+    retentionTimer = setInterval(() => {
       if (!storageHealthy) return;
       const pruned = pruneExpiredData();
       if (pruned.changed) {
@@ -6151,8 +6139,20 @@ let shuttingDown = false;
 async function gracefulShutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (retentionTimer) {
+    clearInterval(retentionTimer);
+    retentionTimer = null;
+  }
   try {
-    if (httpServer && typeof httpServer.close === 'function') httpServer.close();
+    if (httpServer && typeof httpServer.close === 'function') {
+      httpServer.closeIdleConnections?.();
+      await Promise.race([
+        new Promise((resolve) => {
+          try { httpServer.close(() => resolve()); } catch { resolve(); }
+        }),
+        new Promise((resolve) => setTimeout(resolve, 5000).unref?.()),
+      ]);
+    }
     if (postgres) {
       await postgres.flush().catch(() => { });
       await postgres.close().catch(() => { });

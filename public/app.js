@@ -5558,16 +5558,16 @@ function bindGlobalEvents() {
   const isOrderLimitedView = (v) => ORDER_VIEWS.includes(v) || v === 'order_history' || v === 'weekly_settlements';
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     const onOrderPageScrollDown = () => {
-      if (!state.user || !isOrderLimitedView(state.currentView)) return;
+      if (state.hasScrolledOrderList || !state.user || !isOrderLimitedView(state.currentView)) return;
       if (Number(window.scrollY || 0) > 16) revealOrderLimitNotice();
     };
     window.addEventListener('scroll', onOrderPageScrollDown, { passive: true });
     window.addEventListener('wheel', (ev) => {
-      if (!state.user || ev.deltaY <= 0) return;
+      if (state.hasScrolledOrderList || !state.user || ev.deltaY <= 0) return;
       if (isOrderLimitedView(state.currentView)) revealOrderLimitNotice();
     }, { passive: true });
     window.addEventListener('touchmove', () => {
-      if (!state.user) return;
+      if (state.hasScrolledOrderList || !state.user) return;
       if (isOrderLimitedView(state.currentView)) revealOrderLimitNotice();
     }, { passive: true });
   }

@@ -93,17 +93,30 @@ function isLocalHost(hostname) {
   return host === 'localhost' || host === '127.0.0.1' || host === '::1';
 }
 
+const TRANSIENT_PG_CODES = new Set([
+  'ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ECONNREFUSED',
+  'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH',
+  '57P01', '57P02', '57P03', '57014', '53300',
+  '08000', '08001', '08003', '08004', '08006', '08007',
+]);
+const TRANSIENT_PG_MSG_RE = /Connection terminated|Connection ended unexpectedly|Client has encountered a connection error|server closed the connection unexpectedly|terminating connection|timeout expired|connection timeout|socket hang up|Endpoint is temporarily unavailable|Cannot connect to compute|Control plane request failed|compute is starting|the database system is starting up|unexpected EOF|SSL SYSCALL error|read ECONNRESET/i;
+
 function isTransientPgError(error) {
   if (!error) return false;
-  const code = String(error.code || error.cause?.code || '');
-  const msg = String(error.message || '');
-  if (['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', '57P01', '57P02', '57P03', '08000', '08001', '08003', '08004', '08006'].includes(code)) {
+  if (Array.isArray(error.errors) && error.errors.some(isTransientPgError)) {
     return true;
   }
-  return /Connection terminated|Client has encountered a connection error|timeout expired|socket hang up|Endpoint is temporarily unavailable|the database system is starting up|unexpected EOF/i.test(msg);
+  const code = String(error.code || error.cause?.code || '');
+  if (code && TRANSIENT_PG_CODES.has(code)) {
+    return true;
+  }
+  const msg = String(error.message || error.cause?.message || '');
+  return TRANSIENT_PG_MSG_RE.test(msg);
 }
 
-async function withTransientRetry(fn, maxAttempts = 4) {
+const TRANSIENT_RETRY_DELAYS_MS = [400, 800, 1500, 2500];
+
+async function withTransientRetry(fn, maxAttempts = 5) {
   let lastError;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -111,7 +124,8 @@ async function withTransientRetry(fn, maxAttempts = 4) {
     } catch (error) {
       lastError = error;
       if (attempt >= maxAttempts || !isTransientPgError(error)) throw error;
-      await new Promise(resolve => setTimeout(resolve, attempt * 400));
+      const delay = TRANSIENT_RETRY_DELAYS_MS[attempt - 1] ?? 2500;
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
   }
   throw lastError;
@@ -145,7 +159,7 @@ export async function openPostgres(connectionString, seed, { importOnly = false 
 
   poolConfig.connectionString = url.href;
   const pool = new pg.Pool(poolConfig);
-  pool.on('error', () => console.error('Kết nối PostgreSQL nhàn rỗi bị ngắt (sẽ tự kết nối lại khi cần).'));
+  pool.on('error', (err) => console.error('Kết nối PostgreSQL nhàn rỗi bị ngắt (sẽ tự kết nối lại khi cần):', err?.code || err?.message || 'unknown'));
 
   const owner = randomUUID();
   let previous;
@@ -154,20 +168,19 @@ export async function openPostgres(connectionString, seed, { importOnly = false 
   let activeWrites = 0;
 
   async function commit(current) {
-    const changed = {};
-    let changedCount = 0;
+    const changedParts = [];
     for (const [key, value] of current) {
       if (previous.get(key) !== value) {
-        changed[key] = JSON.parse(value);
-        changedCount += 1;
+        changedParts.push(`${JSON.stringify(key)}:${value}`);
       }
     }
     const removed = [...previous.keys()].filter(key => !current.has(key));
+    const changedJson = changedParts.length > 0 ? `{${changedParts.join(',')}}` : '{}';
 
     // All changes, including a wallet hold and its intent, commit together.
     // A replaced Render instance cannot overwrite its successor's records.
     const result = await withTransientRetry(() => {
-      if (changedCount === 0 && removed.length === 0) {
+      if (changedParts.length === 0 && removed.length === 0) {
         return pool.query('SELECT id FROM ebongiu_writer WHERE id = 1 AND owner = $1', [owner]);
       }
       return pool.query(`
@@ -180,7 +193,7 @@ export async function openPostgres(connectionString, seed, { importOnly = false 
         ), removed AS (
           DELETE FROM ebongiu_records USING writer WHERE key = ANY($3::text[])
         )
-        SELECT id FROM writer`, [owner, JSON.stringify(changed), removed]);
+        SELECT id FROM writer`, [owner, changedJson, removed]);
     });
     if (!result.rowCount) throw new Error('Một tiến trình mới đã tiếp quản PostgreSQL.');
     previous = current;
@@ -239,8 +252,8 @@ export async function openPostgres(connectionString, seed, { importOnly = false 
     const state = existing.rowCount ? decode(records.rows) : seed();
     previous = encode(state);
     if (!existing.rowCount) {
-      const entries = Object.fromEntries([...previous].map(([k, v]) => [k, JSON.parse(v)]));
-      await client.query('INSERT INTO ebongiu_records SELECT key, value FROM jsonb_each($1::jsonb)', [JSON.stringify(entries)]);
+      const seedJson = `{${[...previous].map(([k, v]) => `${JSON.stringify(k)}:${v}`).join(',')}}`;
+      await client.query('INSERT INTO ebongiu_records SELECT key, value FROM jsonb_each($1::jsonb)', [seedJson]);
     }
     await client.query('INSERT INTO ebongiu_writer VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET owner = excluded.owner', [owner]);
     await client.query('COMMIT');
