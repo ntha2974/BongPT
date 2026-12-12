@@ -401,7 +401,14 @@ test('profile-view packages use the selected CTV price at checkout and keep sour
   assert.equal(placed.order.totalCnt, 500);
   assert.equal(placed.userBalance, 37500);
   assert.equal((await place(token)).body.order.id, placed.order.id);
-  assert.deepEqual(creates, [{ customer_id: 101, price_package_id: 2, is_active: true, confirm_duplicate_customer: false }]);
+  assert.deepEqual(creates, [{
+    customer_id: 101,
+    price_package_id: 2,
+    is_active: true,
+    expect_sale: false,
+    expect_package_sale_id: null,
+    confirm_duplicate_customer: false,
+  }]);
   const list = '/api/orders?paged=1&category=' + category;
   const sellerOrders = (await server.request(list, 'GET', token)).body;
   assert.equal(sellerOrders.orders.length, 1);
@@ -2707,4 +2714,183 @@ test('all CTV and Admin order pages cap displayed orders at 20 and reveal contac
     const scrolledHtml = context.renderOrderCategoryPageHtml('buff_tim');
     assert.match(scrolledHtml, /order-limit-notice is-visible/);
   }
+});
+
+test('buff_luot_xem and buff_sao send expect_sale + expect_package_sale_id for active sales and avoid negative profit / review lockouts', async t => {
+  const standardSource = financeSource();
+  const creates = [];
+  const server = await startTestServer(t, async (url, options) => {
+    const { pathname, searchParams } = new URL(url);
+    let body;
+    if (pathname === '/api/settings') {
+      body = { data: { is_send_task: true, is_send_buffluotxemorder: true, is_send_buffsaoorder: true } };
+    } else if (pathname === '/api/buff-luot-xem-price-packages' && searchParams.get('active') === '1') {
+      body = {
+        data: [
+          {
+            id: 11,
+            quantity: 100000,
+            total_price: 300000,
+            original_price: 300000,
+            effective_price: 100000,
+            is_active: true,
+            is_on_sale: true,
+            sale: { id: 3, sale_price: 100000, slots_total: 15, slots_used: 10, slots_remaining: 5, status: 'active' },
+            sales: [
+              { id: 3, sale_price: 100000, slots_total: 15, slots_used: 10, slots_remaining: 5, status: 'active' },
+              { id: 2, sale_price: 200000, slots_total: 100, slots_used: 0, slots_remaining: 100, status: 'active' },
+            ],
+          },
+          {
+            id: 12,
+            quantity: 50000,
+            total_price: 250000,
+            original_price: 250000,
+            effective_price: 90000, // stale effective_price when first sale has 0 slots left
+            is_active: true,
+            is_on_sale: true,
+            sale: { id: 9, sale_price: 90000, slots_total: 10, slots_used: 10, slots_remaining: 0, status: 'active' },
+            sales: [
+              { id: 9, sale_price: 90000, slots_total: 10, slots_used: 10, slots_remaining: 0, status: 'active' },
+              { id: 10, sale_price: 150000, slots_total: 50, slots_used: 1, slots_remaining: 49, status: 'active' },
+            ],
+          },
+        ],
+      };
+    } else if (pathname === '/api/buff-sao-price-packages' && searchParams.get('active') === '1') {
+      body = {
+        data: [
+          {
+            id: 5,
+            quantity: 50000,
+            total_price: 60000,
+            original_price: 60000,
+            effective_price: 40000,
+            is_active: true,
+            is_on_sale: true,
+            sale: { id: 77, sale_price: 40000, slots_total: 20, slots_used: 2, slots_remaining: 18, status: 'active' },
+          },
+        ],
+      };
+    } else if (pathname === '/api/buff-luot-xem-orders' && options.method === 'POST') {
+      const sent = JSON.parse(options.body);
+      creates.push({ path: pathname, sent });
+      // Mimic HoanNguyen real billing: full price unless expect_sale + valid expect_package_sale_id are sent!
+      const billed = sent.price_package_id === 11
+        ? (sent.expect_sale && sent.expect_package_sale_id === 3 ? 100000 : 300000)
+        : (sent.expect_sale && sent.expect_package_sale_id === 10 ? 150000 : 250000);
+      body = { success: true, data: { id: 900 + creates.length, total_price: billed, package_sale_id: sent.expect_package_sale_id } };
+    } else if (pathname === '/api/buff-sao-orders' && options.method === 'POST') {
+      const sent = JSON.parse(options.body);
+      creates.push({ path: pathname, sent });
+      const billed = sent.expect_sale && sent.expect_package_sale_id === 77 ? 40000 : 60000;
+      body = { success: true, data: { id: 800 + creates.length, total_price: billed, package_sale_id: sent.expect_package_sale_id } };
+    } else {
+      return standardSource(url, options);
+    }
+    return { ok: true, status: 200, json: async () => body };
+  }, {
+    seed: data => {
+      data.users.find(u => u.id === 'seller').balance = 500000;
+      data.settings.categoryMarkups = { ...data.settings.categoryMarkups, buff_luot_xem: 1, buff_sao: 2000 };
+    },
+  });
+
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+  const { token, payload } = await prepareBuyer(server);
+
+  const viewsCat = (await server.request('/api/catalog?scope=buff_luot_xem', 'GET', token)).body;
+  assert.equal(viewsCat.catalog.buff_luot_xem[0].total_price, 100001);
+  assert.equal(viewsCat.catalog.buff_luot_xem[0].is_on_sale, true);
+  // Multi-sale fallback uses active sale #10 (150000 + 1 = 150001), NOT stale effective_price 90000!
+  assert.equal(viewsCat.catalog.buff_luot_xem[1].total_price, 150001);
+  assert.equal(viewsCat.catalog.buff_luot_xem[1].sale.id, 10);
+
+  const placedViews = (await server.request('/api/orders/place', 'POST', token, {
+    ...payload, category: 'buff_luot_xem', price_package_id: 11, expect_sale: true, expected_price: 100001, idempotency_key: crypto.randomUUID(),
+  })).body;
+  assert.equal(placedViews.success, true);
+  assert.equal(placedViews.order.requiresReview, false);
+
+  const placedFallback = (await server.request('/api/orders/place', 'POST', token, {
+    ...payload, category: 'buff_luot_xem', price_package_id: 12, expect_sale: true, expected_price: 150001, idempotency_key: crypto.randomUUID(),
+  })).body;
+  assert.equal(placedFallback.success, true);
+  assert.equal(placedFallback.order.requiresReview, false);
+
+  const placedSao = (await server.request('/api/orders/place', 'POST', token, {
+    ...payload, category: 'buff_sao', price_package_id: 5, expect_sale: true, expected_price: 42000, idempotency_key: crypto.randomUUID(),
+  })).body;
+  assert.equal(placedSao.success, true);
+  assert.equal(placedSao.order.requiresReview, false);
+
+  assert.equal(creates[0].sent.expect_sale, true);
+  assert.equal(creates[0].sent.expect_package_sale_id, 3);
+  assert.equal(creates[1].sent.expect_sale, true);
+  assert.equal(creates[1].sent.expect_package_sale_id, 10);
+  assert.equal(creates[2].sent.expect_sale, true);
+  assert.equal(creates[2].sent.expect_package_sale_id, 77);
+
+  // Positive profit, zero pending reviews, CTV remains completely unblocked!
+  const ov = (await server.request('/api/admin/overview', 'GET', admin)).body;
+  assert.equal(ov.stats.weekCtvProfit, 2002);
+  assert.equal(ov.stats.pendingReviewTotal, 0);
+  assert.equal(ov.ctvs[0].pendingReviewCount, 0);
+  const me = (await server.request('/api/auth/me', 'GET', token)).body;
+  assert.equal(me.user.pendingReviewCount, 0);
+});
+
+test('pending review status surfaces on overview, monitor, and /api/auth/me; acknowledging with optional cost adjustment and order sync keep profit accurate', async t => {
+  let remoteCost = 30000;
+  const standardSource = financeSource(async () => ({ success: true, data: { id: 601, total_price: 30000 } }));
+  const server = await startTestServer(t, async (url, options) => {
+    const { pathname } = new URL(url);
+    if (pathname === '/api/buff-tim-orders' && (!options?.method || options.method === 'GET')) {
+      return { ok: true, status: 200, json: async () => ({ data: { data: [{ id: 601, total_cnt: 1000, total_price: remoteCost, status: 'assigned', is_active: true }] } }) };
+    }
+    return standardSource(url, options);
+  });
+
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+  const { token, payload } = await prepareBuyer(server);
+
+  const placed = await server.request('/api/orders/place', 'POST', token, payload);
+  assert.equal(placed.status, 200);
+  assert.equal(placed.body.order.requiresReview, true);
+
+  // /api/auth/me, /api/admin/overview, and /api/admin/monitor all expose pendingReviewCount & actualCost
+  const meBlocked = (await server.request('/api/auth/me', 'GET', token)).body;
+  assert.equal(meBlocked.user.pendingReviewCount, 1);
+
+  const ovBlocked = (await server.request('/api/admin/overview', 'GET', admin)).body;
+  assert.equal(ovBlocked.stats.pendingReviewTotal, 1);
+  assert.equal(ovBlocked.stats.pendingReviewCtvCount, 1);
+  assert.equal(ovBlocked.ctvs[0].pendingReviewCount, 1);
+  assert.equal(ovBlocked.ctvs[0].weekProfit, -15000);
+
+  const monBlocked = (await server.request('/api/admin/monitor', 'GET', admin)).body;
+  assert.equal(monBlocked.ctvs[0].pendingReviewCount, 1);
+  assert.equal(monBlocked.intents[0].actualCost, 30000);
+  assert.equal(monBlocked.intents[0].remoteOrderId, 601);
+
+  // Admin acknowledges & records adjusted source cost 10000 -> unblocks CTV and heals profit
+  const ack = await server.request(`/api/admin/intents/${monBlocked.intents[0].id}/acknowledge`, 'POST', admin, {
+    confirmed: true,
+    note: 'Source adjusted order #601 back to 10000 VND sale price.',
+    actualCost: 10000,
+  });
+  assert.equal(ack.status, 200);
+
+  const meUnblocked = (await server.request('/api/auth/me', 'GET', token)).body;
+  assert.equal(meUnblocked.user.pendingReviewCount, 0);
+  const ovHealed = (await server.request('/api/admin/overview', 'GET', admin)).body;
+  assert.equal(ovHealed.stats.pendingReviewTotal, 0);
+  assert.equal(ovHealed.ctvs[0].pendingReviewCount, 0);
+  assert.equal(ovHealed.ctvs[0].weekProfit, 5000);
+
+  // Also verify GET /api/orders syncs subsequent remote total_price adjustment automatically
+  remoteCost = 12000;
+  await server.request('/api/orders?refresh=1', 'GET', admin);
+  const ovSynced = (await server.request('/api/admin/overview', 'GET', admin)).body;
+  assert.equal(ovSynced.ctvs[0].weekProfit, 3000);
 });

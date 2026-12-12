@@ -2055,6 +2055,23 @@ function sanitizeUser(u) {
   return { id, username, email, name, phone, role, balance, isLocked, createdAt, lastSeenAt, archivedAt };
 }
 
+function getPendingReviewSummary(userId) {
+  let pendingReviewCount = 0;
+  let uncertainIntentCount = 0;
+  let priceReviewCount = 0;
+  for (const intent of db?.orderIntents || []) {
+    if (intent.userId !== userId) continue;
+    const isUncertain = intent.status === 'uncertain';
+    const isPriceReview = Boolean(intent.requiresReview) && !isUncertain;
+    if (isUncertain || isPriceReview) {
+      pendingReviewCount += 1;
+      if (isUncertain) uncertainIntentCount += 1;
+      else priceReviewCount += 1;
+    }
+  }
+  return { pendingReviewCount, uncertainIntentCount, priceReviewCount };
+}
+
 // ============================================================================
 // PLAY TOGETHER ASSET PROXY (SERVER-SIDE CACHED + ANTI-AMPLIFICATION SHIELD!)
 // ============================================================================
@@ -2264,7 +2281,7 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
     message: 'Đăng nhập thành công',
     token,
     updateVersion: Number(db?.settings?.clientUpdateVersion || 0),
-    user: sanitizeUser(user),
+    user: { ...sanitizeUser(user), pendingReviewCount: getPendingReviewSummary(user.id).pendingReviewCount },
   });
 }));
 
@@ -2287,7 +2304,7 @@ app.get('/api/auth/me', (req, res) => {
     success: true,
     maintenance: isMaintenanceActive(),
     updateVersion: Number(db?.settings?.clientUpdateVersion || 0),
-    user: sanitizeUser(user),
+    user: { ...sanitizeUser(user), pendingReviewCount: getPendingReviewSummary(user.id).pendingReviewCount },
   });
 });
 
@@ -2617,15 +2634,33 @@ function resolveActiveSale(pkg) {
   return { isOnSale, sale: primary };
 }
 
-function buildPublicPackage(pkg, categoryKey, isAdmin, tierMarkupPercent, productPrices) {
-  if (!Number.isSafeInteger(Number(pkg.id)) || Number(pkg.id) <= 0) throw new Error('Mã gói nguồn không hợp lệ.');
+function resolvePackageOrderPricing(categoryKey, pkg, tierMarkupPercent = 0, productPrices = null, expectSale = true) {
   const { isOnSale, sale } = resolveActiveSale(pkg);
+  const useSale = expectSale !== false && isOnSale && (
+    sale !== null ||
+    (pkg.effective_price != null && Number(pkg.effective_price) < Number(pkg.original_price ?? pkg.total_price ?? 0))
+  );
   const rawBaseCost = Number(pkg.original_price ?? pkg.total_price ?? 0);
   const rawEffectiveCost = Number(
-    isOnSale ? (pkg.effective_price ?? sale?.sale_price ?? pkg.total_price ?? 0) : (pkg.total_price ?? 0)
+    useSale
+      ? (sale?.sale_price ?? pkg.effective_price ?? pkg.total_price ?? 0)
+      : (pkg.total_price ?? pkg.original_price ?? 0)
   );
-
   const calc = getPackageSellingPrice(categoryKey, pkg.id, rawEffectiveCost, rawBaseCost, tierMarkupPercent, productPrices);
+  const saleId = useSale && sale?.id != null && Number.isSafeInteger(Number(sale.id)) && Number(sale.id) > 0
+    ? Number(sale.id)
+    : null;
+  return {
+    calc,
+    isOnSale: useSale,
+    sale: useSale ? sale : null,
+    saleId,
+  };
+}
+
+function buildPublicPackage(pkg, categoryKey, isAdmin, tierMarkupPercent, productPrices) {
+  if (!Number.isSafeInteger(Number(pkg.id)) || Number(pkg.id) <= 0) throw new Error('Mã gói nguồn không hợp lệ.');
+  const { calc, isOnSale, sale } = resolvePackageOrderPricing(categoryKey, pkg, tierMarkupPercent, productPrices, true);
 
   const result = {
     id: Number(pkg.id),
@@ -3545,8 +3580,12 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
       if (previous.response) return res.status(previous.responseStatus || 200).json({ ...previous.response, userBalance: user.balance });
       return res.status(409).json({ success: false, code: 'ORDER_REVIEW_REQUIRED', message: 'Yêu cầu này đang xử lý hoặc chờ admin đối soát. Không gửi đơn mới để tránh trừ tiền hai lần.' });
     }
-    if (db.orderIntents.some(i => i.userId === user.id && (i.status === 'uncertain' || i.requiresReview))) {
-      return res.status(409).json({ success: false, code: 'ORDER_REVIEW_REQUIRED', message: 'Có đơn chưa xác định kết quả tại nguồn. Liên hệ admin đối soát trước khi đặt tiếp.' });
+    const blockingIntent = db.orderIntents.find(i => i.userId === user.id && (i.status === 'uncertain' || i.requiresReview));
+    if (blockingIntent) {
+      const reviewMessage = blockingIntent.status === 'uncertain'
+        ? 'Có đơn chưa xác định kết quả tại nguồn. Liên hệ admin đối soát trước khi đặt tiếp.'
+        : 'Có đơn trước đó cần admin xác nhận đối soát trước khi đặt đơn tiếp. Vui lòng báo admin mở lại đặt đơn.';
+      return res.status(409).json({ success: false, code: 'ORDER_REVIEW_REQUIRED', message: reviewMessage });
     }
     const {
       category,
@@ -3617,13 +3656,7 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         tiers.find((t) => t.is_default) ||
         tiers[0];
       const tierMarkup = Number(selectedTier?.markup_percent || 0);
-      const { isOnSale, sale } = resolveActiveSale(pkg);
-      const rawBaseCost = Number(pkg.original_price ?? pkg.total_price ?? 0);
-      const rawEffectiveCost = Number(
-        isOnSale ? (pkg.effective_price ?? sale?.sale_price ?? pkg.total_price) : pkg.total_price
-      );
-
-      const calc = getPackageSellingPrice('fruit_coin', pkg.id, rawEffectiveCost, rawBaseCost, tierMarkup, user.productPrices);
+      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing('fruit_coin', pkg, tierMarkup, user.productPrices, expect_sale !== false);
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
 
@@ -3636,8 +3669,8 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         type: 'by_coin',
         coin_price_package_id: Number(pkg.id),
         min_coin_filter: selectedTier ? Number(selectedTier.min_coin) : undefined,
-        expect_sale: isOnSale,
-        expect_package_sale_id: isOnSale ? sale?.id ?? null : null,
+        expect_sale: !!useSale,
+        expect_package_sale_id: useSale ? saleId : null,
         is_active: true,
         confirm_duplicate_customer: !!confirm_duplicate_customer,
       };
@@ -3680,10 +3713,7 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
       if (!pkg || !enabled(pkg.is_active)) {
         return res.status(400).json({ success: false, message: 'Gói Buff Tim không hợp lệ.' });
       }
-      const { isOnSale, sale } = resolveActiveSale(pkg);
-      const useSale = expect_sale !== false && isOnSale && sale;
-      const rawEffective = Number(useSale ? (pkg.effective_price ?? sale.sale_price) : pkg.total_price);
-      const calc = getPackageSellingPrice('buff_tim', pkg.id, rawEffective, pkg.original_price ?? pkg.total_price, 0, user.productPrices);
+      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing('buff_tim', pkg, 0, user.productPrices, expect_sale !== false);
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
       orderSummary = `Buff ${Number(pkg.quantity).toLocaleString('vi-VN')} Tim${useSale ? ' (Sale)' : ''}`;
@@ -3695,7 +3725,7 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         total_cnt: Number(pkg.quantity),
         is_active: true,
         expect_sale: !!useSale,
-        expect_package_sale_id: useSale ? Number(sale.id) : null,
+        expect_package_sale_id: useSale ? saleId : null,
         confirm_duplicate_customer: !!confirm_duplicate_customer,
       };
     } else if (category === 'buff_luot_xem') {
@@ -3705,16 +3735,18 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         !Number.isSafeInteger(Number(pkg.quantity)) || Number(pkg.quantity) <= 0) {
         return res.status(400).json({ success: false, message: 'Gói lượt xem hồ sơ không hợp lệ.' });
       }
-      const quote = buildPublicPackage(pkg, category, true, 0, user.productPrices);
-      costPrice = quote._admin.cost_effective;
-      sellPrice = quote.total_price;
-      selectedPackageQuantity = quote.quantity;
-      orderSummary = `Gói ${selectedPackageQuantity.toLocaleString('vi-VN')} lượt xem hồ sơ`;
+      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing(category, pkg, 0, user.productPrices, expect_sale !== false);
+      costPrice = calc.costEffective;
+      sellPrice = calc.sellEffective;
+      selectedPackageQuantity = Number(pkg.quantity);
+      orderSummary = `Gói ${selectedPackageQuantity.toLocaleString('vi-VN')} lượt xem hồ sơ${useSale ? ' (Sale)' : ''}`;
       hnPayload = {
         customer_id: Number(customer_id),
         game_profile_id: game_profile_id ? Number(game_profile_id) : undefined,
-        price_package_id: quote.id,
+        price_package_id: Number(pkg.id),
         is_active: true,
+        expect_sale: !!useSale,
+        expect_package_sale_id: useSale ? saleId : null,
         confirm_duplicate_customer: !!confirm_duplicate_customer,
       };
     } else if (category === 'buff_fan') {
@@ -3724,16 +3756,19 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         !Number.isSafeInteger(Number(pkg.quantity)) || Number(pkg.quantity) <= 0) {
         return res.status(400).json({ success: false, message: 'Gói Tăng Fan không hợp lệ.' });
       }
-      const quote = buildPublicPackage(pkg, category, true, 0, user.productPrices);
-      costPrice = quote._admin.cost_effective;
-      sellPrice = quote.total_price;
-      selectedPackageQuantity = quote.quantity;
-      orderSummary = `Gói ${selectedPackageQuantity.toLocaleString('vi-VN')} Fan`;
+      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing(category, pkg, 0, user.productPrices, expect_sale !== false);
+      costPrice = calc.costEffective;
+      sellPrice = calc.sellEffective;
+      selectedPackageQuantity = Number(pkg.quantity);
+      orderSummary = `Gói ${selectedPackageQuantity.toLocaleString('vi-VN')} Fan${useSale ? ' (Sale)' : ''}`;
       hnPayload = {
         customer_id: Number(customer_id),
         game_profile_id: game_profile_id ? Number(game_profile_id) : undefined,
-        price_package_id: quote.id,
+        price_package_id: Number(pkg.id),
         is_active: true,
+        ...(useSale || Object.hasOwn(pkg, 'is_on_sale')
+          ? { expect_sale: !!useSale, expect_package_sale_id: useSale ? saleId : null }
+          : {}),
         confirm_duplicate_customer: !!confirm_duplicate_customer,
       };
     } else if (category === 'buff_sao') {
@@ -3742,10 +3777,10 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
       if (!pkg || !enabled(pkg.is_active)) {
         return res.status(400).json({ success: false, message: 'Gói Buff Sao không hợp lệ.' });
       }
-      const calc = getPackageSellingPrice('buff_sao', pkg.id, pkg.total_price, pkg.total_price, 0, user.productPrices);
+      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing('buff_sao', pkg, 0, user.productPrices, expect_sale !== false);
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
-      orderSummary = `Buff ${Number(pkg.quantity).toLocaleString('vi-VN')} Sao`;
+      orderSummary = `Buff ${Number(pkg.quantity).toLocaleString('vi-VN')} Sao${useSale ? ' (Sale)' : ''}`;
 
       hnPayload = {
         customer_id: Number(customer_id),
@@ -3753,6 +3788,8 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         price_package_id: Number(pkg.id),
         total_cnt: Number(pkg.quantity),
         is_active: true,
+        expect_sale: !!useSale,
+        expect_package_sale_id: useSale ? saleId : null,
         confirm_duplicate_customer: !!confirm_duplicate_customer,
       };
     } else if (category === 'guestbook') {
@@ -3764,10 +3801,10 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
       if (typeof guest_book_message !== 'string' || !guest_book_message.trim() || guest_book_message.length > 100) {
         return res.status(400).json({ success: false, message: 'Vui lòng nhập nội dung bài viết lưu bút.' });
       }
-      const calc = getPackageSellingPrice('guestbook', pkg.id, pkg.total_price, pkg.total_price, 0, user.productPrices);
+      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing('guestbook', pkg, 0, user.productPrices, expect_sale !== false);
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
-      orderSummary = `Bài viết ${Number(pkg.quantity).toLocaleString('vi-VN')} lượt`;
+      orderSummary = `Bài viết ${Number(pkg.quantity).toLocaleString('vi-VN')} lượt${useSale ? ' (Sale)' : ''}`;
 
       hnPayload = {
         customer_id: Number(customer_id),
@@ -3775,6 +3812,9 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         price_package_id: Number(pkg.id),
         guest_book_message: String(guest_book_message).trim(),
         is_active: true,
+        ...(useSale || Object.hasOwn(pkg, 'is_on_sale')
+          ? { expect_sale: !!useSale, expect_package_sale_id: useSale ? saleId : null }
+          : {}),
       };
     } else if (category === 'farm_gift' || category === 'mail_gift') {
       apiPath = category === 'farm_gift' ? '/api/farm-gift-orders' : '/api/mail-gift-orders';
@@ -3787,22 +3827,20 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
           message: 'Gói quà tặng hiện không hoạt động hoặc không tồn tại.',
         });
       }
-      const { isOnSale, sale } = resolveActiveSale(plantPkg);
-      const useSale = expect_sale !== false && isOnSale && sale;
-      const rawEffective = Number(useSale ? (plantPkg.effective_price ?? sale.sale_price) : plantPkg.total_price);
-      const calc = getPackageSellingPrice(category, plantPkg.id, rawEffective, plantPkg.original_price ?? plantPkg.total_price, 0, user.productPrices);
+      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing(category, plantPkg, 0, user.productPrices, expect_sale !== false);
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
-      orderSummary = `${gift.item?.name || 'Quà'} × ${Number(plantPkg.quantity).toLocaleString('vi-VN')}`;
+      orderSummary = `${gift.item?.name || 'Quà'} × ${Number(plantPkg.quantity).toLocaleString('vi-VN')}${useSale ? ' (Sale)' : ''}`;
 
+      const includeGiftSale = category === 'mail_gift' || useSale || Object.hasOwn(plantPkg, 'is_on_sale');
       hnPayload = {
         customer_id: Number(customer_id),
         game_profile_id: game_profile_id ? Number(game_profile_id) : undefined,
         gift_id: Number(gift.id),
         gift_plant_id: Number(plantPkg.id),
         message: category === 'mail_gift' ? String(message || 'Cảm ơn quý khách') : undefined,
-        expect_sale: category === 'mail_gift' ? !!useSale : undefined,
-        expect_package_sale_id: category === 'mail_gift' && useSale ? sale?.id ?? null : undefined,
+        expect_sale: includeGiftSale ? !!useSale : undefined,
+        expect_package_sale_id: includeGiftSale ? (useSale ? saleId : null) : undefined,
         is_active: true,
         confirm_duplicate_customer: !!confirm_duplicate_customer,
       };
@@ -3813,13 +3851,7 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         return res.status(400).json({ success: false, message: 'Gói Buff Thời Tiết không hợp lệ hoặc đang tạm ngưng.' });
       }
       selectedWeatherPkg = pkg;
-      const { isOnSale, sale } = resolveActiveSale(pkg);
-      const useSale = expect_sale !== false && isOnSale && sale;
-      const rawBaseCost = Number(pkg.original_price ?? pkg.total_price ?? 0);
-      const rawEffectiveCost = Number(
-        useSale ? (pkg.effective_price ?? sale.sale_price ?? pkg.total_price) : pkg.total_price
-      );
-      const calc = getPackageSellingPrice('weather_buff', pkg.id, rawEffectiveCost, rawBaseCost, 0, user.productPrices);
+      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing('weather_buff', pkg, 0, user.productPrices, expect_sale !== false);
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
       orderSummary = `Gói ${Number(pkg.quantity).toLocaleString('vi-VN')} lần (Chưa chọn thời tiết)${useSale ? ' [Sale]' : ''}`;
@@ -3828,7 +3860,7 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         customer_count: 1,
         price_package_id: Number(pkg.id),
         expect_sale: !!useSale,
-        expect_package_sale_id: useSale ? Number(sale.id) : null,
+        expect_package_sale_id: useSale ? saleId : null,
       };
     } else {
       return res.status(400).json({ success: false, message: 'Danh mục đặt đơn không hợp lệ.' });
@@ -3976,6 +4008,7 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
     if (debit) { debit.type = 'order_debit'; debit.note = `Tạo đơn ${localOrder.categoryName}: ${localOrder.summary}`; }
     intent.status = 'completed';
     intent.remoteOrderId = remoteOrderId;
+    intent.actualCost = validMoney(actualCost) ? actualCost : null;
     req.auditDetails.remoteOrderId = remoteOrderId;
     req.auditDetails.requiresReview = needsReview;
     intent.requiresReview = needsReview;
@@ -4240,6 +4273,7 @@ app.get('/api/orders', requireAuth, async (req, res) => {
 
     const matchedRemoteKeys = new Set();
     let newlyCompletedCount = 0;
+    let syncedCostChanged = false;
     for (const lo of db.localOrders) {
       if (lo.remoteOrderId) {
         const rem = remoteMap.get(`${lo.category}:${lo.remoteOrderId}`);
@@ -4254,6 +4288,14 @@ app.get('/api/orders', requireAuth, async (req, res) => {
           lo.failedCnt = rem.failed_cnt ?? 0;
           lo.lastAssignedAt = rem.last_assigned_at || null;
           lo.note = rem.price_adjustment_note || rem.note || lo.note || null;
+          if (rem.total_price !== undefined && rem.total_price !== null && !lo.sourceRefunded) {
+            const remCost = Number(rem.total_price);
+            if (validMoney(remCost, false) && remCost !== Number(lo.costPrice || 0)) {
+              lo.costPrice = remCost;
+              lo.markupAmount = Number(lo.sellPrice || 0) - remCost;
+              syncedCostChanged = true;
+            }
+          }
           if (lo.category === 'weather_buff') {
             lo.weather = normalizeWeatherMeta(rem, lo.weather);
             lo.summary = formatWeatherOrderSummary(lo.weather, lo.summary);
@@ -4449,7 +4491,7 @@ app.get('/api/orders', requireAuth, async (req, res) => {
       (req.query.progress !== 'completed' || o.status === 'completed') && (req.query.progress !== 'running' || o.status !== 'completed') &&
       (!q || [o.customer?.nickname, o.customer?.suid, o.remoteOrderId, o.id, o.weather?.trackUrl].some(v => String(v ?? '').toLowerCase().includes(q)))) : results;
 
-    if (newlyCompletedCount > 0 && storageHealthy) {
+    if ((newlyCompletedCount > 0 || syncedCostChanged) && storageHealthy) {
       req.needsSave = true;
     }
     if (Date.now() - lastRetentionPruneAt >= RETENTION_CHECK_INTERVAL_MS && storageHealthy) {
@@ -5159,9 +5201,25 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
       return {
         ...base,
         ...st,
+        ...getPendingReviewSummary(u.id),
         orderCount: st.orderCount + Number(uArch.orderCount || 0),
         totalSell: st.totalSell + Number(uArch.totalSell || 0),
         totalProfit: st.totalProfit + Number(uArch.totalProfit || 0),
+      };
+    });
+  const orderByIntentId = new Map();
+  for (const o of db.localOrders) {
+    if (o.intentId) orderByIntentId.set(o.intentId, o);
+  }
+  const monitorIntents = db.orderIntents
+    .filter(i => ['processing', 'uncertain'].includes(i.status) || i.requiresReview)
+    .map(i => {
+      const linked = orderByIntentId.get(i.id);
+      return {
+        ...i,
+        remoteOrderId: i.remoteOrderId ?? linked?.remoteOrderId ?? null,
+        actualCost: i.actualCost ?? (linked ? Number(linked.costPrice) : null),
+        sellPrice: i.sellPrice ?? (linked ? Number(linked.sellPrice) : i.heldAmount),
       };
     });
   const totalBalance = ctvs.reduce((sum, ctv) => sum + Number(ctv.balance || 0), 0);
@@ -5172,7 +5230,7 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
     payment: { weekStart, weekEnd, sourceSpent, totalBalance, amount: sourceSpent === null ? null : sourceSpent + totalBalance },
     ...listPage(req, {
       ctvs,
-      intents: db.orderIntents.filter(i => ['processing', 'uncertain'].includes(i.status) || i.requiresReview),
+      intents: monitorIntents,
       cancellations: db.localOrders.filter(o => o.cancelRequested || o.refundPending),
       events: req.query.paged === '1' ? db.auditLog : db.auditLog.slice(0, 200),
     }),
@@ -5299,19 +5357,35 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
 
 app.post('/api/admin/intents/:id/acknowledge', asyncRoute(async (req, res) => {
   const intent = db.orderIntents.find(i => i.id === req.params.id);
-  const { note, confirmed } = req.body || {};
+  const { note, confirmed, actualCost } = req.body || {};
   if (!intent?.requiresReview || confirmed !== true || typeof note !== 'string' || note.trim().length < 10 || note.length > 500) {
     return res.status(400).json({ success: false, message: 'Cần đơn có cảnh báo, ghi chú và xác nhận đã kiểm tra chi phí tại nguồn.' });
+  }
+  const hasCustomCost = actualCost !== undefined && actualCost !== null && actualCost !== '';
+  if (hasCustomCost && !validMoney(Number(actualCost))) {
+    return res.status(400).json({ success: false, message: 'Chi phí thực tế sau đối soát không hợp lệ.' });
   }
   intent.requiresReview = false;
   intent.reviewNote = note.trim();
   intent.reviewedBy = req.user.id;
   intent.reviewedAt = new Date().toISOString();
   const order = db.localOrders.find(o => o.intentId === intent.id);
-  if (order) order.requiresReview = false;
-  req.auditDetails = { intentId: intent.id, note: intent.reviewNote };
+  if (order) {
+    order.requiresReview = false;
+    if (hasCustomCost) {
+      const adjusted = Number(actualCost);
+      order.costPrice = adjusted;
+      order.markupAmount = Number(order.sellPrice || 0) - adjusted;
+      intent.actualCost = adjusted;
+    }
+  }
+  req.auditDetails = {
+    intentId: intent.id,
+    note: intent.reviewNote,
+    ...(hasCustomCost ? { adjustedCost: Number(actualCost) } : {}),
+  };
   req.needsSave = true;
-  res.json({ success: true, message: 'Đã ghi nhận chi phí nguồn. Không tự điều chỉnh thêm tiền ví CTV.' });
+  res.json({ success: true, message: 'Đã ghi nhận chi phí nguồn và mở lại quyền đặt đơn cho CTV. Không tự điều chỉnh thêm tiền ví CTV.' });
 }));
 
 app.post('/api/admin/intents/:id/reconcile', asyncRoute(async (req, res) => {
@@ -5433,6 +5507,7 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     const uArch = u.archivedStats || {};
     return {
       ...sanitizeUser(u),
+      ...getPendingReviewSummary(u.id),
       totalOrders: Number(uArch.orderCount || 0),
       totalSpent: Number(uArch.totalSell || 0),
       totalProfit: Number(uArch.totalProfit || 0),
@@ -5494,6 +5569,8 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     return res.json({ success: true, ...listPage(req, { ctvs: ctvList }) });
   }
   const totalCtvBalance = ctvList.reduce((s, u) => s + Number(u.balance || 0), 0);
+  const pendingReviewTotal = ctvList.reduce((s, u) => s + Number(u.pendingReviewCount || 0), 0);
+  const pendingReviewCtvCount = ctvList.filter(u => Number(u.pendingReviewCount || 0) > 0).length;
 
   res.json({
     success: true,
@@ -5547,6 +5624,8 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
       totalProfit,
       totalCtvCount: ctvList.length,
       totalCtvBalance,
+      pendingReviewTotal,
+      pendingReviewCtvCount,
       totalTransactions: db.transactions.length,
     },
     ...listPage(req, { ctvs: ctvList }),

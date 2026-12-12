@@ -896,7 +896,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
           <div class="tool-note">Mua tuần: ${money(wkSell)} · Lãi tuần: ${wkProfit > 0 ? '+' : ''}${money(wkProfit)}</div>
           ${user.orderCount !== undefined && user.weekOrderCount !== undefined ? `<div class="tool-note">Tích lũy: ${Number(user.orderCount || 0)} đơn (${money(user.totalSell || 0)})</div>` : ''}
         </td>
-        <td>${user.isLocked ? '<span class="badge-tag red">Đã khóa</span>' : online ? '<span class="badge-tag green">Hoạt động gần đây</span>' : 'Không có hoạt động gần đây'}</td>
+        <td>${user.isLocked ? '<span class="badge-tag red">Đã khóa</span>' : Number(user.pendingReviewCount || 0) > 0 ? `<span class="badge-tag amber">Chờ đối soát (${Number(user.pendingReviewCount)})</span>` : online ? '<span class="badge-tag green">Hoạt động gần đây</span>' : 'Không có hoạt động gần đây'}</td>
         <td>${date(user.lastSeenAt)}</td>
         <td>${uid ? button(isSel ? '✓ Đang xem' : '👁️ Xem nhật ký & đơn', 'data-select-ctv', uid, isSel ? 'btn-violet' : 'btn-frost') : '—'}</td>
       </tr>`;
@@ -909,7 +909,15 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
         </select>`
       : '';
 
-    const intents = (data.intents || []).map(intent => `<tr><td>${esc(intent.userName)}<div class="tool-note">${date(intent.createdAt)}</div></td><td>${esc(intent.summary || intent.category)}<div class="tool-note">${esc(intent.id)}</div></td><td>${money(intent.heldAmount)}<div class="tool-note">Chi phí dự kiến: ${money(intent.expectedCost)}</div></td><td>${esc(statuses[intent.status] || intent.status)}</td><td>${intent.status === 'uncertain' ? button('Đối soát nguồn', 'data-reconcile-intent', intent.id) : intent.requiresReview ? button('Ghi nhận chênh lệch', 'data-ack-intent', intent.id) : 'Đợi phản hồi nguồn'}</td></tr>`).join('');
+    const intents = (data.intents || []).map(intent => {
+      const hasActual = intent.actualCost !== undefined && intent.actualCost !== null && Number.isFinite(Number(intent.actualCost));
+      const diff = hasActual ? Number(intent.actualCost) - Number(intent.expectedCost || 0) : 0;
+      const diffText = hasActual && diff !== 0
+        ? `<div class="tool-note" style="color:${diff > 0 ? '#ab334a' : '#28754e'};font-weight:600;">Thực tế nguồn: ${money(intent.actualCost)} (${diff > 0 ? '+' : ''}${money(diff)})</div>`
+        : '';
+      const orderTag = intent.remoteOrderId ? ` · Đơn nguồn #${esc(intent.remoteOrderId)}` : '';
+      return `<tr><td>${esc(intent.userName)}<div class="tool-note">${date(intent.createdAt)}</div></td><td>${esc(intent.summary || intent.category)}<div class="tool-note">${esc(intent.id)}${orderTag}</div></td><td>${money(intent.sellPrice ?? intent.heldAmount)}<div class="tool-note">Chi phí dự kiến: ${money(intent.expectedCost)}</div>${diffText}</td><td>${esc(statuses[intent.status] || intent.status)}</td><td>${intent.status === 'uncertain' ? button('Đối soát nguồn', 'data-reconcile-intent', intent.id) : intent.requiresReview ? button('Xác nhận & mở đặt đơn', 'data-ack-intent', intent.id, 'btn-violet') : 'Đợi phản hồi nguồn'}</td></tr>`;
+    }).join('');
     const cancellations = (data.cancellations || []).map(order => `<tr><td>${esc(order.placedBy?.name)}<div class="tool-note">${esc(order.categoryName)} #${esc(order.remoteOrderId)}</div></td><td>${esc(order.summary)}</td><td>${money(order.sellPrice)}<div class="tool-note">Đã hoàn CTV: ${money(order.refundedAmount || 0)}</div></td><td>${order.status === 'cancelled' ? 'Đã hủy tại nguồn, chờ hoàn tiền & dọn đơn' : 'CTV yêu cầu hủy; cần kiểm tra trạng thái nguồn'}</td><td style="display:flex;gap:6px;flex-wrap:wrap;">${order.status === 'cancelled' ? `${button('💰 Hoàn đủ & xóa đơn', 'data-quick-refund-clean', order.id, 'btn-violet')}${button('Hoàn một phần', 'data-refund-order', order.id)}` : button('Hủy & hoàn tiền', 'data-cancel-source', order.id, 'btn-violet')}${order.weatherDeletePending ? button('Xác nhận nguồn đã xóa', 'data-verify-deleted', order.id) : ''}</td></tr>`).join('');
     const events = (data.events || []).map(event => `<tr><td style="white-space:nowrap;font-size:12px;">${date(event.createdAt)}</td><td>${esc(event.actorName)}<div class="tool-note">${esc(event.actorRole)}</div></td><td>${esc(formatAuditAction(event.action))}</td><td style="font-size:12px;color:var(--color-moon-mist);">${esc(formatAuditDetails(event.details))}</td></tr>`).join('');
     const table = (headers, rows) => `<div class="table-wrap"><table class="data-table"><thead><tr>${headers.map(title => `<th>${title}</th>`).join('')}</tr></thead><tbody>${rows || `<tr><td colspan="${headers.length}">Chưa có dữ liệu</td></tr>`}</tbody></table></div>`;
@@ -947,6 +955,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
         overlay.style.display = 'none';
         body.innerHTML = '';
         showToast(response.message);
+        state.adminOverview = null;
         await loadAdminMonitor();
       } catch (error) { showToast(error.message); }
       finally { submit.disabled = false; }
@@ -1030,7 +1039,15 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
       openReviewModal(`Đối soát: ${intent.userName}`, `<p class="tool-note">Yêu cầu này không tự gửi lại. Chỉ xác nhận sau khi kiểm tra nguồn đã tạo đơn hay chưa.</p><label>Kết quả<select class="input-box" name="resolution" required><option value="">Chọn sau khi kiểm tra nguồn</option><option value="created">Nguồn đã tạo đơn</option><option value="not_created">Nguồn xác nhận chưa tạo đơn — trả khoản giữ</option></select></label><label>Mã đơn nguồn (nếu đã tạo)<input class="input-box" name="remoteOrderId" type="number" min="1" step="1" /></label><label>Chi phí thực tế ở nguồn (nếu đã tạo)<input class="input-box" name="actualCost" type="number" min="0" step="1" /></label>`, form => apiFetch(`/api/admin/intents/${encodeURIComponent(intent.id)}/reconcile`, 'POST', { ...readReview(form), resolution: form.elements.resolution.value, remoteOrderId: form.elements.remoteOrderId.value === '' ? null : Number(form.elements.remoteOrderId.value), actualCost: form.elements.actualCost.value === '' ? null : Number(form.elements.actualCost.value) }));
     }));
     document.querySelectorAll('[data-ack-intent]').forEach(control => control.addEventListener('click', () => {
-      openReviewModal('Ghi nhận chênh lệch chi phí nguồn', '<p class="tool-note">Thao tác này ghi nhận admin đã kiểm tra chi phí, không tự trừ thêm tiền ví CTV.</p>', form => apiFetch(`/api/admin/intents/${encodeURIComponent(control.dataset.ackIntent)}/acknowledge`, 'POST', readReview(form)));
+      const intent = (state.adminMonitor?.intents || []).find(item => item.id === control.dataset.ackIntent);
+      const summaryLines = intent ? `<p class="tool-note">CTV: <strong>${esc(intent.userName)}</strong> · ${esc(intent.summary || intent.category)}${intent.remoteOrderId ? ` (#${esc(intent.remoteOrderId)})` : ''}<br/>Giá bán CTV: <strong>${money(intent.sellPrice ?? intent.heldAmount)}</strong> · Dự kiến nguồn: <strong>${money(intent.expectedCost)}</strong>${intent.actualCost != null ? ` · Thực tế nguồn: <strong style="color:#ab334a;">${money(intent.actualCost)}</strong>` : ''}</p>` : '';
+      const costInput = intent ? `<label>Chi phí nguồn thực tế sau đối soát (để trống nếu giữ nguyên${intent.actualCost != null ? ` ${money(intent.actualCost)}` : ''})<input class="input-box" name="actualCost" type="number" min="0" step="1" placeholder="Chỉ nhập nếu nguồn đã điều chỉnh lại giá đơn" /></label>` : '';
+      openReviewModal('Xác nhận chênh lệch & mở đặt đơn', `${summaryLines}<p class="tool-note">Thao tác này ghi nhận admin đã kiểm tra chi phí và <strong>mở lại quyền đặt đơn ngay cho CTV</strong> (không tự trừ thêm tiền ví CTV).</p>${costInput}`, form => {
+        const body = readReview(form);
+        const rawCost = form.elements.actualCost?.value;
+        if (rawCost !== undefined && rawCost !== '') body.actualCost = Number(rawCost);
+        return apiFetch(`/api/admin/intents/${encodeURIComponent(control.dataset.ackIntent)}/acknowledge`, 'POST', body);
+      });
     }));
     document.querySelectorAll('[data-quick-refund-clean]').forEach(control => control.addEventListener('click', async () => {
       const order = state.adminMonitor.cancellations.find(item => item.id === control.dataset.quickRefundClean);
@@ -1052,6 +1069,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
       try {
         const response = await apiFetch(`/api/orders/${encodeURIComponent(order.category)}/${encodeURIComponent(order.remoteOrderId)}`, 'DELETE', { deletion_note: 'Admin duyệt yêu cầu hủy từ CTV' });
         showToast(response.message);
+        state.adminOverview = null;
         await loadAdminMonitor();
         await loadOrders(true);
       } catch (error) { showToast(error.message); }

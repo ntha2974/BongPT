@@ -705,13 +705,13 @@ async function loadCatalog(forceRefresh = false, scope = '', timeoutMs = 6500, o
       fc: (merged.catalog?.fruit_coin || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
       fb: (merged.catalog?.fruit_by_fruit || []).map(f => [f.id, f.unit_price, f.stock_quantity]),
       bt: (merged.catalog?.buff_tim || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
-      views: (merged.catalog?.buff_luot_xem || []).map(p => [p.id, p.quantity, p.total_price]),
+      views: (merged.catalog?.buff_luot_xem || []).map(p => [p.id, p.quantity, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
       fan: (merged.catalog?.buff_fan || []).map(p => [p.id, p.quantity, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
-      bs: (merged.catalog?.buff_sao || []).map(p => [p.id, p.total_price]),
-      gb: (merged.catalog?.guestbook || []).map(p => [p.id, p.total_price]),
+      bs: (merged.catalog?.buff_sao || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
+      gb: (merged.catalog?.guestbook || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
       wb: (merged.catalog?.weather_buff || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
-      fg: (merged.catalog?.farm_gift || []).map(g => [g.id, (g.packages || []).map(p => [p.id, p.total_price])]),
-      mg: (merged.catalog?.mail_gift || []).map(g => [g.id, (g.packages || []).map(p => [p.id, p.total_price])]),
+      fg: (merged.catalog?.farm_gift || []).map(g => [g.id, (g.packages || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining])]),
+      mg: (merged.catalog?.mail_gift || []).map(g => [g.id, (g.packages || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining])]),
       cs: merged.coinStock?.quantity,
     });
     const changed = sig !== state.lastCatalogSig || !state.catalogData;
@@ -2094,9 +2094,20 @@ function renderCreateOrderModalBody() {
     : catKey === 'fruit_by_fruit'
     ? 'Gửi trái cây'
     : VIEW_TITLES[catKey] || catKey;
-  const canSubmitOrder = isWorking && hasOrderableItem && !fruitMissingMutations;
+  const hasPendingReview = state.user?.role !== 'admin' && Number(state.user?.pendingReviewCount || 0) > 0;
+  const canSubmitOrder = isWorking && hasOrderableItem && !fruitMissingMutations && !hasPendingReview;
 
   body.innerHTML = `
+    ${
+      hasPendingReview
+        ? `
+      <div style="padding:12px 14px;background:rgba(217,119,6,0.14);border:1px solid rgba(217,119,6,0.35);border-radius:10px;color:#895d0a;font-size:13px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+        <div>⏳ Tài khoản hiện có <strong>${Number(state.user.pendingReviewCount)}</strong> đơn chờ Admin đối soát nên tạm chưa đặt được đơn mới. Sau khi Admin xác nhận, hãy bấm kiểm tra lại.</div>
+        <button type="button" class="btn-frost" id="btnRecheckReviewStatus" style="padding:5px 10px;font-size:12px;white-space:nowrap;">↻ Kiểm tra lại</button>
+      </div>
+    `
+        : ''
+    }
     ${
       !isWorking
         ? `
@@ -2179,7 +2190,7 @@ function renderCreateOrderModalBody() {
       <div class="action-row order-submit-actions">
         <button type="button" class="btn-frost" id="btnModalCancel">Hủy</button>
         <button type="button" class="btn-violet" id="btnModalSaveOrder" ${!canSubmitOrder ? 'disabled' : ''}>
-          ${catKey === 'weather_buff' ? 'Xác Nhận Tạo Gói →' : 'Lưu & Chạy Đơn Hàng →'}
+          ${hasPendingReview ? 'Chờ admin đối soát' : catKey === 'weather_buff' ? 'Xác Nhận Tạo Gói →' : 'Lưu & Chạy Đơn Hàng →'}
         </button>
       </div>
     </div>
@@ -2347,6 +2358,28 @@ function bindCreateOrderModalEvents() {
     });
   });
 
+  body.querySelector('#btnRecheckReviewStatus')?.addEventListener('click', async (ev) => {
+    const b = ev.currentTarget;
+    b.disabled = true;
+    b.textContent = 'Đang kiểm tra...';
+    try {
+      const current = await apiFetch('/api/auth/me');
+      if (current?.user) {
+        state.user = current.user;
+        updateShellAuthUI();
+        renderCreateOrderModalBody();
+        if (!Number(current.user.pendingReviewCount || 0)) {
+          showToast('Admin đã đối soát xong — bạn có thể đặt đơn lại ngay!');
+        } else {
+          showToast('Vẫn còn đơn chờ Admin đối soát.');
+        }
+      }
+    } catch (err) {
+      showToast(err.message || 'Không thể kiểm tra lại trạng thái.');
+      b.disabled = false;
+      b.textContent = '↻ Kiểm tra lại';
+    }
+  });
   body.querySelector('#btnModalCancel')?.addEventListener('click', () => {
     document.getElementById('appModalOverlay').style.display = 'none';
   });
@@ -2594,6 +2627,7 @@ async function submitModalOrder(confirmDuplicate = false) {
   if (m.category === 'fruit_coin') {
     payload.coin_price_package_id = m.coin_price_package_id;
     payload.min_coin_filter = m.min_coin_filter;
+    payload.expect_sale = true;
   } else if (m.category === 'fruit_by_fruit') {
     payload.fruit_item_id = m.fruit_item_id;
     payload.total_cnt = m.fruit_total_cnt;
@@ -4954,9 +4988,23 @@ function renderAdminCtvPageHtml() {
     </div>
   `;
 
+  const pendingReviewTotal = Number(stats.pendingReviewTotal || 0);
+  const pendingReviewCtvCount = Number(stats.pendingReviewCtvCount || ctvs.filter(u => Number(u.pendingReviewCount || 0) > 0).length);
+  const reviewAlertBanner = pendingReviewTotal > 0 ? `
+    <div class="glass-panel" style="border:1px solid rgba(217,119,6,0.45);background:rgba(217,119,6,0.10);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:12px 16px;">
+      <div style="font-size:13px;color:#78350f;line-height:1.5;">
+        ⚠️ Hiện có <strong>${pendingReviewCtvCount} CTV</strong> (${pendingReviewTotal} yêu cầu) đang tạm dừng đặt đơn do <strong>chờ Admin đối soát</strong>. Vào mục <strong>Giám sát & đối soát CTV</strong> để kiểm tra và mở lại đặt đơn ngay.
+      </div>
+      <button type="button" class="btn-violet" id="btnGotoMonitorReviews" style="padding:7px 14px;font-size:12px;white-space:nowrap;">
+        Đi tới đối soát & mở đặt đơn →
+      </button>
+    </div>
+  ` : '';
+
   return `
     ${ephemeralBanner}
     ${maintenanceBanner}
+    ${reviewAlertBanner}
     ${periodToolbar}
     <div class="stats-three-grid">
       <div class="glass-panel">
@@ -5044,12 +5092,17 @@ function renderAdminCtvPageHtml() {
                   ${isWeekMode ? `<div style="font-size:10.5px;color:var(--color-fog-veil);">Tích lũy: ${formatVnd(u.totalSpent || 0)}</div>` : ''}
                 </td>
                 <td>
-                  <span class="badge-tag ${u.isLocked ? 'red' : u.balance > 0 && !isMaintenance ? 'green' : 'amber'}">
-                    ${u.isLocked ? 'Đã khóa' : isMaintenance ? 'Đang bảo trì' : u.balance > 0 ? 'Đủ điều kiện đặt đơn' : 'Ví 0đ (Tạm chặn)'}
+                  <span class="badge-tag ${u.isLocked ? 'red' : Number(u.pendingReviewCount || 0) > 0 ? 'amber' : u.balance > 0 && !isMaintenance ? 'green' : 'amber'}">
+                    ${u.isLocked ? 'Đã khóa' : Number(u.pendingReviewCount || 0) > 0 ? `Chờ admin đối soát (${Number(u.pendingReviewCount)})` : isMaintenance ? 'Đang bảo trì' : u.balance > 0 ? 'Đủ điều kiện đặt đơn' : 'Ví 0đ (Tạm chặn)'}
                   </span>
                 </td>
                 <td>
                   <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    ${Number(u.pendingReviewCount || 0) > 0 ? `
+                      <button type="button" class="btn-frost" style="padding:4px 10px;font-size:11px;color:#895d0a;border-color:rgba(217,119,6,0.45);" data-goto-monitor-review="${escapeHtml(u.id)}">
+                        ⚠️ Đối soát & mở đơn
+                      </button>
+                    ` : ''}
                     <button type="button" class="btn-violet" style="padding:4px 10px;font-size:11px;" data-topup-ctv="${u.id}" data-ctv-name="${escapeHtml(u.name)}">
                       + Nạp / Trừ ví
                     </button>
@@ -5118,6 +5171,15 @@ function bindAdminCtvEvents() {
   });
   document.getElementById('btnGotoStorageSetup')?.addEventListener('click', () => {
     switchView('admin_system');
+  });
+  document.getElementById('btnGotoMonitorReviews')?.addEventListener('click', () => {
+    switchView('admin_monitor');
+  });
+  document.querySelectorAll('[data-goto-monitor-review]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.adminMonitorCtvId = btn.dataset.gotoMonitorReview || '';
+      switchView('admin_monitor');
+    });
   });
   document.getElementById('btnNotifyCtvUpdate')?.addEventListener('click', async (ev) => {
     const btn = ev.currentTarget;
