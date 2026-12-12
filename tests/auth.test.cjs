@@ -3073,3 +3073,121 @@ test('notify-update forces mandatory cache-busted F5 for logged-in and returning
   assert.match(replaced[1], new RegExp(`_u=${ver + 20}`));
   assert.equal(reloaded, 0);
 });
+
+test('buff_sao supports separate Sale and Base package selections, exact saleId checkout, and clean fallback when sale slots expire', async t => {
+  const standardSource = financeSource();
+  const creates = [];
+  let saleSlots = 4;
+  let rejectSaleUpstream = false;
+  const server = await startTestServer(t, async (url, options) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname === '/api/settings') {
+      return { ok: true, status: 200, json: async () => ({ data: { is_send_task: true, is_send_buffsaoorder: true } }) };
+    }
+    if (pathname === '/api/buff-sao-price-packages' && searchParams.get('active') === '1') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [
+            { id: 2, quantity: 10000, total_price: 15000, original_price: 15000, effective_price: 15000, is_active: true, is_on_sale: false, sale: null, sales: [] },
+            {
+              id: 3,
+              quantity: 100000,
+              total_price: 100000,
+              original_price: 100000,
+              effective_price: saleSlots > 0 ? 80000 : 100000,
+              is_active: true,
+              // Even if upstream omits is_on_sale or sets it via sales[] array alone:
+              sales: saleSlots > 0
+                ? [{ id: 2, sale_price: 80000, slots_total: 30, slots_used: 30 - saleSlots, slots_remaining: saleSlots, status: 'active' }]
+                : [],
+            },
+          ],
+        }),
+      };
+    }
+    if (pathname === '/api/buff-sao-orders' && options.method === 'POST') {
+      const sent = JSON.parse(options.body);
+      creates.push(sent);
+      if (rejectSaleUpstream && sent.expect_sale) {
+        return { ok: false, status: 409, json: async () => ({ success: false, message: 'Gói sale đã hết lượt cho tài khoản này' }) };
+      }
+      const billed = sent.price_package_id === 3
+        ? (sent.expect_sale && sent.expect_package_sale_id === 2 ? 80000 : 100000)
+        : 15000;
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { id: 2100 + creates.length, total_price: billed, package_sale_id: sent.expect_package_sale_id } }) };
+    }
+    return standardSource(url, options);
+  }, {
+    seed: data => {
+      data.users.find(u => u.id === 'seller').balance = 500000;
+      data.settings.categoryMarkups = { ...data.settings.categoryMarkups, buff_sao: 1000 };
+    },
+  });
+
+  const { token, payload } = await prepareBuyer(server);
+  const cat = (await server.request('/api/catalog?scope=buff_sao&refresh=1', 'GET', token)).body;
+  const pkg3 = cat.catalog.buff_sao.find(p => p.id === 3);
+  assert.equal(pkg3.is_on_sale, true);
+  assert.equal(pkg3.total_price, 81000);
+  assert.equal(pkg3.base_price, 101000);
+  assert.equal(pkg3.sales.length, 1);
+  assert.equal(pkg3.sales[0].id, 2);
+  assert.equal(pkg3.sales[0].sale_price, 81000);
+  assert.equal(pkg3.sales[0]._admin, undefined);
+
+  // 1. Place Sale order on pkg #3 (expect_sale: true, expect_package_sale_id: 2)
+  const saleOrder = await server.request('/api/orders/place', 'POST', token, {
+    ...payload, category: 'buff_sao', price_package_id: 3, expect_sale: true, expect_package_sale_id: 2, expected_price: 81000, idempotency_key: crypto.randomUUID(),
+  });
+  assert.equal(saleOrder.status, 200);
+  assert.equal(saleOrder.body.order.requiresReview, false);
+  assert.equal(creates[0].expect_sale, true);
+  assert.equal(creates[0].expect_package_sale_id, 2);
+
+  // 2. Place Base-price order on the EXACT SAME pkg #3 (expect_sale: false, expect_package_sale_id: null)
+  const baseOrder = await server.request('/api/orders/place', 'POST', token, {
+    ...payload, category: 'buff_sao', price_package_id: 3, expect_sale: false, expect_package_sale_id: null, expected_price: 101000, idempotency_key: crypto.randomUUID(),
+  });
+  assert.equal(baseOrder.status, 200);
+  assert.equal(baseOrder.body.order.requiresReview, false);
+  assert.equal(creates[1].expect_sale, false);
+  assert.equal(creates[1].expect_package_sale_id, null);
+
+  // 3. Upstream rejects sale slot -> wallet refunded cleanly + returns PRICE_CHANGED so UI refreshes
+  rejectSaleUpstream = true;
+  const balBeforeReject = server.db.users.find(u => u.id === 'seller').balance;
+  const rejected = await server.request('/api/orders/place', 'POST', token, {
+    ...payload, category: 'buff_sao', price_package_id: 3, expect_sale: true, expect_package_sale_id: 2, expected_price: 81000, idempotency_key: crypto.randomUUID(),
+  });
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.body.code, 'PRICE_CHANGED');
+  assert.equal(server.db.users.find(u => u.id === 'seller').balance, balBeforeReject);
+
+  // 4. Requested saleId already sold out -> 409 PRICE_CHANGED before hitting upstream
+  rejectSaleUpstream = false;
+  saleSlots = 0;
+  const expired = await server.request('/api/orders/place', 'POST', token, {
+    ...payload, category: 'buff_sao', price_package_id: 3, expect_sale: true, expect_package_sale_id: 2, expected_price: 81000, idempotency_key: crypto.randomUUID(),
+  });
+  assert.equal(expired.status, 409);
+  assert.equal(expired.body.code, 'PRICE_CHANGED');
+
+  // 5. Client modal renders separate Sale and Base sections and picks Sale first
+  const { context, state, element } = createClient();
+  state.user = { role: 'ctv', balance: 500000 };
+  state.catalogData = {
+    systemStatus: { buff_sao: true },
+    catalog: { buff_sao: cat.catalog.buff_sao },
+  };
+  context.loadCatalog = async () => true;
+  Object.assign(element('appModalBody'), { querySelectorAll: () => [], querySelector: () => null });
+  await context.openCreateOrderModal('buff_sao');
+  assert.equal(state.modalOrder.price_mode, 'sale');
+  assert.equal(state.modalOrder.price_package_id, 3);
+  assert.equal(state.modalOrder.package_sale_id, 2);
+  assert.equal(state.modalOrder.quotedPrice, 81000);
+  assert.match(element('appModalBody').innerHTML, /Giá Sale đang mở/);
+  assert.match(element('appModalBody').innerHTML, /Giá thường/);
+});

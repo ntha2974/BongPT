@@ -76,6 +76,8 @@ const state = {
     fruit_preview_admin: null,
 
     price_package_id: null,
+    price_mode: 'base', // 'sale' | 'base'
+    package_sale_id: null,
     guest_book_message: '',
     gift_id: null,
     gift_plant_id: null,
@@ -824,12 +826,12 @@ async function loadCatalog(forceRefresh = false, scope = '', timeoutMs = 6500, o
       wl: merged.weeklyLimit,
       fc: (merged.catalog?.fruit_coin || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
       fb: (merged.catalog?.fruit_by_fruit || []).map(f => [f.id, f.unit_price, f.stock_quantity]),
-      bt: (merged.catalog?.buff_tim || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
-      views: (merged.catalog?.buff_luot_xem || []).map(p => [p.id, p.quantity, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
-      fan: (merged.catalog?.buff_fan || []).map(p => [p.id, p.quantity, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
-      bs: (merged.catalog?.buff_sao || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
-      gb: (merged.catalog?.guestbook || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
-      wb: (merged.catalog?.weather_buff || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining]),
+      bt: (merged.catalog?.buff_tim || []).map(p => [p.id, p.total_price, p.base_price, p.is_on_sale, (p.sales || []).map(s => [s.id, s.sale_price, s.slots_remaining])]),
+      views: (merged.catalog?.buff_luot_xem || []).map(p => [p.id, p.quantity, p.total_price, p.base_price, p.is_on_sale, (p.sales || []).map(s => [s.id, s.sale_price, s.slots_remaining])]),
+      fan: (merged.catalog?.buff_fan || []).map(p => [p.id, p.quantity, p.total_price, p.base_price, p.is_on_sale, (p.sales || []).map(s => [s.id, s.sale_price, s.slots_remaining])]),
+      bs: (merged.catalog?.buff_sao || []).map(p => [p.id, p.total_price, p.base_price, p.is_on_sale, (p.sales || []).map(s => [s.id, s.sale_price, s.slots_remaining])]),
+      gb: (merged.catalog?.guestbook || []).map(p => [p.id, p.total_price, p.base_price, p.is_on_sale, (p.sales || []).map(s => [s.id, s.sale_price, s.slots_remaining])]),
+      wb: (merged.catalog?.weather_buff || []).map(p => [p.id, p.total_price, p.base_price, p.is_on_sale, (p.sales || []).map(s => [s.id, s.sale_price, s.slots_remaining])]),
       fg: (merged.catalog?.farm_gift || []).map(g => [g.id, (g.packages || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining])]),
       mg: (merged.catalog?.mail_gift || []).map(g => [g.id, (g.packages || []).map(p => [p.id, p.total_price, p.is_on_sale, p.sale?.slots_remaining])]),
       cs: merged.coinStock?.quantity,
@@ -1937,7 +1939,24 @@ async function openCreateOrderModal(catKey, presetOptions = null) {
     state.modalOrder.coin_price_package_id = null;
   }
   if (Object.hasOwn(STANDARD_PACKAGE_UNITS, catKey)) {
-    state.modalOrder.price_package_id = cat[catKey]?.[0]?.id ?? null;
+    const stdPkgs = cat[catKey] || [];
+    const firstSaleEntry = (() => {
+      for (const p of stdPkgs) {
+        const list = Array.isArray(p.sales) && p.sales.length ? p.sales : (p.is_on_sale && p.sale ? [p.sale] : []);
+        const active = list.find(s => s && Number(s.slots_remaining ?? 1) > 0);
+        if (active) return { pkg: p, sale: active };
+      }
+      return null;
+    })();
+    if (firstSaleEntry) {
+      state.modalOrder.price_package_id = Number(firstSaleEntry.pkg.id);
+      state.modalOrder.price_mode = 'sale';
+      state.modalOrder.package_sale_id = firstSaleEntry.sale.id != null ? Number(firstSaleEntry.sale.id) : null;
+    } else {
+      state.modalOrder.price_package_id = stdPkgs[0]?.id ?? null;
+      state.modalOrder.price_mode = 'base';
+      state.modalOrder.package_sale_id = null;
+    }
   } else if (catKey === 'mail_gift' && cat.mail_gift?.length) {
     state.modalOrder.gift_id = cat.mail_gift[0].id;
     state.modalOrder.gift_plant_id = cat.mail_gift[0].packages?.[0]?.id || null;
@@ -2122,27 +2141,86 @@ function renderCreateOrderModalBody() {
     const pkgs = catalog[catKey] || [];
     hasOrderableItem = pkgs.length > 0;
     const unitTxt = STANDARD_PACKAGE_UNITS[catKey];
+    const saleEntries = [];
+    for (const p of pkgs) {
+      const list = Array.isArray(p.sales) && p.sales.length
+        ? p.sales
+        : (p.is_on_sale && p.sale ? [p.sale] : []);
+      for (const s of list) {
+        if (s && Number(s.slots_remaining ?? 1) > 0) {
+          saleEntries.push({ pkg: p, sale: s });
+        }
+      }
+    }
+    // If previously selected sale expired/ran out of slots, smoothly fall back to base mode on the same package
+    if (state.modalOrder.price_mode === 'sale') {
+      const stillValid = saleEntries.some(e =>
+        Number(e.pkg.id) === Number(state.modalOrder.price_package_id) &&
+        (state.modalOrder.package_sale_id == null || Number(e.sale.id) === Number(state.modalOrder.package_sale_id))
+      );
+      if (!stillValid) {
+        state.modalOrder.price_mode = 'base';
+        state.modalOrder.package_sale_id = null;
+      }
+    }
+    if (!pkgs.some(p => Number(p.id) === Number(state.modalOrder.price_package_id)) && pkgs.length > 0) {
+      state.modalOrder.price_package_id = Number(pkgs[0].id);
+      state.modalOrder.price_mode = 'base';
+      state.modalOrder.package_sale_id = null;
+    }
+
+    const saleSectionHtml = saleEntries.length > 0 ? `
+      <div style="margin-bottom:12px;">
+        <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">
+          <span class="badge-tag amber" style="font-weight:700;">🔥 Giá Sale đang mở</span>
+          <span style="font-size:11.5px;color:var(--color-fog-veil);">Số lượng slot có hạn</span>
+        </div>
+        <div class="pkg-picker-list">
+          ${saleEntries
+            .map(({ pkg: p, sale: s }) => {
+              const isSel = state.modalOrder.price_mode === 'sale' &&
+                Number(state.modalOrder.price_package_id) === Number(p.id) &&
+                (state.modalOrder.package_sale_id == null || Number(state.modalOrder.package_sale_id) === Number(s.id));
+              const salePrice = Number(s.sale_price ?? p.total_price);
+              const origPrice = Number(s.original_price ?? p.base_price ?? p.original_price ?? p.total_price);
+              return `
+                <button type="button" aria-pressed="${isSel}" class="pkg-picker-card ${isSel ? 'is-selected' : ''}" style="${isSel ? 'border-color:#d97706;' : 'border-color:rgba(217,119,6,0.35);'}" data-modal-std-pkg="${p.id}" data-modal-std-mode="sale" data-modal-std-sale="${s.id ?? ''}">
+                  <span style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                    <strong style="color:var(--color-pure-white);font-size:14px;">${catKey === 'weather_buff' ? '☁️ ' : ''}${formatNum(p.quantity)} ${unitTxt}</strong>
+                    <span class="badge-tag amber">Còn ${formatNum(s.slots_remaining ?? 0)} slot</span>
+                  </span>
+                  <span style="display:flex;align-items:baseline;gap:8px;">
+                    <span style="font-weight:700;color:#b45309;font-size:15px;">${formatVnd(salePrice)}</span>
+                    ${origPrice > salePrice ? `<span style="text-decoration:line-through;font-size:11px;color:var(--color-fog-veil);">${formatVnd(origPrice)}</span>` : ''}
+                  </span>
+                </button>
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    ` : '';
 
     categoryFormHtml = `
       <div>
-        <label style="font-size:12px;color:var(--color-moon-mist);display:block;margin-bottom:6px;">Chọn gói số lượng${catKey === 'weather_buff' ? ' (Buff Thời Tiết)' : ''}:</label>
         ${
           pkgs.length === 0
             ? `<div style="padding:14px;background:rgba(228,109,76,0.14);border-radius:8px;color:#ab334a;">Hiện chưa có gói giá đang mở cho danh mục này.</div>`
             : `
+          ${saleSectionHtml}
+          <label style="font-size:12px;color:var(--color-moon-mist);display:block;margin-bottom:6px;">${saleEntries.length > 0 ? '🏷️ Giá thường (tất cả gói):' : `Chọn gói số lượng${catKey === 'weather_buff' ? ' (Buff Thời Tiết)' : ''}:`}</label>
           <div class="pkg-picker-list">
             ${pkgs
               .map((p) => {
-                const isSel = Number(state.modalOrder.price_package_id) === Number(p.id);
+                const isSel = state.modalOrder.price_mode !== 'sale' && Number(state.modalOrder.price_package_id) === Number(p.id);
+                const basePrice = Number(p.base_price ?? (saleEntries.length > 0 ? (p.original_price ?? p.total_price) : p.total_price));
                 return `
-                  <button type="button" aria-pressed="${isSel}" class="pkg-picker-card ${isSel ? 'is-selected' : ''}" data-modal-std-pkg="${p.id}">
+                  <button type="button" aria-pressed="${isSel}" class="pkg-picker-card ${isSel ? 'is-selected' : ''}" data-modal-std-pkg="${p.id}" data-modal-std-mode="base">
                     <span style="display:flex;justify-content:space-between;align-items:center;">
                       <strong style="color:var(--color-pure-white);font-size:14px;">${catKey === 'weather_buff' ? '☁️ ' : ''}${formatNum(p.quantity)} ${unitTxt}</strong>
-                      ${p.is_on_sale && p.sale ? `<span class="badge-tag amber">Còn ${p.sale.slots_remaining} slot</span>` : ''}
                     </span>
                     <span style="display:flex;align-items:baseline;gap:8px;">
-                      <span style="font-weight:700;color:#236f60;font-size:15px;">${formatVnd(p.total_price)}</span>
-                      ${p.is_on_sale ? `<span style="text-decoration:line-through;font-size:11px;color:var(--color-fog-veil);">${formatVnd(p.original_price)}</span>` : ''}
+                      <span style="font-weight:700;color:#236f60;font-size:15px;">${formatVnd(basePrice)}</span>
                     </span>
                   </button>
                 `;
@@ -2451,10 +2529,14 @@ function bindCreateOrderModalEvents() {
     });
   });
 
-  // Standard packages (Buff Tim, Buff Sao, Guestbook)
+  // Standard packages (Buff Tim, Buff Sao, Buff Lượt xem, Buff Fan, Weather, Guestbook)
   body.querySelectorAll('[data-modal-std-pkg]').forEach((card) => {
     card.addEventListener('click', () => {
       state.modalOrder.price_package_id = Number(card.dataset.modalStdPkg);
+      state.modalOrder.price_mode = card.dataset.modalStdMode === 'sale' ? 'sale' : 'base';
+      state.modalOrder.package_sale_id = card.dataset.modalStdMode === 'sale' && card.dataset.modalStdSale
+        ? Number(card.dataset.modalStdSale)
+        : null;
       renderCreateOrderModalBody();
     });
   });
@@ -2580,7 +2662,17 @@ function updateCreateOrderModalPrice() {
     price = state.modalOrder.fruit_preview_price || 0;
   } else if (Object.hasOwn(STANDARD_PACKAGE_UNITS, cat)) {
     const pkg = (catalog[cat] || []).find((p) => Number(p.id) === Number(state.modalOrder.price_package_id));
-    price = pkg?.total_price || 0;
+    if (pkg) {
+      if (state.modalOrder.price_mode === 'sale') {
+        const list = Array.isArray(pkg.sales) && pkg.sales.length ? pkg.sales : (pkg.sale ? [pkg.sale] : []);
+        const matched = state.modalOrder.package_sale_id != null
+          ? list.find(s => Number(s.id) === Number(state.modalOrder.package_sale_id))
+          : list[0];
+        price = matched?.sale_price ?? pkg.total_price ?? 0;
+      } else {
+        price = pkg.base_price ?? pkg.total_price ?? 0;
+      }
+    }
   } else if (cat === 'farm_gift' || cat === 'mail_gift') {
     const gObj = (catalog[cat] || []).find((g) => Number(g.id) === Number(state.modalOrder.gift_id));
     const pObj = (gObj?.packages || []).find((p) => Number(p.id) === Number(state.modalOrder.gift_plant_id));
@@ -2755,7 +2847,8 @@ async function submitModalOrder(confirmDuplicate = false) {
     payload.mutation_list = m.fruit_variant_mode === 'specify' ? m.fruit_mutation_list : [];
   } else if (Object.hasOwn(STANDARD_PACKAGE_UNITS, m.category)) {
     payload.price_package_id = m.price_package_id;
-    payload.expect_sale = true;
+    payload.expect_sale = m.price_mode === 'sale';
+    payload.expect_package_sale_id = m.price_mode === 'sale' ? (m.package_sale_id ?? null) : null;
     if (m.category === 'guestbook') {
       payload.guest_book_message = m.guest_book_message;
     }

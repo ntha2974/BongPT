@@ -2837,43 +2837,74 @@ function resolveActiveSale(pkg) {
       : pkg.sale
         ? [pkg.sale]
         : [];
-  const activeSales = salesList.filter(s => s && Number(s.slots_remaining ?? 1) > 0 && (!s.status || s.status === 'active'));
-  const primary = activeSales[0] || (pkg.sale && Number(pkg.sale.slots_remaining ?? 1) > 0 ? pkg.sale : null);
-  const isOnSale = enabled(pkg.is_on_sale) && (
-    salesList.length > 0
-      ? primary !== null
-      : pkg.effective_price != null && Number(pkg.effective_price) < Number(pkg.original_price ?? pkg.total_price ?? 0)
+  const activeSales = salesList
+    .filter(s => s && Number(s.slots_remaining ?? 1) > 0 && (!s.status || s.status === 'active'))
+    .sort((a, b) => Number(a.sale_price ?? Infinity) - Number(b.sale_price ?? Infinity));
+  if (activeSales.length === 0 && pkg.sale && Number(pkg.sale.slots_remaining ?? 1) > 0 && (!pkg.sale.status || pkg.sale.status === 'active')) {
+    activeSales.push(pkg.sale);
+  }
+  const primary = activeSales[0] || null;
+  const isOnSale = activeSales.length > 0 || (
+    enabled(pkg.is_on_sale) &&
+    salesList.length === 0 &&
+    pkg.effective_price != null &&
+    Number(pkg.effective_price) < Number(pkg.original_price ?? pkg.total_price ?? 0)
   );
-  return { isOnSale, sale: primary };
+  return { isOnSale, sale: primary, activeSales };
 }
 
-function resolvePackageOrderPricing(categoryKey, pkg, tierMarkupPercent = 0, productPrices = null, expectSale = true) {
-  const { isOnSale, sale } = resolveActiveSale(pkg);
-  const useSale = expectSale !== false && isOnSale && (
-    sale !== null ||
-    (pkg.effective_price != null && Number(pkg.effective_price) < Number(pkg.original_price ?? pkg.total_price ?? 0))
-  );
+function resolvePackageOrderPricing(categoryKey, pkg, tierMarkupPercent = 0, productPrices = null, expectSale = true, requestedSaleId = null) {
+  const { isOnSale, sale: primarySale, activeSales } = resolveActiveSale(pkg);
   const rawBaseCost = Number(pkg.original_price ?? pkg.total_price ?? 0);
+  const wantSpecificSale = expectSale !== false && requestedSaleId !== undefined && requestedSaleId !== null && requestedSaleId !== '';
+  const matchedSale = wantSpecificSale
+    ? activeSales.find(s => Number(s.id) === Number(requestedSaleId)) || null
+    : primarySale;
+  const requestedSaleMissing = wantSpecificSale && !matchedSale;
+  const useSale = expectSale !== false && !requestedSaleMissing && isOnSale && (
+    matchedSale !== null ||
+    (!wantSpecificSale && pkg.effective_price != null && Number(pkg.effective_price) < rawBaseCost)
+  );
   const rawEffectiveCost = Number(
     useSale
-      ? (sale?.sale_price ?? pkg.effective_price ?? pkg.total_price ?? 0)
+      ? (matchedSale?.sale_price ?? pkg.effective_price ?? pkg.total_price ?? 0)
       : (pkg.total_price ?? pkg.original_price ?? 0)
   );
   const calc = getPackageSellingPrice(categoryKey, pkg.id, rawEffectiveCost, rawBaseCost, tierMarkupPercent, productPrices);
-  const saleId = useSale && sale?.id != null && Number.isSafeInteger(Number(sale.id)) && Number(sale.id) > 0
-    ? Number(sale.id)
+  const saleId = useSale && matchedSale?.id != null && Number.isSafeInteger(Number(matchedSale.id)) && Number(matchedSale.id) > 0
+    ? Number(matchedSale.id)
     : null;
   return {
     calc,
     isOnSale: useSale,
-    sale: useSale ? sale : null,
+    sale: useSale ? matchedSale : null,
     saleId,
+    activeSales,
+    requestedSaleMissing,
   };
 }
 
 function buildPublicPackage(pkg, categoryKey, isAdmin, tierMarkupPercent, productPrices) {
   if (!Number.isSafeInteger(Number(pkg.id)) || Number(pkg.id) <= 0) throw new Error('Mã gói nguồn không hợp lệ.');
-  const { calc, isOnSale, sale } = resolvePackageOrderPricing(categoryKey, pkg, tierMarkupPercent, productPrices, true);
+  const { calc, isOnSale, sale, activeSales } = resolvePackageOrderPricing(categoryKey, pkg, tierMarkupPercent, productPrices, true);
+  const basePricing = resolvePackageOrderPricing(categoryKey, pkg, tierMarkupPercent, productPrices, false);
+  const rawBaseCost = Number(pkg.original_price ?? pkg.total_price ?? 0);
+
+  const publicSales = activeSales.map(s => {
+    const sCost = Number(s.sale_price ?? pkg.effective_price ?? pkg.total_price ?? 0);
+    const sCalc = getPackageSellingPrice(categoryKey, pkg.id, sCost, rawBaseCost, tierMarkupPercent, productPrices);
+    return {
+      id: Number(s.id),
+      sale_price: sCalc.sellEffective,
+      original_price: basePricing.calc.sellEffective,
+      slots_total: s.slots_total,
+      slots_used: s.slots_used,
+      slots_remaining: s.slots_remaining,
+      title: s.title,
+      status: s.status,
+      ...(isAdmin ? { _admin: { cost_effective: sCalc.costEffective, profit: sCalc.profit } } : {}),
+    };
+  });
 
   const result = {
     id: Number(pkg.id),
@@ -2884,9 +2915,10 @@ function buildPublicPackage(pkg, categoryKey, isAdmin, tierMarkupPercent, produc
     // CTV ONLY sees the final selling price as the standard package price!
     total_price: calc.sellEffective,
     effective_price: calc.sellEffective,
+    base_price: basePricing.calc.sellEffective,
     original_price: calc.sellOriginal,
     sale: isOnSale && sale
-      ? {
+      ? (publicSales[0] || {
         id: sale.id,
         sale_price: calc.sellEffective,
         slots_total: sale.slots_total,
@@ -2894,8 +2926,9 @@ function buildPublicPackage(pkg, categoryKey, isAdmin, tierMarkupPercent, produc
         slots_remaining: sale.slots_remaining,
         title: sale.title,
         status: sale.status,
-      }
+      })
       : null,
+    sales: publicSales,
   };
 
   // ONLY Admin receives the underlying HoanNguyen cost & profit numbers
@@ -2903,6 +2936,7 @@ function buildPublicPackage(pkg, categoryKey, isAdmin, tierMarkupPercent, produc
     result._admin = {
       cost_effective: calc.costEffective,
       cost_original: calc.costOriginal,
+      cost_base: basePricing.calc.costEffective,
       profit: calc.profit,
       has_custom_override: calc.hasCustomOverride,
     };
@@ -3869,7 +3903,11 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         tiers.find((t) => t.is_default) ||
         tiers[0];
       const tierMarkup = Number(selectedTier?.markup_percent || 0);
-      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing('fruit_coin', pkg, tierMarkup, user.productPrices, expect_sale !== false);
+      const priced = resolvePackageOrderPricing('fruit_coin', pkg, tierMarkup, user.productPrices, expect_sale !== false, expect_package_sale_id);
+      if (priced.requestedSaleMissing) {
+        return res.status(409).json({ success: false, code: 'PRICE_CHANGED', message: 'Gói Sale đã hết slot hoặc vừa thay đổi giá. Vui lòng chọn lại gói khác!' });
+      }
+      const { calc, isOnSale: useSale, saleId } = priced;
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
 
@@ -3926,7 +3964,11 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
       if (!pkg || !enabled(pkg.is_active)) {
         return res.status(400).json({ success: false, message: 'Gói Buff Tim không hợp lệ.' });
       }
-      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing('buff_tim', pkg, 0, user.productPrices, expect_sale !== false);
+      const priced = resolvePackageOrderPricing('buff_tim', pkg, 0, user.productPrices, expect_sale !== false, expect_package_sale_id);
+      if (priced.requestedSaleMissing) {
+        return res.status(409).json({ success: false, code: 'PRICE_CHANGED', message: 'Gói Sale đã hết slot hoặc vừa thay đổi giá. Vui lòng chọn lại gói khác!' });
+      }
+      const { calc, isOnSale: useSale, saleId } = priced;
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
       orderSummary = `Buff ${Number(pkg.quantity).toLocaleString('vi-VN')} Tim${useSale ? ' (Sale)' : ''}`;
@@ -3948,7 +3990,11 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         !Number.isSafeInteger(Number(pkg.quantity)) || Number(pkg.quantity) <= 0) {
         return res.status(400).json({ success: false, message: 'Gói lượt xem hồ sơ không hợp lệ.' });
       }
-      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing(category, pkg, 0, user.productPrices, expect_sale !== false);
+      const priced = resolvePackageOrderPricing(category, pkg, 0, user.productPrices, expect_sale !== false, expect_package_sale_id);
+      if (priced.requestedSaleMissing) {
+        return res.status(409).json({ success: false, code: 'PRICE_CHANGED', message: 'Gói Sale đã hết slot hoặc vừa thay đổi giá. Vui lòng chọn lại gói khác!' });
+      }
+      const { calc, isOnSale: useSale, saleId } = priced;
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
       selectedPackageQuantity = Number(pkg.quantity);
@@ -3969,7 +4015,11 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         !Number.isSafeInteger(Number(pkg.quantity)) || Number(pkg.quantity) <= 0) {
         return res.status(400).json({ success: false, message: 'Gói Tăng Fan không hợp lệ.' });
       }
-      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing(category, pkg, 0, user.productPrices, expect_sale !== false);
+      const priced = resolvePackageOrderPricing(category, pkg, 0, user.productPrices, expect_sale !== false, expect_package_sale_id);
+      if (priced.requestedSaleMissing) {
+        return res.status(409).json({ success: false, code: 'PRICE_CHANGED', message: 'Gói Sale đã hết slot hoặc vừa thay đổi giá. Vui lòng chọn lại gói khác!' });
+      }
+      const { calc, isOnSale: useSale, saleId } = priced;
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
       selectedPackageQuantity = Number(pkg.quantity);
@@ -3990,7 +4040,11 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
       if (!pkg || !enabled(pkg.is_active)) {
         return res.status(400).json({ success: false, message: 'Gói Buff Sao không hợp lệ.' });
       }
-      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing('buff_sao', pkg, 0, user.productPrices, expect_sale !== false);
+      const priced = resolvePackageOrderPricing('buff_sao', pkg, 0, user.productPrices, expect_sale !== false, expect_package_sale_id);
+      if (priced.requestedSaleMissing) {
+        return res.status(409).json({ success: false, code: 'PRICE_CHANGED', message: 'Gói Sale đã hết slot hoặc vừa thay đổi giá. Vui lòng chọn lại gói khác!' });
+      }
+      const { calc, isOnSale: useSale, saleId } = priced;
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
       orderSummary = `Buff ${Number(pkg.quantity).toLocaleString('vi-VN')} Sao${useSale ? ' (Sale)' : ''}`;
@@ -4014,7 +4068,11 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
       if (typeof guest_book_message !== 'string' || !guest_book_message.trim() || guest_book_message.length > 100) {
         return res.status(400).json({ success: false, message: 'Vui lòng nhập nội dung bài viết lưu bút.' });
       }
-      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing('guestbook', pkg, 0, user.productPrices, expect_sale !== false);
+      const priced = resolvePackageOrderPricing('guestbook', pkg, 0, user.productPrices, expect_sale !== false, expect_package_sale_id);
+      if (priced.requestedSaleMissing) {
+        return res.status(409).json({ success: false, code: 'PRICE_CHANGED', message: 'Gói Sale đã hết slot hoặc vừa thay đổi giá. Vui lòng chọn lại gói khác!' });
+      }
+      const { calc, isOnSale: useSale, saleId } = priced;
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
       orderSummary = `Bài viết ${Number(pkg.quantity).toLocaleString('vi-VN')} lượt${useSale ? ' (Sale)' : ''}`;
@@ -4040,7 +4098,11 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
           message: 'Gói quà tặng hiện không hoạt động hoặc không tồn tại.',
         });
       }
-      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing(category, plantPkg, 0, user.productPrices, expect_sale !== false);
+      const priced = resolvePackageOrderPricing(category, plantPkg, 0, user.productPrices, expect_sale !== false, expect_package_sale_id);
+      if (priced.requestedSaleMissing) {
+        return res.status(409).json({ success: false, code: 'PRICE_CHANGED', message: 'Gói Sale đã hết slot hoặc vừa thay đổi giá. Vui lòng chọn lại gói khác!' });
+      }
+      const { calc, isOnSale: useSale, saleId } = priced;
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
       orderSummary = `${gift.item?.name || 'Quà'} × ${Number(plantPkg.quantity).toLocaleString('vi-VN')}${useSale ? ' (Sale)' : ''}`;
@@ -4064,7 +4126,11 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
         return res.status(400).json({ success: false, message: 'Gói Buff Thời Tiết không hợp lệ hoặc đang tạm ngưng.' });
       }
       selectedWeatherPkg = pkg;
-      const { calc, isOnSale: useSale, saleId } = resolvePackageOrderPricing('weather_buff', pkg, 0, user.productPrices, expect_sale !== false);
+      const priced = resolvePackageOrderPricing('weather_buff', pkg, 0, user.productPrices, expect_sale !== false, expect_package_sale_id);
+      if (priced.requestedSaleMissing) {
+        return res.status(409).json({ success: false, code: 'PRICE_CHANGED', message: 'Gói Sale đã hết slot hoặc vừa thay đổi giá. Vui lòng chọn lại gói khác!' });
+      }
+      const { calc, isOnSale: useSale, saleId } = priced;
       costPrice = calc.costEffective;
       sellPrice = calc.sellEffective;
       orderSummary = `Gói ${Number(pkg.quantity).toLocaleString('vi-VN')} lần (Chưa chọn thời tiết)${useSale ? ' [Sale]' : ''}`;
@@ -4246,10 +4312,18 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
     if (intent && storageHealthy) {
       releaseIntent(intent, 'Nguồn từ chối đơn; đã trả khoản giữ tiền.');
       intent.status = 'rejected';
-      intent.responseStatus = 400;
-      intent.response = { success: false, message: 'Nguồn đã từ chối đơn. Khoản giữ tiền đã được trả lại.' };
+      const upstreamReason = String(err.data?.message || err.message || '');
+      const isSaleRejection = /(sale|slot|giá|price|hết lượt|hết suất|khuyến mãi)/i.test(upstreamReason);
+      intent.responseStatus = isSaleRejection ? 409 : 400;
+      intent.response = isSaleRejection
+        ? {
+          success: false,
+          code: 'PRICE_CHANGED',
+          message: 'Gói Sale hiện đã hết slot hoặc không còn áp dụng cho đơn này. Tiền đã được hoàn lại ví — vui lòng chọn gói Sale khác hoặc gói Giá thường!',
+        }
+        : { success: false, message: 'Nguồn đã từ chối đơn. Khoản giữ tiền đã được trả lại.' };
       req.needsSave = true;
-      return res.status(400).json(intent.response);
+      return res.status(intent.responseStatus).json(intent.response);
     }
     res.status(err.status === 503 ? 503 : 400).json({
       success: false,
