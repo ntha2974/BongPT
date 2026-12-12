@@ -389,7 +389,52 @@ function setCtvMaintenanceOverlay(active, message = 'Hệ thống ebongiu đang 
   }
 }
 
-function setCtvUpdateBanner(visible) {
+const APPLIED_UPDATE_VER_KEY = 'ebongiu_applied_update_ver';
+let pendingForcedReloadVer = 0;
+
+function readAppliedUpdateVersion() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(APPLIED_UPDATE_VER_KEY) : null;
+    const n = Number(raw || 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeAppliedUpdateVersion(ver) {
+  const n = Number(ver || 0);
+  if (!Number.isFinite(n) || n <= 0) return;
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(APPLIED_UPDATE_VER_KEY, String(n));
+  } catch {}
+}
+
+function cleanupForcedUpdateQueryParam() {
+  let didAutoUpdate = false;
+  try {
+    if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('ebongiu_just_updated') === '1') {
+      sessionStorage.removeItem('ebongiu_just_updated');
+      didAutoUpdate = true;
+    }
+  } catch {}
+  try {
+    if (typeof window !== 'undefined' && window.location?.search) {
+      const u = new URL(window.location.href);
+      if (u.searchParams.has('_u')) {
+        didAutoUpdate = true;
+        u.searchParams.delete('_u');
+        if (typeof window.history?.replaceState === 'function') {
+          const next = u.pathname + (u.searchParams.toString() ? `?${u.searchParams.toString()}` : '') + u.hash;
+          window.history.replaceState(null, '', next);
+        }
+      }
+    }
+  } catch {}
+  return didAutoUpdate;
+}
+
+function setCtvUpdateBanner(visible, autoReloading = false) {
   if (state.user?.role === 'admin') visible = false;
   if (typeof document === 'undefined' || !document.body) return;
   let bar = document.getElementById('ebongiuCtvUpdateBanner');
@@ -397,17 +442,74 @@ function setCtvUpdateBanner(visible) {
     if (bar) bar.remove();
     return;
   }
-  if (bar) return;
-  bar = document.createElement('button');
-  bar.id = 'ebongiuCtvUpdateBanner';
-  bar.type = 'button';
-  bar.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:99998;background:linear-gradient(90deg,#b72f66,#c8487d);color:white;border:1px solid rgba(196,181,253,0.75);border-radius:999px;padding:10px 22px;font-size:13.5px;font-weight:700;cursor:pointer;box-shadow:0 12px 32px rgba(79,70,229,0.55);display:flex;align-items:center;gap:8px;max-width:calc(100vw - 24px);text-align:center;';
-  bar.textContent = '🔄 Có cập nhật từ ebongiu, vui lòng bấm vào dòng này';
-  bar.addEventListener('click', () => {
-    try { sessionStorage.removeItem('ebongiu_catalog_cache'); } catch {}
-    window.location.reload();
-  });
-  document.body.appendChild(bar);
+  if (!bar) {
+    bar = document.createElement('button');
+    bar.id = 'ebongiuCtvUpdateBanner';
+    bar.type = 'button';
+    bar.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:99998;background:linear-gradient(90deg,#b72f66,#c8487d);color:white;border:1px solid rgba(196,181,253,0.75);border-radius:999px;padding:10px 22px;font-size:13.5px;font-weight:700;cursor:pointer;box-shadow:0 12px 32px rgba(79,70,229,0.55);display:flex;align-items:center;gap:8px;max-width:calc(100vw - 24px);text-align:center;';
+    bar.addEventListener('click', () => {
+      try { sessionStorage.removeItem('ebongiu_catalog_cache'); } catch {}
+      try { window.location.reload(); } catch {}
+    });
+    document.body.appendChild(bar);
+  }
+  bar.textContent = autoReloading
+    ? '🔄 Bông đã cập nhật phiên bản mới cho bạn — đang tự động tải lại trang...'
+    : '🔄 Bông đã cập nhật phiên bản mới cho bạn';
+}
+
+function triggerForcedCtvReload(remoteVer) {
+  const ver = Number(remoteVer || 0);
+  if (!Number.isFinite(ver) || ver <= 0) return false;
+  if (state.user?.role === 'admin') {
+    writeAppliedUpdateVersion(ver);
+    state.seenUpdateVersion = ver;
+    return false;
+  }
+  const applied = readAppliedUpdateVersion();
+  if (applied >= ver) {
+    state.seenUpdateVersion = Math.max(Number(state.seenUpdateVersion || 0), ver);
+    return false;
+  }
+  // Never interrupt an active order placement POST; defer reload until POST completes.
+  if (state.submittingOrder) {
+    pendingForcedReloadVer = Math.max(pendingForcedReloadVer, ver);
+    setCtvUpdateBanner(true, true);
+    return true;
+  }
+  pendingForcedReloadVer = 0;
+  writeAppliedUpdateVersion(ver);
+  state.seenUpdateVersion = ver;
+  try {
+    sessionStorage.removeItem('ebongiu_catalog_cache');
+    sessionStorage.setItem('ebongiu_just_updated', '1');
+  } catch {}
+  setCtvUpdateBanner(true, true);
+
+  const performReload = () => {
+    try {
+      if (typeof window !== 'undefined' && window.location) {
+        if (typeof window.location.replace === 'function' && window.location.href && /^https?:\/\//i.test(window.location.href)) {
+          const nextUrl = new URL(window.location.href);
+          nextUrl.searchParams.set('_u', String(ver));
+          window.location.replace(nextUrl.toString());
+          return;
+        }
+        if (typeof window.location.reload === 'function') {
+          window.location.reload();
+        }
+      }
+    } catch {
+      try { window.location.reload(); } catch {}
+    }
+  };
+
+  if (typeof setTimeout === 'function') {
+    setTimeout(performReload, 450);
+  } else {
+    performReload();
+  }
+  return true;
 }
 
 // ============================================================================
@@ -501,8 +603,17 @@ async function initAuth() {
       const r = await apiFetch('/api/auth/me');
       if (r.success && r.user) {
         state.user = r.user;
-        if (r.updateVersion !== undefined && state.seenUpdateVersion == null) {
-          state.seenUpdateVersion = Number(r.updateVersion || 0);
+        if (r.updateVersion !== undefined) {
+          const remoteVer = Number(r.updateVersion || 0);
+          if (r.user.role === 'admin') {
+            writeAppliedUpdateVersion(remoteVer);
+            state.seenUpdateVersion = remoteVer;
+          } else if (triggerForcedCtvReload(remoteVer)) {
+            updateShellAuthUI();
+            return;
+          } else if (state.seenUpdateVersion == null) {
+            state.seenUpdateVersion = remoteVer;
+          }
         }
         updateShellAuthUI();
         return;
@@ -532,12 +643,21 @@ async function loginWithCredentials(identifier, password) {
     clearAuthState();
     state.token = r.token;
     state.user = r.user;
-    if (r.updateVersion !== undefined) {
-      state.seenUpdateVersion = Number(r.updateVersion || 0);
-    }
     sessionStorage.setItem('ebongiu_token', r.token);
     const passwordInput = document.getElementById('gateLoginPw');
     if (passwordInput) passwordInput.value = '';
+    if (r.updateVersion !== undefined) {
+      const remoteVer = Number(r.updateVersion || 0);
+      if (r.user.role === 'admin') {
+        writeAppliedUpdateVersion(remoteVer);
+        state.seenUpdateVersion = remoteVer;
+      } else if (triggerForcedCtvReload(remoteVer)) {
+        updateShellAuthUI();
+        return;
+      } else {
+        state.seenUpdateVersion = remoteVer;
+      }
+    }
     showToast(`Chào mừng ${r.user.name}!`);
     updateShellAuthUI();
     await loadInitialAppData();
@@ -2658,6 +2778,7 @@ async function submitModalOrder(confirmDuplicate = false) {
     btn.textContent = '⏳ Đang xác thực giá & gửi đơn...';
   }
 
+  state.submittingOrder = true;
   try {
     const r = await apiFetch('/api/orders/place', 'POST', payload);
     if (r.needs_confirmation && r.code === 'duplicate_customer') {
@@ -2734,6 +2855,11 @@ async function submitModalOrder(confirmDuplicate = false) {
     } else if (btn) {
       btn.disabled = false;
       btn.textContent = isWeather ? 'Xác Nhận Tạo Gói →' : 'Lưu & Chạy Đơn Hàng →';
+    }
+  } finally {
+    state.submittingOrder = false;
+    if (pendingForcedReloadVer) {
+      triggerForcedCtvReload(pendingForcedReloadVer);
     }
   }
 }
@@ -5204,7 +5330,8 @@ function bindAdminCtvEvents() {
     btn.textContent = '⏳ Đang gửi...';
     try {
       const r = await apiFetch('/api/admin/notify-update', 'POST');
-      showToast(r.message || 'Đã gửi thông báo cập nhật cho CTV!');
+      if (r.updateVersion) writeAppliedUpdateVersion(r.updateVersion);
+      showToast(r.message || 'Đã kích hoạt lệnh tự động F5 cập nhật cho toàn bộ CTV!');
     } catch (err) {
       showToast(err.message);
     } finally {
@@ -5595,6 +5722,7 @@ function bindGlobalEvents() {
     try {
       const result = await apiFetch('/api/auth/me');
       if (result.user) { state.user = result.user; updateShellAuthUI(); }
+      if (result.updateVersion && result.user?.role !== 'admin' && triggerForcedCtvReload(result.updateVersion)) return;
       if (state.currentView === 'admin_monitor' && state.user?.role === 'admin' && !isUserTypingOrModalOpen()) {
         await loadAdminMonitor(true);
       } else if ((ORDER_VIEWS.includes(state.currentView) || state.currentView === 'order_history' || (state.currentView === 'dashboard' && (state.orderStats?.active_orders || 0) > 0)) && !isUserTypingOrModalOpen()) {
@@ -5604,12 +5732,22 @@ function bindGlobalEvents() {
     } catch {}
   }, 60000);
 
-  // Ultra-light maintenance & update check every 25s for CTVs (zero DB load, saves ~60% ping bandwidth)
+  // Ultra-light maintenance & mandatory auto-F5 update check every 25s (applies to logged-in CTVs AND unlogged-in login screen!)
   const checkCtvMaintenance = async () => {
-    if (!state.token || state.user?.role === 'admin' || document.hidden) return;
+    if (state.user?.role === 'admin' || document.hidden) return;
     try {
       const p = await fetch('/api/ping', { headers: { Accept: 'application/json' } }).then(r => r.json()).catch(() => null);
       if (!p) return;
+      const remoteVer = Number(p.updateVersion || 0);
+      if (!state.token) {
+        if (remoteVer > 0) {
+          const activeId = typeof document !== 'undefined' ? document.activeElement?.id : '';
+          if (activeId !== 'gateLoginId' && activeId !== 'gateLoginPw') {
+            triggerForcedCtvReload(remoteVer);
+          }
+        }
+        return;
+      }
       if (p.maintenance) {
         setCtvMaintenanceOverlay(true, 'Hệ thống ebongiu đang bảo trì');
       } else if (state.maintenanceLocked) {
@@ -5617,16 +5755,13 @@ function bindGlobalEvents() {
         await initAuth();
         if (state.user) await loadInitialAppData();
       }
-      const remoteVer = Number(p.updateVersion || 0);
       if (p.pricingVersion && p.pricingVersion !== state.lastFullPricingVersion && state.user?.role === 'ctv' &&
           !state.maintenanceLocked && !state.loadingCatalog && !isUserTypingOrModalOpen()) {
         await loadCatalog(false, catalogSummaryScope());
         if (!isUserTypingOrModalOpen() && (ORDER_VIEWS.includes(state.currentView) || state.currentView === 'dashboard')) renderCurrentView();
       }
-      if (state.seenUpdateVersion == null) {
-        state.seenUpdateVersion = remoteVer;
-      } else if (remoteVer > state.seenUpdateVersion && !state.maintenanceLocked) {
-        setCtvUpdateBanner(true);
+      if (remoteVer > 0 && !state.maintenanceLocked) {
+        triggerForcedCtvReload(remoteVer);
       }
     } catch {}
   };
@@ -5654,7 +5789,7 @@ function bindGlobalEvents() {
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', async () => {
       if (document.hidden) return;
-      if (state.token && state.user?.role !== 'admin') await checkCtvMaintenance();
+      if (state.user?.role !== 'admin') await checkCtvMaintenance();
       if (!state.user || state.maintenanceLocked) return;
       const intervalMs = state.user.role === 'admin' ? 60 * 1000 : 10 * 60 * 1000;
       if (Date.now() - lastClientCatalogSyncAt < intervalMs) return;
@@ -5751,12 +5886,29 @@ function installClientProtection() {
   });
 }
 
+async function checkForForcedUpdateOnBoot() {
+  if (state.user?.role === 'admin') return false;
+  try {
+    const p = await fetch('/api/ping', { headers: { Accept: 'application/json' } }).then(r => r.json()).catch(() => null);
+    if (p && Number(p.updateVersion || 0) > 0) {
+      return triggerForcedCtvReload(Number(p.updateVersion));
+    }
+  } catch {}
+  return false;
+}
+
 async function bootstrap() {
+  const didAutoUpdate = cleanupForcedUpdateQueryParam();
   installClientProtection();
   bindGlobalEvents();
   await initAuth();
+  if (didAutoUpdate && state.user?.role !== 'admin') {
+    showToast('✨ Bông đã cập nhật phiên bản mới cho bạn');
+  }
   if (state.user) {
     await loadInitialAppData();
+  } else {
+    await checkForForcedUpdateOnBoot();
   }
 }
 

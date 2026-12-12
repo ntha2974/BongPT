@@ -2998,3 +2998,78 @@ test('pending review status surfaces on overview, monitor, and /api/auth/me; ack
   const ovStillHealed = (await server.request('/api/admin/overview', 'GET', admin)).body;
   assert.equal(ovStillHealed.ctvs[0].weekProfit, 5000);
 });
+
+test('notify-update forces mandatory cache-busted F5 for logged-in and returning unlogged-in CTVs without looping or reloading Admin', async t => {
+  const server = await startTestServer(t, financeSource());
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+  const notify = await server.request('/api/admin/notify-update', 'POST', admin);
+  assert.equal(notify.status, 200);
+  const ver = notify.body.updateVersion;
+  assert.ok(ver > 0);
+
+  // Server bypasses ETag 304 and forces no-store on /?_u=<ver> so CDN/browser cache never serves stale HTML
+  const freshRes = await fetch(`${server.base}/?_u=${ver}`);
+  assert.equal(freshRes.status, 200);
+  assert.equal(freshRes.headers.get('cache-control'), 'no-store');
+  const etag = freshRes.headers.get('etag');
+  if (etag) {
+    const secondForced = await fetch(`${server.base}/?_u=${ver}`, { headers: { 'If-None-Match': etag } });
+    assert.equal(secondForced.status, 200);
+  }
+
+  // Client-side: verify returning unlogged-in CTV triggers forced F5 once, persists version, never loops, defers mid-order, and skips Admin
+  const makeLocalStorage = () => {
+    const map = new Map();
+    return {
+      map,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: k => map.delete(k),
+    };
+  };
+
+  const ls = makeLocalStorage();
+  const replaced = [];
+  let reloaded = 0;
+  const { context, state } = createClient(async url => {
+    if (url === '/api/ping') return { status: 200, ok: true, json: async () => ({ ok: true, updateVersion: ver }) };
+    return { status: 200, ok: true, json: async () => ({ success: true }) };
+  });
+  context.localStorage = ls;
+  context.URL = URL;
+  context.window = {
+    location: {
+      href: 'https://ebongiu.example/',
+      replace: u => replaced.push(u),
+      reload: () => { reloaded += 1; },
+    },
+  };
+  context.setTimeout = fn => fn();
+
+  // 1. Unlogged-in CTV opens site after Admin clicked notify-update -> auto-F5 with ?_u=<ver>
+  assert.equal(await context.checkForForcedUpdateOnBoot(), true);
+  assert.equal(replaced.length, 1);
+  assert.match(replaced[0], new RegExp(`_u=${ver}`));
+  assert.equal(ls.getItem('ebongiu_applied_update_ver'), String(ver));
+
+  // 2. After reload completes, same updateVersion does NOT reload again (zero infinite loop!)
+  assert.equal(await context.checkForForcedUpdateOnBoot(), false);
+  assert.equal(replaced.length, 1);
+
+  // 3. Admin NEVER gets auto-reloaded even when remote version is higher
+  state.user = { id: 'owner', role: 'admin' };
+  assert.equal(context.triggerForcedCtvReload(ver + 10), false);
+  assert.equal(replaced.length, 1);
+  assert.equal(ls.getItem('ebongiu_applied_update_ver'), String(ver + 10));
+
+  // 4. Logged-in CTV mid-order defers F5 until submittingOrder is false
+  state.user = { id: 'seller', role: 'ctv' };
+  state.submittingOrder = true;
+  assert.equal(context.triggerForcedCtvReload(ver + 20), true);
+  assert.equal(replaced.length, 1); // still deferred while POST is in flight
+  state.submittingOrder = false;
+  assert.equal(context.triggerForcedCtvReload(ver + 20), true);
+  assert.equal(replaced.length, 2);
+  assert.match(replaced[1], new RegExp(`_u=${ver + 20}`));
+  assert.equal(reloaded, 0);
+});

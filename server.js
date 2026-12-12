@@ -433,8 +433,11 @@ function serveCachedStatic(req, res, cacheKey) {
 
   const isHtml = cacheKey === 'index.html';
   const isVersionedBundle = (cacheKey === 'assets/ebongiu.bundle.js' || cacheKey === 'assets/ebongiu.bundle.css');
+  const forceFreshHtml = isHtml && Boolean(req.query?._u);
   let cacheControl = 'public, max-age=604800, immutable';
-  if (isHtml) {
+  if (forceFreshHtml) {
+    cacheControl = 'no-store';
+  } else if (isHtml) {
     cacheControl = 'public, max-age=30, stale-while-revalidate=120';
   } else if (isVersionedBundle) {
     cacheControl = req.query?.v === asset.hash ? 'public, max-age=31536000, immutable' : 'public, max-age=300';
@@ -445,7 +448,7 @@ function serveCachedStatic(req, res, cacheKey) {
   res.setHeader('ETag', asset.etag);
   if (asset.gzip || asset.br) res.setHeader('Vary', 'Accept-Encoding');
 
-  if (req.headers['if-none-match'] === asset.etag) {
+  if (!forceFreshHtml && req.headers['if-none-match'] === asset.etag) {
     res.status(304).end();
     return true;
   }
@@ -5926,7 +5929,7 @@ app.post('/api/admin/notify-update', requireAdmin, asyncRoute(async (req, res) =
   res.json({
     success: true,
     updateVersion: nextVer,
-    message: 'Đã gửi thông báo "Có cập nhật từ ebongiu, vui lòng bấm vào dòng này" tới toàn bộ CTV!',
+    message: 'Đã kích hoạt lệnh tự động F5 cập nhật cho toàn bộ CTV (đang đăng nhập và cả lần truy cập tiếp theo)!',
   });
 }));
 
