@@ -3599,7 +3599,11 @@ async function renderWeeklySettlementsView(container, zeroBannerHtml, previous =
             <tbody>
               ${
                 trxList.length === 0
-                  ? `<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--color-fog-veil);">Chưa có giao dịch nào trong kỳ này.</td></tr>`
+                  ? `<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--color-fog-veil);">${
+                      state.settlementWeekOnly && (Number(r.weekSummary?.transactionCount || 0) > 0 || Number(r.weekSummary?.orderCount || 0) > 0)
+                        ? 'Chi tiết giao dịch cũ của tuần này đã được chốt sổ & tự động dọn gọn để tối ưu dữ liệu — toàn bộ tổng số liệu phía trên vẫn được bảo toàn chính xác 100%.'
+                        : 'Chưa có giao dịch nào trong kỳ này.'
+                    }</td></tr>`
                   : trxList
                       .map(
                         (t) => `

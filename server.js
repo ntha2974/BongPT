@@ -763,6 +763,18 @@ function normalizeDb(raw) {
       u.password = hashPassword(u.password);
       migrated = true;
     }
+    if (u.archivedStats && typeof u.archivedStats === 'object') {
+      u.archivedStats = sanitizeArchivedStats(u.archivedStats, true);
+    }
+    if (u.weeklyArchive && typeof u.weeklyArchive === 'object') {
+      u.weeklyArchive = sanitizeWeeklyArchiveMap(u.weeklyArchive, true);
+    }
+  }
+  if (merged.settings.archivedStats && typeof merged.settings.archivedStats === 'object') {
+    merged.settings.archivedStats = sanitizeArchivedStats(merged.settings.archivedStats, false);
+  }
+  if (merged.settings.weeklyArchive && typeof merged.settings.weeklyArchive === 'object') {
+    merged.settings.weeklyArchive = sanitizeWeeklyArchiveMap(merged.settings.weeklyArchive, false);
   }
   return { data: merged, migrated };
 }
@@ -781,8 +793,11 @@ function readSeed(requireFile = false) {
 
 const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
-const DATA_RETENTION_DAYS = 10;
+const DATA_RETENTION_DAYS = 15;
 const DATA_RETENTION_MS = DATA_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const WALLET_TX_RETENTION_DAYS = 30;
+const WALLET_TX_RETENTION_MS = WALLET_TX_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const MAX_WEEKLY_ARCHIVE_WEEKS = 12;
 const RETENTION_CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000;
 const INTENT_RESPONSE_TTL_MS = 2 * 60 * 60 * 1000;
 const SHORT_INTENT_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -790,7 +805,120 @@ const MAX_AUDIT_LOG_ENTRIES = 300;
 const MAX_VISIBLE_ORDERS = 20;
 const MAX_ORDER_PAGE_DEPTH = 2;
 const PRUNABLE_TX_TYPES = new Set(['order_debit', 'order_hold', 'order_release', 'order_refund']);
+const WALLET_TX_TYPES = new Set(['admin_topup', 'admin_deduct']);
+const SAFE_WEEK_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 let lastRetentionPruneAt = 0;
+
+function safeInt(v) {
+  const n = Number(v || 0);
+  return Number.isFinite(n) ? Math.trunc(n) : 0;
+}
+
+function createGlobalArchivedStats() {
+  return {
+    totalOrders: 0, totalRevenue: 0, totalCost: 0,
+    ctvOrders: 0, ctvRevenue: 0, ctvCost: 0, ctvProfit: 0,
+    totalTopup: 0, totalDeduct: 0,
+  };
+}
+
+function createUserArchivedStats() {
+  return {
+    orderCount: 0, completedCount: 0, cancelledCount: 0,
+    totalSell: 0, totalCost: 0, totalProfit: 0, prunedOrderSpent: 0,
+    totalTopup: 0, totalDeduct: 0,
+  };
+}
+
+function createGlobalWeekBucket(weekRange) {
+  return {
+    weekStart: weekRange.weekStart,
+    weekEnd: weekRange.weekEnd,
+    orderCount: 0,
+    ctvOrderCount: 0,
+    totalRevenue: 0,
+    totalCost: 0,
+    ctvRevenue: 0,
+    ctvCost: 0,
+    ctvProfit: 0,
+    totalTopup: 0,
+    totalDeduct: 0,
+    transactionCount: 0,
+  };
+}
+
+function createUserWeekBucket(weekRange) {
+  return {
+    weekStart: weekRange.weekStart,
+    weekEnd: weekRange.weekEnd,
+    orderCount: 0,
+    completedCount: 0,
+    cancelledCount: 0,
+    sell: 0,
+    cost: 0,
+    profit: 0,
+    spent: 0,
+    topup: 0,
+    deduct: 0,
+    transactionCount: 0,
+  };
+}
+
+function sanitizeArchivedStats(raw, isUser) {
+  const base = isUser ? createUserArchivedStats() : createGlobalArchivedStats();
+  if (!raw || typeof raw !== 'object') return base;
+  for (const key of Object.keys(base)) {
+    base[key] = safeInt(raw[key]);
+  }
+  return base;
+}
+
+function sanitizeWeeklyArchiveMap(rawMap, isUser) {
+  const clean = {};
+  if (!rawMap || typeof rawMap !== 'object') return clean;
+  for (const [key, bucket] of Object.entries(rawMap)) {
+    if (!SAFE_WEEK_KEY_RE.test(key) || !bucket || typeof bucket !== 'object') continue;
+    const range = getVnMondayWeekRange(key);
+    const normalized = isUser ? createUserWeekBucket(range) : createGlobalWeekBucket(range);
+    for (const field of Object.keys(normalized)) {
+      if (field === 'weekStart' || field === 'weekEnd') continue;
+      normalized[field] = safeInt(bucket[field]);
+    }
+    clean[range.weekStart] = normalized;
+  }
+  return clean;
+}
+
+function ensureGlobalWeekBucket(weekRange) {
+  if (!db.settings.weeklyArchive || typeof db.settings.weeklyArchive !== 'object') {
+    db.settings.weeklyArchive = {};
+  }
+  return (db.settings.weeklyArchive[weekRange.weekStart] ??= createGlobalWeekBucket(weekRange));
+}
+
+function ensureUserWeekBucket(user, weekRange) {
+  if (!user.weeklyArchive || typeof user.weeklyArchive !== 'object') {
+    user.weeklyArchive = {};
+  }
+  return (user.weeklyArchive[weekRange.weekStart] ??= createUserWeekBucket(weekRange));
+}
+
+function trimWeeklyArchiveMap(map, nowMs = Date.now()) {
+  if (!map || typeof map !== 'object') return false;
+  const curRange = getVnMondayWeekRange(null, nowMs);
+  const oldestAllowedStartMs = curRange.startMs - (MAX_WEEKLY_ARCHIVE_WEEKS - 1) * WEEK_MS;
+  const oldestAllowedKey = getVnMondayWeekRange(null, oldestAllowedStartMs).weekStart;
+  const keys = Object.keys(map).filter(k => SAFE_WEEK_KEY_RE.test(k)).sort((a, b) => b.localeCompare(a));
+  const keepSet = new Set(keys.filter(k => k >= oldestAllowedKey).slice(0, MAX_WEEKLY_ARCHIVE_WEEKS));
+  let removed = false;
+  for (const k of Object.keys(map)) {
+    if (!keepSet.has(k)) {
+      delete map[k];
+      removed = true;
+    }
+  }
+  return removed;
+}
 
 function isFullyRefundedCancellation(order) {
   return order?.status === 'cancelled' && Number(order?.refundedAmount || 0) >= Number(order?.sellPrice || 0);
@@ -839,22 +967,45 @@ function isTimestampInWeek(isoOrMs, weekRange) {
   return Number.isFinite(ms) && ms >= weekRange.startMs && ms < weekRange.endExclusiveMs;
 }
 
-function listAvailableWeekStarts(nowMs = Date.now()) {
+function listAvailableWeekStarts(nowMs = Date.now(), scopedUser = null) {
   const cur = getVnMondayWeekRange(null, nowMs);
   const prev = getVnMondayWeekRange(null, cur.startMs - 1000);
   const weeks = new Map();
   weeks.set(cur.weekStart, { weekStart: cur.weekStart, weekEnd: cur.weekEnd, current: true });
   weeks.set(prev.weekStart, { weekStart: prev.weekStart, weekEnd: prev.weekEnd, current: false });
-  const addTs = (iso) => {
-    const ms = Date.parse(iso || '');
-    if (!Number.isFinite(ms)) return;
-    const r = getVnMondayWeekRange(null, ms);
+  const addRange = (r) => {
+    if (!r?.weekStart) return;
     if (!weeks.has(r.weekStart)) {
       weeks.set(r.weekStart, { weekStart: r.weekStart, weekEnd: r.weekEnd, current: r.weekStart === cur.weekStart });
     }
   };
-  for (const o of db?.localOrders || []) addTs(o?.createdAt);
-  for (const t of db?.transactions || []) addTs(t?.createdAt);
+  const addTs = (iso) => {
+    const ms = Date.parse(iso || '');
+    if (!Number.isFinite(ms)) return;
+    addRange(getVnMondayWeekRange(null, ms));
+  };
+  const addArchiveKeys = (archiveMap) => {
+    if (!archiveMap || typeof archiveMap !== 'object') return;
+    for (const wk of Object.keys(archiveMap)) {
+      if (SAFE_WEEK_KEY_RE.test(wk)) addRange(getVnMondayWeekRange(wk));
+    }
+  };
+  if (scopedUser && scopedUser.role !== 'admin') {
+    for (const o of db?.localOrders || []) {
+      if (o?.placedBy?.id === scopedUser.id) addTs(o.createdAt);
+    }
+    for (const t of db?.transactions || []) {
+      if (t?.userId === scopedUser.id) addTs(t.createdAt);
+    }
+    addArchiveKeys(scopedUser.weeklyArchive);
+  } else {
+    for (const o of db?.localOrders || []) addTs(o?.createdAt);
+    for (const t of db?.transactions || []) addTs(t?.createdAt);
+    addArchiveKeys(db?.settings?.weeklyArchive);
+    for (const u of db?.users || []) {
+      if (u?.role === 'ctv') addArchiveKeys(u.weeklyArchive);
+    }
+  }
   return Array.from(weeks.values())
     .sort((a, b) => b.weekStart.localeCompare(a.weekStart))
     .slice(0, 26);
@@ -862,6 +1013,10 @@ function listAvailableWeekStarts(nowMs = Date.now()) {
 
 function getRetentionCutoffMs(nowMs = Date.now()) {
   return nowMs - DATA_RETENTION_MS;
+}
+
+function getWalletTxRetentionCutoffMs(nowMs = Date.now()) {
+  return nowMs - WALLET_TX_RETENTION_MS;
 }
 
 function isSettledOrderSafeToPrune(order, cutoffMs) {
@@ -873,11 +1028,12 @@ function isSettledOrderSafeToPrune(order, cutoffMs) {
   return true;
 }
 
-// Keep Admin & CTV accounts, wallet balances, archived cumulative totals, settings, top-up/deduct records, and active orders permanently;
-// auto-prune settled orders, order-level ledger noise, settled intents, audit logs, and expired sessions > 10 days.
+// Keep Admin & CTV accounts, wallet balances, cumulative archived totals, 12-week weekly rollups, settings, and active orders permanently;
+// auto-rollup & prune settled orders/order-tx/intents/audit logs > 15 days, and wallet top-up/deduct records > 30 days.
 function pruneExpiredData(nowMs = Date.now()) {
   if (!db) return { changed: false, removedOrders: 0, removedTransactions: 0, removedIntents: 0, removedAudit: 0, removedSessions: 0 };
   const cutoffMs = getRetentionCutoffMs(nowMs);
+  const walletCutoffMs = getWalletTxRetentionCutoffMs(nowMs);
   const shortIntentCutoffMs = nowMs - SHORT_INTENT_RETENTION_MS;
   const intentResponseCutoffMs = nowMs - INTENT_RESPONSE_TTL_MS;
   lastRetentionPruneAt = nowMs;
@@ -892,13 +1048,18 @@ function pruneExpiredData(nowMs = Date.now()) {
       const { revenue, cost, profit } = netOrderAmounts(order);
       const counted = !isFullyRefundedCancellation(order);
       if (counted || revenue !== 0 || cost !== 0) {
-        const gArch = (db.settings.archivedStats ??= {
-          totalOrders: 0, totalRevenue: 0, totalCost: 0,
-          ctvOrders: 0, ctvRevenue: 0, ctvCost: 0, ctvProfit: 0,
-        });
+        const orderTs = Date.parse(order.createdAt);
+        const orderWeek = Number.isFinite(orderTs) ? getVnMondayWeekRange(null, orderTs) : null;
+        const gArch = (db.settings.archivedStats ??= createGlobalArchivedStats());
         if (counted) gArch.totalOrders += 1;
         gArch.totalRevenue += revenue;
         gArch.totalCost += cost;
+        const gWeek = orderWeek ? ensureGlobalWeekBucket(orderWeek) : null;
+        if (gWeek) {
+          if (counted) gWeek.orderCount += 1;
+          gWeek.totalRevenue += revenue;
+          gWeek.totalCost += cost;
+        }
         const ownerUser = userMap.get(order.placedBy?.id);
         const isCtvOrder = (ownerUser && ownerUser.role === 'ctv') || order.placedBy?.role === 'ctv';
         if (isCtvOrder) {
@@ -906,18 +1067,30 @@ function pruneExpiredData(nowMs = Date.now()) {
           gArch.ctvRevenue += revenue;
           gArch.ctvCost += cost;
           gArch.ctvProfit += profit;
+          if (gWeek) {
+            if (counted) gWeek.ctvOrderCount += 1;
+            gWeek.ctvRevenue += revenue;
+            gWeek.ctvCost += cost;
+            gWeek.ctvProfit += profit;
+          }
         }
         if (ownerUser && ownerUser.role === 'ctv') {
-          const uArch = (ownerUser.archivedStats ??= {
-            orderCount: 0, completedCount: 0, cancelledCount: 0,
-            totalSell: 0, totalCost: 0, totalProfit: 0, prunedOrderSpent: 0,
-          });
+          const uArch = (ownerUser.archivedStats ??= createUserArchivedStats());
           uArch.orderCount += 1;
           if (order.status === 'completed') uArch.completedCount += 1;
           else if (order.status === 'cancelled') uArch.cancelledCount += 1;
           uArch.totalSell += revenue;
           uArch.totalCost += cost;
           uArch.totalProfit += profit;
+          if (orderWeek) {
+            const uWeek = ensureUserWeekBucket(ownerUser, orderWeek);
+            if (counted) uWeek.orderCount += 1;
+            if (order.status === 'completed') uWeek.completedCount += 1;
+            else if (order.status === 'cancelled') uWeek.cancelledCount += 1;
+            uWeek.sell += revenue;
+            uWeek.cost += cost;
+            uWeek.profit += profit;
+          }
         }
         archivedUpdated = true;
       }
@@ -966,20 +1139,57 @@ function pruneExpiredData(nowMs = Date.now()) {
       (!tx.intentId || !protectedIds.has(tx.intentId)) &&
       (!tx.orderId || !protectedIds.has(tx.orderId));
     if (isOldOrderTx) {
+      const txWeek = getVnMondayWeekRange(null, ts);
+      const gWeek = ensureGlobalWeekBucket(txWeek);
+      gWeek.transactionCount += 1;
       const txOwner = userMap.get(tx.userId);
       if (txOwner && txOwner.role === 'ctv') {
-        const uArch = (txOwner.archivedStats ??= {
-          orderCount: 0, completedCount: 0, cancelledCount: 0,
-          totalSell: 0, totalCost: 0, totalProfit: 0, prunedOrderSpent: 0,
-        });
+        const uArch = (txOwner.archivedStats ??= createUserArchivedStats());
         uArch.prunedOrderSpent = Number(uArch.prunedOrderSpent || 0) - Number(tx.amount || 0);
-        archivedUpdated = true;
+        const uWeek = ensureUserWeekBucket(txOwner, txWeek);
+        uWeek.spent = Number(uWeek.spent || 0) - Number(tx.amount || 0);
+        uWeek.transactionCount += 1;
       }
+      archivedUpdated = true;
+      continue;
+    }
+    const isOldWalletTx =
+      Number.isFinite(ts) &&
+      ts < walletCutoffMs &&
+      WALLET_TX_TYPES.has(tx?.type);
+    if (isOldWalletTx) {
+      const txWeek = getVnMondayWeekRange(null, ts);
+      const amt = Number(tx.amount || 0);
+      const topupAdd = tx.type === 'admin_topup' && amt > 0 ? amt : 0;
+      const deductAdd = tx.type === 'admin_deduct' && amt < 0 ? Math.abs(amt) : 0;
+      const gArch = (db.settings.archivedStats ??= createGlobalArchivedStats());
+      gArch.totalTopup = Number(gArch.totalTopup || 0) + topupAdd;
+      gArch.totalDeduct = Number(gArch.totalDeduct || 0) + deductAdd;
+      const gWeek = ensureGlobalWeekBucket(txWeek);
+      gWeek.totalTopup = Number(gWeek.totalTopup || 0) + topupAdd;
+      gWeek.totalDeduct = Number(gWeek.totalDeduct || 0) + deductAdd;
+      gWeek.transactionCount += 1;
+      const txOwner = userMap.get(tx.userId);
+      if (txOwner && txOwner.role === 'ctv') {
+        const uArch = (txOwner.archivedStats ??= createUserArchivedStats());
+        uArch.totalTopup = Number(uArch.totalTopup || 0) + topupAdd;
+        uArch.totalDeduct = Number(uArch.totalDeduct || 0) + deductAdd;
+        const uWeek = ensureUserWeekBucket(txOwner, txWeek);
+        uWeek.topup = Number(uWeek.topup || 0) + topupAdd;
+        uWeek.deduct = Number(uWeek.deduct || 0) + deductAdd;
+        uWeek.transactionCount += 1;
+      }
+      archivedUpdated = true;
       continue;
     }
     keptTransactions.push(tx);
   }
   const removedTransactions = (db.transactions?.length || 0) - keptTransactions.length;
+
+  if (trimWeeklyArchiveMap(db.settings.weeklyArchive, nowMs)) archivedUpdated = true;
+  for (const u of db.users || []) {
+    if (u?.weeklyArchive && trimWeeklyArchiveMap(u.weeklyArchive, nowMs)) archivedUpdated = true;
+  }
 
   let keptAudit = (db.auditLog || []).filter((e) => {
     const ts = Date.parse(e?.createdAt || '');
@@ -5037,7 +5247,7 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
     const weekStart = weekRange.weekStart;
     const weekEnd = weekRange.weekEnd;
     const weekOnly = req.query.week_only === '1';
-    const availableWeeks = listAvailableWeekStarts();
+    const availableWeeks = listAvailableWeekStarts(Date.now(), isAdmin ? null : user);
 
     const baseTrx = isAdmin ? db.transactions : db.transactions.filter(t => t.userId === user.id);
     const weekTrx = baseTrx.filter(t => isTimestampInWeek(t.createdAt, weekRange));
@@ -5051,13 +5261,14 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
         () => ({ data: null })
       );
       const ctvIds = new Set(db.users.filter(u => u.role === 'ctv').map(u => u.id));
-      let orderCount = 0;
-      let ctvOrderCount = 0;
-      let ctvRevenue = 0;
-      let ctvCost = 0;
-      let ctvProfit = 0;
-      let totalRevenue = 0;
-      let totalCost = 0;
+      const gWeek = db.settings.weeklyArchive?.[weekStart] || {};
+      let orderCount = Number(gWeek.orderCount || 0);
+      let ctvOrderCount = Number(gWeek.ctvOrderCount || 0);
+      let ctvRevenue = Number(gWeek.ctvRevenue || 0);
+      let ctvCost = Number(gWeek.ctvCost || 0);
+      let ctvProfit = Number(gWeek.ctvProfit || 0);
+      let totalRevenue = Number(gWeek.totalRevenue || 0);
+      let totalCost = Number(gWeek.totalCost || 0);
       for (const o of db.localOrders) {
         if (!isTimestampInWeek(o.createdAt, weekRange)) continue;
         const { revenue, cost, profit } = netOrderAmounts(o);
@@ -5072,7 +5283,7 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
           ctvProfit += profit;
         }
       }
-      const totalTopup = weekTrx
+      const totalTopup = Number(gWeek.totalTopup || 0) + weekTrx
         .filter(t => t.type === 'admin_topup' && Number(t.amount) > 0)
         .reduce((sum, t) => sum + Number(t.amount || 0), 0);
       res.json({
@@ -5093,7 +5304,7 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
           totalCost,
           totalProfit: totalRevenue - totalCost,
           totalTopup,
-          transactionCount: weekTrx.length,
+          transactionCount: Number(gWeek.transactionCount || 0) + weekTrx.length,
         },
         hnSettlement: req.query.paged === '1' ? { weekly_limit: hnSettle?.data?.weekly_limit } : hnSettle?.data || null,
         ...(req.query.paged === '1' ? listPage(req, { transactions: displayTrx }) : { localOrders: db.localOrders, transactions: displayTrx.slice(0, 100) }),
@@ -5102,10 +5313,12 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
       const myOrders = db.localOrders.filter((o) => o.status !== 'cancelled' && o.placedBy?.id === user.id);
       const myWeekOrders = myOrders.filter((o) => isTimestampInWeek(o.createdAt, weekRange));
       const uArch = user.archivedStats || {};
-      const activeTxSpent = -baseTrx.filter(t => ['order_debit', 'order_hold', 'order_release', 'order_refund'].includes(t.type)).reduce((sum, t) => sum + Number(t.amount || 0), 0);
+      const uWeek = user.weeklyArchive?.[weekStart] || {};
+      const activeTxSpent = -baseTrx.filter(t => PRUNABLE_TX_TYPES.has(t.type)).reduce((sum, t) => sum + Number(t.amount || 0), 0);
       const totalSpent = Math.max(0, Number(uArch.prunedOrderSpent || 0) + activeTxSpent);
-      const weekSpent = Math.max(0, -weekTrx.filter(t => ['order_debit', 'order_hold', 'order_release', 'order_refund'].includes(t.type)).reduce((sum, t) => sum + Number(t.amount || 0), 0));
-      const weekTopup = weekTrx.filter(t => t.type === 'admin_topup' && Number(t.amount) > 0).reduce((sum, t) => sum + Number(t.amount || 0), 0);
+      const liveWeekSpent = -weekTrx.filter(t => PRUNABLE_TX_TYPES.has(t.type)).reduce((sum, t) => sum + Number(t.amount || 0), 0);
+      const weekSpent = Math.max(0, Number(uWeek.spent || 0) + liveWeekSpent);
+      const weekTopup = Number(uWeek.topup || 0) + weekTrx.filter(t => t.type === 'admin_topup' && Number(t.amount) > 0).reduce((sum, t) => sum + Number(t.amount || 0), 0);
       res.json({
         success: true,
         mode: 'ctv',
@@ -5120,11 +5333,11 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
         weekSummary: {
           weekStart,
           weekEnd,
-          orderCount: myWeekOrders.length,
+          orderCount: Number(uWeek.orderCount || 0) + myWeekOrders.length,
           totalSpent: weekSpent,
           totalTopup: weekTopup,
           currentBalance: user.balance,
-          transactionCount: weekTrx.length,
+          transactionCount: Number(uWeek.transactionCount || 0) + weekTrx.length,
         },
         ...(req.query.paged === '1' ? listPage(req, { transactions: displayTrx }) : {
           orders: myOrders.slice(0, MAX_VISIBLE_ORDERS).map(order => publicOrder({ ...order, note: null }, false)), transactions: displayTrx.slice(0, 100),
@@ -5155,10 +5368,11 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
   const sourceSpent = (typeof spent === 'number' || (typeof spent === 'string' && /^\d+$/.test(spent))) && Number.isSafeInteger(Number(spent)) && Number(spent) >= 0
     ? Number(spent) : null;
   const orderStatsByCtv = new Map();
-  let weekOrderTotal = 0;
-  let weekCtvSell = 0;
-  let weekCtvCost = 0;
-  let weekCtvProfit = 0;
+  const gWeek = db.settings.weeklyArchive?.[weekStart] || {};
+  let weekOrderTotal = Number(gWeek.ctvOrderCount || 0);
+  let weekCtvSell = Number(gWeek.ctvRevenue || 0);
+  let weekCtvCost = Number(gWeek.ctvCost || 0);
+  let weekCtvProfit = Number(gWeek.ctvProfit || 0);
   const activeCtvIds = new Set(db.users.filter(u => u.role === 'ctv').map(u => u.id));
   for (const o of db.localOrders) {
     const uid = o.placedBy?.id;
@@ -5193,6 +5407,7 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
     .map(u => {
       const base = sanitizeUser(u);
       const uArch = u.archivedStats || {};
+      const uWeek = u.weeklyArchive?.[weekStart] || {};
       const st = orderStatsByCtv.get(u.id) || {
         orderCount: 0, totalSell: 0, totalProfit: 0,
         weekOrderCount: 0, weekSell: 0, weekProfit: 0,
@@ -5205,6 +5420,9 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
         orderCount: st.orderCount + Number(uArch.orderCount || 0),
         totalSell: st.totalSell + Number(uArch.totalSell || 0),
         totalProfit: st.totalProfit + Number(uArch.totalProfit || 0),
+        weekOrderCount: st.weekOrderCount + Number(uWeek.orderCount || 0),
+        weekSell: st.weekSell + Number(uWeek.sell || 0),
+        weekProfit: st.weekProfit + Number(uWeek.profit || 0),
       };
     });
   const orderByIntentId = new Map();
@@ -5251,19 +5469,20 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
     .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
 
   const uArch = ctv.archivedStats || {};
+  const uWeek = ctv.weeklyArchive?.[weekRange.weekStart] || {};
   let totalSell = Number(uArch.totalSell || 0);
   let totalCost = Number(uArch.totalCost || 0);
   let totalProfit = Number(uArch.totalProfit || 0);
   let completedCount = Number(uArch.completedCount || 0);
   let runningCount = 0;
   let cancelledCount = Number(uArch.cancelledCount || 0);
-  let weekOrderCount = 0;
-  let weekCompletedCount = 0;
+  let weekOrderCount = Number(uWeek.orderCount || 0);
+  let weekCompletedCount = Number(uWeek.completedCount || 0);
   let weekRunningCount = 0;
-  let weekCancelledCount = 0;
-  let weekSell = 0;
-  let weekCost = 0;
-  let weekProfit = 0;
+  let weekCancelledCount = Number(uWeek.cancelledCount || 0);
+  let weekSell = Number(uWeek.sell || 0);
+  let weekCost = Number(uWeek.cost || 0);
+  let weekProfit = Number(uWeek.profit || 0);
   for (const o of ctvOrders) {
     const amounts = netOrderAmounts(o);
     const inWeek = isTimestampInWeek(o.createdAt, weekRange);
@@ -5289,10 +5508,10 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
   }
 
   const ctvTransactions = db.transactions.filter(t => t.userId === ctv.id);
-  const totalTopup = ctvTransactions
+  const totalTopup = Number(uArch.totalTopup || 0) + ctvTransactions
     .filter(t => t.type === 'admin_topup' && Number(t.amount) > 0)
     .reduce((sum, t) => sum + Number(t.amount || 0), 0);
-  const weekTopup = ctvTransactions
+  const weekTopup = Number(uWeek.topup || 0) + ctvTransactions
     .filter(t => t.type === 'admin_topup' && Number(t.amount) > 0 && isTimestampInWeek(t.createdAt, weekRange))
     .reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
@@ -5503,15 +5722,19 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
   }
   const weekRange = getVnMondayWeekRange(req.query.week_start);
   const gArch = db.settings.archivedStats || {};
+  const gWeek = db.settings.weeklyArchive?.[weekRange.weekStart] || {};
   const ctvList = db.users.filter(u => u.role === 'ctv').map(u => {
     const uArch = u.archivedStats || {};
+    const uWeek = u.weeklyArchive?.[weekRange.weekStart] || {};
     return {
       ...sanitizeUser(u),
       ...getPendingReviewSummary(u.id),
       totalOrders: Number(uArch.orderCount || 0),
       totalSpent: Number(uArch.totalSell || 0),
       totalProfit: Number(uArch.totalProfit || 0),
-      weekOrders: 0, weekSpent: 0, weekProfit: 0,
+      weekOrders: Number(uWeek.orderCount || 0),
+      weekSpent: Number(uWeek.sell || 0),
+      weekProfit: Number(uWeek.profit || 0),
     };
   });
   if (req.query.selected) {
@@ -5523,12 +5746,12 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
   let ctvProfit = Number(gArch.ctvProfit || 0);
   let totalRevenue = Number(gArch.totalRevenue || 0);
   let totalCost = Number(gArch.totalCost || 0);
-  let weekCtvRevenue = 0;
-  let weekCtvProfit = 0;
-  let weekCtvOrders = 0;
-  let weekTotalRevenue = 0;
-  let weekTotalCost = 0;
-  let weekTotalOrders = 0;
+  let weekCtvRevenue = Number(gWeek.ctvRevenue || 0);
+  let weekCtvProfit = Number(gWeek.ctvProfit || 0);
+  let weekCtvOrders = Number(gWeek.ctvOrderCount || 0);
+  let weekTotalRevenue = Number(gWeek.totalRevenue || 0);
+  let weekTotalCost = Number(gWeek.totalCost || 0);
+  let weekTotalOrders = Number(gWeek.orderCount || 0);
   for (const order of db.localOrders) {
     const { revenue, cost, profit } = netOrderAmounts(order);
     const inWeek = isTimestampInWeek(order.createdAt, weekRange);

@@ -2598,40 +2598,67 @@ test('weekly accounting isolates current Monday-Sunday VN week from prior week a
   assert.deepEqual(settleCtvPrev.transactions.map(x => x.id), ['tx-prev']);
 });
 
-test('10-day auto-retention prunes >10d settled orders, order-tx noise, intents, audit logs, and expired sessions while preserving CTV/Admin balances and cumulative totals', async t => {
+test('15-day order / 30-day wallet auto-retention rolls up into archivedStats + 12-week weeklyArchive while preserving exact balances, weekly reports, and CTV isolation', async t => {
   const now = Date.now();
-  const oldIso = new Date(now - 11 * 24 * 60 * 60 * 1000).toISOString(); // 11 days ago (> 10 days -> pruned!)
-  const recentIso = new Date(now - 8 * 24 * 60 * 60 * 1000).toISOString(); // 8 days ago (< 10 days -> kept!)
+  const DAY = 24 * 60 * 60 * 1000;
+  const oldOrderIso = new Date(now - 18 * DAY).toISOString();      // 18d ago (> 15d -> order & order_debit pruned; wallet tx kept!)
+  const oldWalletIso = new Date(now - 35 * DAY).toISOString();     // 35d ago (> 30d -> wallet topup/deduct & order pruned, within 12 weeks -> in weeklyArchive!)
+  const ancientIso = new Date(now - 105 * DAY).toISOString();      // 105d ago (> 12 weeks -> trimmed from weeklyArchive, preserved in archivedStats!)
+  const recentIso = new Date(now - 12 * DAY).toISOString();        // 12d ago (< 15d -> kept!)
+
+  const toVnWeekStart = (iso) => {
+    const vn = new Date(Date.parse(iso) + 7 * 3600 * 1000);
+    const offset = (vn.getUTCDay() + 6) % 7;
+    return new Date(Date.UTC(vn.getUTCFullYear(), vn.getUTCMonth(), vn.getUTCDate() - offset)).toISOString().slice(0, 10);
+  };
+  const oldOrderWeek = toVnWeekStart(oldOrderIso);
+  const oldWalletWeek = toVnWeekStart(oldWalletIso);
+  const ancientWeek = toVnWeekStart(ancientIso);
 
   const server = await startTestServer(t, financeSource(), {
     seed(data) {
       data.localOrders.push(
-        // Should be PRUNED (11d old, completed) — its 10,000 sell / 8,000 cost / +2,000 profit MUST be preserved in archivedStats!
-        { id: 'old-done', intentId: 'int-old-done', remoteOrderId: 11, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'completed', placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
-        // Should be PRUNED (11d old, cancelled & fully refunded -> 0 net revenue/profit)
-        { id: 'old-cancel-refunded', remoteOrderId: 12, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, refundedAmount: 10000, sourceRefunded: 8000, status: 'cancelled', placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
-        // Should be KEPT (11d old, STILL pending/running!)
-        { id: 'old-running', intentId: 'int-old-run', remoteOrderId: 13, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'pending', isActive: true, placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
-        // Should be KEPT (11d old, cancelled but NOT yet refunded!)
-        { id: 'old-cancel-unrefunded', remoteOrderId: 14, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, refundedAmount: 0, status: 'cancelled', refundPending: true, placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldIso },
-        // Should be KEPT (8d old, within 10 days)
+        // PRUNED (18d old, completed) -> 10,000 sell / 8,000 cost / +2,000 profit rolled into archivedStats & weeklyArchive[oldOrderWeek]
+        { id: 'old-done', intentId: 'int-old-done', remoteOrderId: 11, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'completed', placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldOrderIso },
+        // PRUNED (35d old, completed) -> 20,000 sell / 15,000 cost / +5,000 profit rolled into archivedStats & weeklyArchive[oldWalletWeek]
+        { id: 'old-done-35d', intentId: 'int-old-35d', remoteOrderId: 16, category: 'buff_tim', sellPrice: 20000, costPrice: 15000, status: 'completed', placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldWalletIso },
+        // PRUNED (105d old, completed) -> 30,000 sell / 24,000 cost / +6,000 profit rolled into archivedStats ONLY (trimmed from 12-week weeklyArchive!)
+        { id: 'ancient-done', intentId: 'int-ancient', remoteOrderId: 17, category: 'buff_tim', sellPrice: 30000, costPrice: 24000, status: 'completed', placedBy: { id: 'seller', role: 'ctv' }, createdAt: ancientIso },
+        // PRUNED (18d old, cancelled & fully refunded -> 0 net revenue/profit)
+        { id: 'old-cancel-refunded', remoteOrderId: 12, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, refundedAmount: 10000, sourceRefunded: 8000, status: 'cancelled', placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldOrderIso },
+        // KEPT (18d old, STILL pending/running!)
+        { id: 'old-running', intentId: 'int-old-run', remoteOrderId: 13, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'pending', isActive: true, placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldOrderIso },
+        // KEPT (18d old, cancelled but NOT yet refunded!)
+        { id: 'old-cancel-unrefunded', remoteOrderId: 14, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, refundedAmount: 0, status: 'cancelled', refundPending: true, placedBy: { id: 'seller', role: 'ctv' }, createdAt: oldOrderIso },
+        // KEPT (12d old, within 15 days!)
         { id: 'recent-done', intentId: 'int-recent', remoteOrderId: 15, category: 'buff_tim', sellPrice: 10000, costPrice: 8000, status: 'completed', placedBy: { id: 'seller', role: 'ctv' }, createdAt: recentIso }
       );
       data.orderIntents = [
-        { id: 'int-old-done', userId: 'seller', status: 'completed', createdAt: oldIso },
-        { id: 'int-old-run', userId: 'seller', status: 'completed', createdAt: oldIso }, // linked to kept order!
-        { id: 'int-old-uncertain', userId: 'seller', status: 'uncertain', createdAt: oldIso }, // unresolved!
+        { id: 'int-old-done', userId: 'seller', status: 'completed', createdAt: oldOrderIso },
+        { id: 'int-old-35d', userId: 'seller', status: 'completed', createdAt: oldWalletIso },
+        { id: 'int-ancient', userId: 'seller', status: 'completed', createdAt: ancientIso },
+        { id: 'int-old-run', userId: 'seller', status: 'completed', createdAt: oldOrderIso }, // linked to kept order!
+        { id: 'int-old-uncertain', userId: 'seller', status: 'uncertain', createdAt: oldOrderIso }, // unresolved!
         { id: 'int-recent', userId: 'seller', status: 'completed', response: { success: true }, createdAt: recentIso },
       ];
       data.transactions.push(
-        { id: 'tx-old-topup', userId: 'seller', type: 'admin_topup', amount: 500000, balanceAfter: 500000, note: 'Nap dau tien', createdAt: oldIso },
-        { id: 'tx-old-deduct', userId: 'seller', type: 'admin_deduct', amount: -50000, balanceAfter: 450000, note: 'Tru thu cong', createdAt: oldIso },
-        { id: 'tx-old-debit', userId: 'seller', type: 'order_debit', intentId: 'int-old-done', amount: -10000, balanceAfter: 440000, note: 'Don cu', createdAt: oldIso },
-        { id: 'tx-old-run-debit', userId: 'seller', type: 'order_debit', intentId: 'int-old-run', amount: -10000, balanceAfter: 430000, note: 'Don dang chay', createdAt: oldIso },
-        { id: 'tx-recent-debit', userId: 'seller', type: 'order_debit', intentId: 'int-recent', amount: -10000, balanceAfter: 420000, note: 'Don moi', createdAt: recentIso }
+        // PRUNED (35d old > 30d wallet retention -> rolled into archivedStats.totalTopup/totalDeduct & weeklyArchive[oldWalletWeek]!)
+        { id: 'tx-wallet-35d-topup', userId: 'seller', type: 'admin_topup', amount: 300000, balanceAfter: 300000, note: 'Nap 35d truoc', createdAt: oldWalletIso },
+        { id: 'tx-wallet-35d-deduct', userId: 'seller', type: 'admin_deduct', amount: -25000, balanceAfter: 275000, note: 'Tru 35d truoc', createdAt: oldWalletIso },
+        // PRUNED (105d old > 12w -> rolled into archivedStats.totalTopup ONLY, trimmed from weeklyArchive)
+        { id: 'tx-wallet-ancient-topup', userId: 'seller', type: 'admin_topup', amount: 100000, balanceAfter: 100000, note: 'Nap rat cu', createdAt: ancientIso },
+        // KEPT (18d old <= 30d wallet retention!)
+        { id: 'tx-wallet-18d-topup', userId: 'seller', type: 'admin_topup', amount: 500000, balanceAfter: 500000, note: 'Nap 18d truoc', createdAt: oldOrderIso },
+        { id: 'tx-wallet-18d-deduct', userId: 'seller', type: 'admin_deduct', amount: -50000, balanceAfter: 450000, note: 'Tru 18d truoc', createdAt: oldOrderIso },
+        // PRUNED order debits (> 15d, unlinked)
+        { id: 'tx-old-debit', userId: 'seller', type: 'order_debit', intentId: 'int-old-done', amount: -10000, balanceAfter: 440000, note: 'Don cu 18d', createdAt: oldOrderIso },
+        { id: 'tx-old-35d-debit', userId: 'seller', type: 'order_debit', intentId: 'int-old-35d', amount: -20000, balanceAfter: 420000, note: 'Don cu 35d', createdAt: oldWalletIso },
+        // KEPT order debits (linked to running order or <= 15d)
+        { id: 'tx-old-run-debit', userId: 'seller', type: 'order_debit', intentId: 'int-old-run', amount: -10000, balanceAfter: 410000, note: 'Don dang chay', createdAt: oldOrderIso },
+        { id: 'tx-recent-debit', userId: 'seller', type: 'order_debit', intentId: 'int-recent', amount: -10000, balanceAfter: 400000, note: 'Don moi 12d', createdAt: recentIso }
       );
       data.auditLog = [
-        { id: 'ev-old', actorId: 'seller', action: 'POST /orders/place', createdAt: oldIso },
+        { id: 'ev-old', actorId: 'seller', action: 'POST /orders/place', createdAt: oldOrderIso },
         { id: 'ev-recent', actorId: 'seller', action: 'POST /orders/place', createdAt: recentIso },
       ];
       data.sessions.expiredTok = { userId: 'seller', createdAt: now - 24 * 60 * 60 * 1000, authVersion: 2 };
@@ -2639,38 +2666,97 @@ test('10-day auto-retention prunes >10d settled orders, order-tx noise, intents,
   });
 
   // Accounts & CTV wallet balance untouched
-  assert.equal(server.db.users.find(u => u.id === 'seller').balance, 50000);
+  const sellerObj = server.db.users.find(u => u.id === 'seller');
+  assert.equal(sellerObj.balance, 50000);
   assert.ok(server.db.users.find(u => u.id === 'owner'));
 
-  // Only settled >10d orders removed; active/unrefunded/<10d kept
+  // Only settled >15d orders removed; active/unrefunded/<=15d kept
   assert.deepEqual(Array.from(server.db.localOrders, o => o.id), ['old-running', 'old-cancel-unrefunded', 'recent-done']);
 
-  // Only settled unlinked >10d intents removed; linked/uncertain/recent kept (and >2h completed response cache stripped)
+  // Only settled unlinked >15d intents removed; linked/uncertain/<=15d kept (and >2h completed response cache stripped)
   assert.deepEqual(Array.from(server.db.orderIntents, i => i.id), ['int-old-run', 'int-old-uncertain', 'int-recent']);
   assert.equal(server.db.orderIntents.find(i => i.id === 'int-recent').response, undefined);
 
-  // Topup/deduct kept permanently; old unlinked order_debit pruned; linked/recent order_debit kept
-  assert.deepEqual(Array.from(server.db.transactions, x => x.id), ['tx-old-topup', 'tx-old-deduct', 'tx-old-run-debit', 'tx-recent-debit']);
+  // Wallet topup/deduct <=30d kept; wallet topup/deduct >30d pruned; unlinked order_debit >15d pruned; linked/<=15d order_debit kept
+  assert.deepEqual(Array.from(server.db.transactions, x => x.id), ['tx-wallet-18d-topup', 'tx-wallet-18d-deduct', 'tx-old-run-debit', 'tx-recent-debit']);
 
-  // Old auditLog pruned; recent kept; expired session removed
+  // 12-week weeklyArchive keeps oldOrderWeek & oldWalletWeek, trims ancientWeek (>12w)!
+  assert.ok(server.db.settings.weeklyArchive[oldOrderWeek]);
+  assert.ok(server.db.settings.weeklyArchive[oldWalletWeek]);
+  assert.equal(server.db.settings.weeklyArchive[ancientWeek], undefined);
+  assert.equal(sellerObj.weeklyArchive[ancientWeek], undefined);
+
+  // Old auditLog (>15d) pruned; <=15d kept; expired session removed
   assert.deepEqual(Array.from(server.db.auditLog, e => e.id), ['ev-recent']);
   assert.equal(server.db.sessions.expiredTok, undefined);
 
-  // Admin & CTV cumulative totals remain 100% accurate despite pruning old-done & tx-old-debit!
   const admin = (await server.login('owner', 'owner-test-password')).body.token;
   const seller = (await server.login('seller', 'seller-test-password')).body.token;
 
-  const ov = (await server.request('/api/admin/overview', 'GET', admin)).body;
-  // 1 pruned completed (10,000 / +2,000) + 3 kept orders (30,000 / +6,000) = 40,000 revenue & +8,000 profit!
-  assert.equal(ov.stats.ctvRevenue, 40000);
-  assert.equal(ov.stats.ctvProfit, 8000);
-  assert.equal(ov.ctvs[0].totalOrders, 4);
-  assert.equal(ov.ctvs[0].totalSpent, 40000);
+  // 1. Cumulative Admin totals include ALL pruned (18d + 35d + 105d = 60,000 / +13,000) + 3 kept (30,000 / +6,000) = 90,000 / +19,000!
+  const ovCur = (await server.request('/api/admin/overview', 'GET', admin)).body;
+  assert.equal(ovCur.stats.ctvRevenue, 90000);
+  assert.equal(ovCur.stats.ctvProfit, 19000);
+  assert.equal(ovCur.ctvs[0].totalOrders, 6);
+  assert.equal(ovCur.ctvs[0].totalSpent, 90000);
 
-  const settle = (await server.request('/api/settlements?paged=1', 'GET', seller)).body;
-  assert.equal(settle.summary.currentBalance, 50000);
-  assert.equal(settle.summary.totalSpent, 30000); // 10,000 pruned + 20,000 kept order_debits
-  assert.equal(settle.summary.orderCount, 3); // 1 pruned completed + 2 kept non-cancelled orders
+  // 2. Archived 35-day-old week report stays 100% accurate across overview, monitor, monitor/ctv, and settlements!
+  const ov35 = (await server.request(`/api/admin/overview?week_start=${oldWalletWeek}`, 'GET', admin)).body;
+  assert.equal(ov35.stats.weekCtvOrders, 1);
+  assert.equal(ov35.stats.weekCtvRevenue, 20000);
+  assert.equal(ov35.stats.weekCtvProfit, 5000);
+  assert.equal(ov35.ctvs[0].weekOrders, 1);
+  assert.equal(ov35.ctvs[0].weekSpent, 20000);
+  assert.equal(ov35.ctvs[0].weekProfit, 5000);
+
+  const mon35 = (await server.request(`/api/admin/monitor?week_start=${oldWalletWeek}`, 'GET', admin)).body;
+  assert.equal(mon35.weekSummary.orderCount, 1);
+  assert.equal(mon35.weekSummary.ctvSell, 20000);
+  assert.equal(mon35.weekSummary.ctvProfit, 5000);
+  assert.equal(mon35.ctvs[0].weekOrderCount, 1);
+  assert.equal(mon35.ctvs[0].weekSell, 20000);
+  assert.equal(mon35.ctvs[0].weekProfit, 5000);
+
+  const det35 = (await server.request(`/api/admin/monitor/ctv/seller?week_start=${oldWalletWeek}`, 'GET', admin)).body;
+  assert.equal(det35.summary.totalTopup, 900000); // 100k (105d) + 300k (35d) + 500k (18d)!
+  assert.equal(det35.summary.weekTopup, 300000);  // rolled up from pruned 35d wallet tx!
+  assert.equal(det35.summary.weekOrderCount, 1);
+  assert.equal(det35.summary.weekSell, 20000);
+  assert.equal(det35.summary.weekProfit, 5000);
+
+  const settleAdmin35 = (await server.request(`/api/settlements?paged=1&week_only=1&week_start=${oldWalletWeek}`, 'GET', admin)).body;
+  assert.equal(settleAdmin35.weekSummary.ctvOrderCount, 1);
+  assert.equal(settleAdmin35.weekSummary.ctvRevenue, 20000);
+  assert.equal(settleAdmin35.weekSummary.ctvProfit, 5000);
+  assert.equal(settleAdmin35.weekSummary.totalTopup, 300000);
+  assert.ok(settleAdmin35.availableWeeks.some(w => w.weekStart === oldWalletWeek));
+
+  // 3. CTV cumulative + archived 35-day-old week report are exact AND never leak internal cost/profit/archive internals!
+  const settleCtv35 = (await server.request(`/api/settlements?paged=1&week_only=1&week_start=${oldWalletWeek}`, 'GET', seller)).body;
+  assert.equal(settleCtv35.summary.currentBalance, 50000);
+  assert.equal(settleCtv35.summary.totalSpent, 50000); // 10k (18d) + 20k (35d) + 10k (running) + 10k (recent)
+  assert.equal(settleCtv35.summary.orderCount, 5);     // 3 pruned completed + 2 kept non-cancelled orders
+  assert.equal(settleCtv35.weekSummary.orderCount, 1);
+  assert.equal(settleCtv35.weekSummary.totalSpent, 20000);
+  assert.equal(settleCtv35.weekSummary.totalTopup, 300000);
+  assert.equal(settleCtv35.weekSummary.cost, undefined);
+  assert.equal(settleCtv35.weekSummary.profit, undefined);
+
+  const ctvMe = (await server.request('/api/auth/me', 'GET', seller)).body;
+  assert.equal(ctvMe.user.archivedStats, undefined);
+  assert.equal(ctvMe.user.weeklyArchive, undefined);
+
+  // 4. Backup export/import preserves archivedStats + weeklyArchive and strips unsafe keys!
+  const exported = (await server.request('/api/admin/backup/export', 'GET', admin)).body.backup;
+  exported.settings.weeklyArchive['__proto__'] = { polluted: 1 };
+  exported.settings.weeklyArchive['bad-key'] = { orderCount: 999 };
+  const imported = await server.request('/api/admin/backup/import', 'POST', admin, { backup: exported });
+  assert.equal(imported.status, 200);
+  assert.equal(server.db.settings.weeklyArchive['bad-key'], undefined);
+  assert.equal(({}).polluted, undefined);
+  const ovAfterImport = (await server.request(`/api/admin/overview?week_start=${oldWalletWeek}`, 'GET', admin)).body;
+  assert.equal(ovAfterImport.stats.weekCtvProfit, 5000);
+  assert.equal(ovAfterImport.stats.ctvProfit, 19000);
 });
 
 test('all CTV and Admin order pages cap displayed orders at 20 and reveal contact Admin notice on scroll', () => {
