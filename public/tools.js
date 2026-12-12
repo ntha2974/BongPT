@@ -759,8 +759,10 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
           : o.isActive
           ? '<span class="badge-tag violet">Đang chạy</span>'
           : '<span class="badge-tag amber">Tạm dừng / Chờ</span>';
+        const profitVal = Number(o.markupAmount ?? (Number(o.sellPrice || 0) - Number(o.costPrice || 0)));
+        const isLoss = profitVal < 0;
         return `
-          <tr>
+          <tr${isLoss ? ' style="background:rgba(171,51,74,0.08);"' : ''}>
             <td style="white-space:nowrap;font-size:12px;">${date(o.createdAt)}</td>
             <td>
               <strong style="color:var(--color-pure-white);">${esc(o.categoryName || CAT_LABELS[o.category] || o.category)}</strong>
@@ -777,7 +779,8 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
             <td><strong style="color:#895d0a;">${money(o.sellPrice)}</strong></td>
             <td>
               <div style="font-size:12px;color:var(--color-moon-mist);">Gốc: ${money(o.costPrice)}</div>
-              <div style="font-size:11px;color:#28754e;font-weight:600;">Lãi: +${money(o.markupAmount)}</div>
+              <div style="font-size:11px;color:${isLoss ? '#ab334a' : '#28754e'};font-weight:600;">Lãi: ${profitVal > 0 ? '+' : ''}${money(profitVal)}</div>
+              <div style="margin-top:4px;">${button('✏️ Sửa giá gốc', 'data-adjust-order-cost', o.id, isLoss ? 'btn-violet' : 'btn-frost')}</div>
             </td>
             <td>${stBadge}</td>
           </tr>
@@ -1033,6 +1036,46 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
       state.adminMonitorCtvCatFilter = e.target.value;
       loadAdminMonitorCtvDetail(state.adminMonitorCtvId, true);
     });
+
+    document.querySelectorAll('[data-adjust-order-cost]').forEach(control => control.addEventListener('click', () => {
+      const order = (state.adminMonitorCtvDetail?.orders || []).find(item => item.id === control.dataset.adjustOrderCost);
+      if (!order) return;
+      const overlay = document.getElementById('appModalOverlay');
+      const box = document.getElementById('appModalBox');
+      const body = document.getElementById('appModalBody');
+      box.className = 'modal-box';
+      document.getElementById('appModalTitle').textContent = `Sửa giá gốc đơn #${order.remoteOrderId || order.id}`;
+      const curProfit = Number(order.sellPrice || 0) - Number(order.costPrice || 0);
+      body.innerHTML = `<form id="adjustOrderCostForm" class="tool-form tool-form-column">
+        <p class="tool-note">${esc(order.categoryName || order.category)} · ${esc(order.summary || '')}<br/>Giá CTV đã trả: <strong>${money(order.sellPrice)}</strong> · Giá gốc hiện tại: <strong>${money(order.costPrice)}</strong> · Lãi hiện tại: <strong style="color:${curProfit < 0 ? '#ab334a' : '#28754e'};">${curProfit > 0 ? '+' : ''}${money(curProfit)}</strong></p>
+        <p class="tool-note">Thao tác này chỉ cập nhật giá gốc nguồn & lãi Admin (không trừ hay cộng tiền ví CTV).</p>
+        <label>Giá gốc nguồn đúng (VNĐ)<input class="input-box" name="costPrice" type="number" min="0" step="1" value="${Number(order.costPrice || 0)}" required /></label>
+        <label>Ghi chú đối soát (tùy chọn)<input class="input-box" name="note" maxlength="300" placeholder="VD: Điều chỉnh lại theo giá sale 100.000đ" /></label>
+        <label class="tool-check"><input type="checkbox" name="clearReview" checked /> Đồng thời gỡ trạng thái chờ đối soát của đơn này (nếu có).</label>
+        <button type="submit" class="btn-violet">Lưu giá gốc mới</button>
+      </form>`;
+      overlay.style.display = 'flex';
+      const form = body.querySelector('#adjustOrderCostForm');
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const submit = form.querySelector('button[type="submit"]');
+        if (submit.disabled) return;
+        submit.disabled = true;
+        try {
+          const response = await apiFetch(`/api/admin/orders/${encodeURIComponent(order.id)}/cost`, 'PUT', {
+            costPrice: Number(form.elements.costPrice.value),
+            note: form.elements.note.value.trim(),
+            clearReview: Boolean(form.elements.clearReview.checked),
+          });
+          overlay.style.display = 'none';
+          body.innerHTML = '';
+          showToast(response.message);
+          state.adminOverview = null;
+          await Promise.all([loadAdminMonitor(), loadAdminMonitorCtvDetail(state.adminMonitorCtvId, true)]);
+        } catch (error) { showToast(error.message); }
+        finally { submit.disabled = false; }
+      });
+    }));
 
     document.querySelectorAll('[data-reconcile-intent]').forEach(control => control.addEventListener('click', () => {
       const intent = state.adminMonitor.intents.find(item => item.id === control.dataset.reconcileIntent);

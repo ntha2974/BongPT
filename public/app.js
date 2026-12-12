@@ -5107,6 +5107,11 @@ function renderAdminCtvPageHtml() {
                         ⚠️ Đối soát & mở đơn
                       </button>
                     ` : ''}
+                    ${((isWeekMode ? (u.weekProfit ?? u.totalProfit) : u.totalProfit) || 0) < 0 ? `
+                      <button type="button" class="btn-frost" style="padding:4px 10px;font-size:11px;color:#ab334a;border-color:rgba(171,51,74,0.45);" data-inspect-ctv-orders="${escapeHtml(u.id)}">
+                        🔍 Xem đơn lỗ / sửa gốc
+                      </button>
+                    ` : ''}
                     <button type="button" class="btn-violet" style="padding:4px 10px;font-size:11px;" data-topup-ctv="${u.id}" data-ctv-name="${escapeHtml(u.name)}">
                       + Nạp / Trừ ví
                     </button>
@@ -5182,6 +5187,13 @@ function bindAdminCtvEvents() {
   document.querySelectorAll('[data-goto-monitor-review]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.adminMonitorCtvId = btn.dataset.gotoMonitorReview || '';
+      switchView('admin_monitor');
+    });
+  });
+  document.querySelectorAll('[data-inspect-ctv-orders]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.adminMonitorCtvId = btn.dataset.inspectCtvOrders || '';
+      state.adminMonitorCtvTab = 'orders';
       switchView('admin_monitor');
     });
   });

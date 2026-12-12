@@ -4498,7 +4498,7 @@ app.get('/api/orders', requireAuth, async (req, res) => {
           lo.failedCnt = rem.failed_cnt ?? 0;
           lo.lastAssignedAt = rem.last_assigned_at || null;
           lo.note = rem.price_adjustment_note || rem.note || lo.note || null;
-          if (rem.total_price !== undefined && rem.total_price !== null && !lo.sourceRefunded) {
+          if (rem.total_price !== undefined && rem.total_price !== null && !lo.sourceRefunded && !lo.costAdjustedManually) {
             const remCost = Number(rem.total_price);
             if (validMoney(remCost, false) && remCost !== Number(lo.costPrice || 0)) {
               lo.costPrice = remCost;
@@ -5595,6 +5595,7 @@ app.post('/api/admin/intents/:id/acknowledge', asyncRoute(async (req, res) => {
       const adjusted = Number(actualCost);
       order.costPrice = adjusted;
       order.markupAmount = Number(order.sellPrice || 0) - adjusted;
+      order.costAdjustedManually = true;
       intent.actualCost = adjusted;
     }
   }
@@ -5605,6 +5606,50 @@ app.post('/api/admin/intents/:id/acknowledge', asyncRoute(async (req, res) => {
   };
   req.needsSave = true;
   res.json({ success: true, message: 'Đã ghi nhận chi phí nguồn và mở lại quyền đặt đơn cho CTV. Không tự điều chỉnh thêm tiền ví CTV.' });
+}));
+
+app.put('/api/admin/orders/:id/cost', asyncRoute(async (req, res) => {
+  const order = db.localOrders.find(o => o.id === req.params.id);
+  if (!order) return res.status(404).json({ success: false, message: 'Không tìm thấy đơn hàng này.' });
+  const rawCost = Number(req.body?.costPrice);
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+  if (!validMoney(rawCost) || note.length > 300) {
+    return res.status(400).json({ success: false, message: 'Giá gốc nguồn phải là số nguyên không âm hợp lệ.' });
+  }
+  const oldCost = Number(order.costPrice || 0);
+  order.costPrice = rawCost;
+  order.markupAmount = Number(order.sellPrice || 0) - rawCost;
+  order.costAdjustedManually = true;
+  if (note) order.note = note;
+  let unlockedReview = false;
+  if (req.body?.clearReview === true) {
+    order.requiresReview = false;
+    const linkedIntent = order.intentId ? db.orderIntents.find(i => i.id === order.intentId) : null;
+    if (linkedIntent && linkedIntent.status === 'completed' && linkedIntent.requiresReview) {
+      linkedIntent.requiresReview = false;
+      linkedIntent.actualCost = rawCost;
+      linkedIntent.reviewedBy = req.user.id;
+      linkedIntent.reviewedAt = new Date().toISOString();
+      linkedIntent.reviewNote = note || 'Admin điều chỉnh giá gốc đơn hàng.';
+      unlockedReview = true;
+    }
+  }
+  req.auditDetails = {
+    orderId: order.id,
+    remoteOrderId: order.remoteOrderId,
+    userId: order.placedBy?.id,
+    oldCost,
+    newCost: rawCost,
+    markupAmount: order.markupAmount,
+    unlockedReview,
+    ...(note ? { note } : {}),
+  };
+  req.needsSave = true;
+  res.json({
+    success: true,
+    order: { id: order.id, costPrice: order.costPrice, sellPrice: order.sellPrice, markupAmount: order.markupAmount, requiresReview: !!order.requiresReview },
+    message: `Đã cập nhật giá gốc đơn #${order.remoteOrderId || order.id} từ ${oldCost.toLocaleString('vi-VN')}đ → ${rawCost.toLocaleString('vi-VN')}đ (Lãi mới: ${order.markupAmount > 0 ? '+' : ''}${order.markupAmount.toLocaleString('vi-VN')}đ).`,
+  });
 }));
 
 app.post('/api/admin/intents/:id/reconcile', asyncRoute(async (req, res) => {

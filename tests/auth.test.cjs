@@ -2959,24 +2959,42 @@ test('pending review status surfaces on overview, monitor, and /api/auth/me; ack
   assert.equal(monBlocked.intents[0].actualCost, 30000);
   assert.equal(monBlocked.intents[0].remoteOrderId, 601);
 
-  // Admin acknowledges & records adjusted source cost 10000 -> unblocks CTV and heals profit
+  // 1. Before manual override, GET /api/orders syncs remote total_price adjustment automatically
+  remoteCost = 28000;
+  await server.request('/api/orders?refresh=1', 'GET', admin);
+  const ovSynced = (await server.request('/api/admin/overview', 'GET', admin)).body;
+  assert.equal(ovSynced.ctvs[0].weekProfit, -13000);
+
+  // 2. Admin acknowledges without custom cost -> unblocks CTV, keeps order cost
   const ack = await server.request(`/api/admin/intents/${monBlocked.intents[0].id}/acknowledge`, 'POST', admin, {
     confirmed: true,
-    note: 'Source adjusted order #601 back to 10000 VND sale price.',
-    actualCost: 10000,
+    note: 'Acknowledged cost mismatch on #601 to unblock CTV.',
   });
   assert.equal(ack.status, 200);
 
   const meUnblocked = (await server.request('/api/auth/me', 'GET', token)).body;
   assert.equal(meUnblocked.user.pendingReviewCount, 0);
+
+  // 3. CTV cannot call PUT /api/admin/orders/:id/cost (403); Admin adjusts cost to 10000 -> heals profit AND stays locked against stale remote 28000!
+  const orderId = placed.body.order.id;
+  const ctvEdit = await server.request(`/api/admin/orders/${orderId}/cost`, 'PUT', token, { costPrice: 10000 });
+  assert.equal(ctvEdit.status, 403);
+
+  const adminEdit = await server.request(`/api/admin/orders/${orderId}/cost`, 'PUT', admin, {
+    costPrice: 10000,
+    note: 'Corrected to 10000 sale cost',
+    clearReview: true,
+  });
+  assert.equal(adminEdit.status, 200);
+  assert.equal(adminEdit.body.order.markupAmount, 5000);
+
   const ovHealed = (await server.request('/api/admin/overview', 'GET', admin)).body;
   assert.equal(ovHealed.stats.pendingReviewTotal, 0);
   assert.equal(ovHealed.ctvs[0].pendingReviewCount, 0);
   assert.equal(ovHealed.ctvs[0].weekProfit, 5000);
 
-  // Also verify GET /api/orders syncs subsequent remote total_price adjustment automatically
-  remoteCost = 12000;
+  // Subsequent GET /api/orders must NOT overwrite Admin's manually adjusted cost back to stale remote 28000!
   await server.request('/api/orders?refresh=1', 'GET', admin);
-  const ovSynced = (await server.request('/api/admin/overview', 'GET', admin)).body;
-  assert.equal(ovSynced.ctvs[0].weekProfit, 3000);
+  const ovStillHealed = (await server.request('/api/admin/overview', 'GET', admin)).body;
+  assert.equal(ovStillHealed.ctvs[0].weekProfit, 5000);
 });
