@@ -710,6 +710,7 @@ async function saveDb(data) {
       }
     }
   } catch (err) {
+    console.error('saveDb failed; marking storage unhealthy:', err?.code || 'ERR', err?.message || String(err));
     storageHealthy = false;
     throw storageError();
   }

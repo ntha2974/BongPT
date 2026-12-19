@@ -99,7 +99,7 @@ const TRANSIENT_PG_CODES = new Set([
   '57P01', '57P02', '57P03', '57014', '53300',
   '08000', '08001', '08003', '08004', '08006', '08007',
 ]);
-const TRANSIENT_PG_MSG_RE = /Connection terminated|Connection ended unexpectedly|Client has encountered a connection error|server closed the connection unexpectedly|terminating connection|timeout expired|connection timeout|socket hang up|Endpoint is temporarily unavailable|Cannot connect to compute|Control plane request failed|compute is starting|the database system is starting up|unexpected EOF|SSL SYSCALL error|read ECONNRESET/i;
+const TRANSIENT_PG_MSG_RE = /Connection terminated|Connection ended unexpectedly|Client has encountered a connection error|server closed the connection unexpectedly|terminating connection|timeout expired|connection timeout|Query read timeout|socket hang up|Endpoint is temporarily unavailable|Cannot connect to compute|Control plane request failed|compute is starting|the database system is starting up|unexpected EOF|SSL SYSCALL error|read ECONNRESET/i;
 
 function isTransientPgError(error) {
   if (!error) return false;
