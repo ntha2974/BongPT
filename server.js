@@ -59,6 +59,7 @@ app.use((req, res, next) => {
 });
 
 app.get('/api/health', (req, res) => {
+  if (!storageHealthy) tryRecoverTransientPostgres();
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.status(storageHealthy ? 200 : 503).end(JSON.stringify({
@@ -73,10 +74,17 @@ app.head('/api/health', (req, res) => {
   res.status(storageHealthy ? 200 : 503).end();
 });
 
+function normalizeClientIp(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return 'unknown';
+  if (s.includes(',')) s = s.split(',')[0].trim();
+  if (s.startsWith('::ffff:')) s = s.slice(7);
+  return s.slice(0, 64) || 'unknown';
+}
+
 function normalizeIp(raw) {
-  const cleaned = String(raw || '').trim().slice(0, 64);
-  if (!cleaned) return '';
-  return cleaned.startsWith('::ffff:') ? cleaned.slice(7) : cleaned;
+  const cleaned = normalizeClientIp(raw);
+  return cleaned === 'unknown' ? '' : cleaned;
 }
 
 function getClientIp(req) {
@@ -87,6 +95,275 @@ function getClientIp(req) {
     if (xffIp && /^[0-9a-fA-F:.]+$/.test(xffIp)) return xffIp;
   }
   return normalizeIp(req.ip || req.socket?.remoteAddress) || 'unknown';
+}
+
+function isLoopbackIp(ip) {
+  return !ip || ip === 'unknown' || ip === '127.0.0.1' || ip === '::1' || ip === 'localhost';
+}
+
+function sanitizeUpstreamText(text) {
+  if (typeof text !== 'string') return '';
+  return text
+    .replace(/https?:\/\/(?:[\w.-]*hoannguyen[\w.-]*)[^\s)'"]*/gi, 'nguồn chính')
+    .replace(/hoannguyenplaytogether\.com/gi, 'nguồn chính')
+    .replace(/hoannguyen/gi, 'nguồn chính');
+}
+
+function hasRealAcceptLanguage(req) {
+  const raw = String(req?.headers?.['accept-language'] || '').trim();
+  // Real browsers & WebViews send locale tags (e.g. "vi-VN,vi;q=0.9"); Node.js undici sends "*".
+  return Boolean(raw && raw !== '*' && /[a-z]{2}/i.test(raw));
+}
+
+function classifyClientInfo(req) {
+  const ip = getClientIp(req);
+  const ua = String(req.headers?.['user-agent'] || '').trim();
+  const xrw = String(req.headers?.['x-requested-with'] || '').trim();
+  const secChUa = String(req.headers?.['sec-ch-ua'] || '').trim();
+  const secFetchSite = String(req.headers?.['sec-fetch-site'] || '').trim().toLowerCase();
+  const origin = String(req.headers?.['origin'] || '').trim();
+  const referer = String(req.headers?.['referer'] || '').trim();
+  const acceptLang = hasRealAcceptLanguage(req);
+  const webClientHeader = String(req.headers?.['x-ebong-client'] || req.headers?.['x-zn-client'] || '').trim().toLowerCase();
+  const autoHeader = String(req.headers?.['x-ebong-auto'] || req.headers?.['x-zn-auto'] || '').trim().toLowerCase();
+  const method = String(req.method || 'GET').toUpperCase();
+  const isApiWrite = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+
+  // 1. Confirmed frontend browser-automation signal (navigator.webdriver / Playwright / ChromeDriver)
+  if (autoHeader && /^(webdriver|playwright|headless|automation|chromedriver)$/.test(autoHeader)) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'bot',
+      clientLabel: 'Bot trình duyệt tự động',
+      clientReason: `Phát hiện trình duyệt đang bị điều khiển tự động (${autoHeader})`,
+    };
+  }
+
+  // 2. Confirmed headless / script / API tool signatures (strictly anchored to avoid false positives on phone models)
+  if (!ua) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'script',
+      clientLabel: 'Script (ẩn User-Agent)',
+      clientReason: 'Gọi API không có User-Agent (dấu hiệu script/tool trực tiếp)',
+    };
+  }
+  if (/headlesschrome|playwright|puppeteer|selenium|phantomjs|webdriver|slimerjs|htmlunit|cypress\//i.test(ua) || /headlesschrome/i.test(secChUa)) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'bot',
+      clientLabel: 'Bot trình duyệt tự động',
+      clientReason: 'Phát hiện công cụ tự động hóa trình duyệt (HeadlessChrome / Playwright / Puppeteer / Selenium)',
+    };
+  }
+  if (/python-requests|python-urllib|python-httpx|aiohttp|pycurl|scrapy|\bpython\/\d/i.test(ua)) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'script',
+      clientLabel: 'Script Python',
+      clientReason: 'Gọi API trực tiếp từ thư viện HTTP Python (không qua trình duyệt web)',
+    };
+  }
+  if (/^node(\/|\s|$)|undici|node-fetch|axios\/|^got(\/|\s)|superagent/i.test(ua)) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'script',
+      clientLabel: 'Script Node.js',
+      clientReason: 'Gọi API trực tiếp từ thư viện HTTP Node.js (không qua trình duyệt web)',
+    };
+  }
+  if (/^curl\//i.test(ua)) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'script',
+      clientLabel: 'Script cURL',
+      clientReason: 'Gọi API trực tiếp bằng dòng lệnh cURL',
+    };
+  }
+  if (/^wget\//i.test(ua)) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'script',
+      clientLabel: 'Script Wget',
+      clientReason: 'Gọi API trực tiếp bằng dòng lệnh Wget',
+    };
+  }
+  if (/go-http-client/i.test(ua)) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'script',
+      clientLabel: 'Script Go',
+      clientReason: 'Gọi API trực tiếp từ thư viện Go HTTP Client',
+    };
+  }
+  if (/postmanruntime|insomnia|httpie|hoppscotch|thunder client|bruno-runtime/i.test(ua)) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'tool',
+      clientLabel: 'Công cụ API (Postman/HTTP)',
+      clientReason: 'Gọi API trực tiếp bằng công cụ gửi request (Postman / Insomnia / HTTPie)',
+    };
+  }
+  if (/^okhttp\/|apache-httpclient|^java\/|windows-powershell|powershell\/|libwww-perl|^ruby(\/|\s)|^php\/|^dart\/|^rust\/|reqwest\/|guzzlehttp|fasthttp|restsharp|k6\//i.test(ua)) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'tool',
+      clientLabel: 'Script / Tool tự động',
+      clientReason: 'Gọi API trực tiếp từ thư viện/script tự động ngoài trình duyệt',
+    };
+  }
+
+  // 3. Operating System / Device detection
+  let os = '';
+  if (/iPhone/i.test(ua)) os = 'iPhone';
+  else if (/iPad/i.test(ua)) os = 'iPad';
+  else if (/iPod/i.test(ua)) os = 'iPod';
+  else if (/Android/i.test(ua)) os = 'Android';
+  else if (/Windows/i.test(ua)) os = 'Windows';
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = 'macOS';
+  else if (/CrOS/i.test(ua)) os = 'ChromeOS';
+  else if (/Linux/i.test(ua)) os = 'Linux';
+
+  // 4. In-App Browsers (TikTok, Zalo, Messenger, Facebook, Instagram, Telegram, etc.)
+  let browser = '';
+  let isInApp = false;
+  if (/TikTok|BytedanceWebview|ByteLocale|ByteFullLocale|musical_ly|TTWebView|\bTrill\b|\bAweme\b|Bytedance/i.test(ua) || /musically|ugc\.trill|ugc\.aweme|bytedance/i.test(xrw)) {
+    browser = 'TikTok';
+    isInApp = true;
+  } else if (/Zalo/i.test(ua) || /zing\.zalo/i.test(xrw)) {
+    browser = 'Zalo';
+    isInApp = true;
+  } else if (/FBAN\/Messenger|MessengerForiOS|Orca-Android|FB_IAB.*Orca/i.test(ua) || /facebook\.orca/i.test(xrw)) {
+    browser = 'Messenger';
+    isInApp = true;
+  } else if (/FBAN|FBAV|FB_IAB|FBIOS|FB4A/i.test(ua) || /facebook\.katana|facebook\.lite/i.test(xrw)) {
+    browser = 'Facebook';
+    isInApp = true;
+  } else if (/Instagram/i.test(ua) || /instagram\.android/i.test(xrw)) {
+    browser = 'Instagram';
+    isInApp = true;
+  } else if (/\bBarcelona\b/i.test(ua) || /instagram\.barcelona/i.test(xrw)) {
+    browser = 'Threads';
+    isInApp = true;
+  } else if (/Telegram/i.test(ua) || /telegram\.messenger/i.test(xrw)) {
+    browser = 'Telegram';
+    isInApp = true;
+  } else if (/Discord/i.test(ua) || /com\.discord/i.test(xrw)) {
+    browser = 'Discord';
+    isInApp = true;
+  } else if (/\bLine\//i.test(ua) || /naver\.line/i.test(xrw)) {
+    browser = 'LINE';
+    isInApp = true;
+  } else if (/MicroMessenger/i.test(ua) || /tencent\.mm/i.test(xrw)) {
+    browser = 'WeChat';
+    isInApp = true;
+  } else if (/Twitter/i.test(ua) || /twitter\.android/i.test(xrw)) {
+    browser = 'X (Twitter)';
+    isInApp = true;
+  } else if (/Shopee/i.test(ua) || /shopee\./i.test(xrw)) {
+    browser = 'Shopee';
+    isInApp = true;
+  } else if (/\bGSA\//i.test(ua) || /googlequicksearchbox/i.test(xrw)) {
+    browser = 'Google App';
+    isInApp = true;
+  } else if (/Snapchat/i.test(ua)) {
+    browser = 'Snapchat';
+    isInApp = true;
+  } else if (/CapCut/i.test(ua)) {
+    browser = 'CapCut';
+    isInApp = true;
+  } else if (/Viber/i.test(ua)) {
+    browser = 'Viber';
+    isInApp = true;
+  } else if (/WhatsApp/i.test(ua)) {
+    browser = 'WhatsApp';
+    isInApp = true;
+  }
+
+  // 5. Standard Desktop & Mobile Browsers
+  if (!browser) {
+    if (/coc_coc_browser/i.test(ua)) browser = 'Cốc Cốc';
+    else if (/EdgA?|EdgiOS|\bEdg\//i.test(ua)) browser = 'Edge';
+    else if (/OPR\/|Opera|OPT\//i.test(ua)) browser = 'Opera';
+    else if (/SamsungBrowser/i.test(ua)) browser = 'Samsung';
+    else if (/MiuiBrowser/i.test(ua)) browser = 'Xiaomi';
+    else if (/HuaweiBrowser/i.test(ua)) browser = 'Huawei';
+    else if (/HeyTapBrowser|OppoBrowser/i.test(ua)) browser = 'Oppo';
+    else if (/VivoBrowser/i.test(ua)) browser = 'Vivo';
+    else if (/UCBrowser|UCWEB/i.test(ua)) browser = 'UC Browser';
+    else if (/Brave/i.test(ua) || /"Brave"/i.test(secChUa)) browser = 'Brave';
+    else if (/Vivaldi/i.test(ua)) browser = 'Vivaldi';
+    else if (/DuckDuckGo/i.test(ua)) browser = 'DuckDuckGo';
+    else if (/YaBrowser/i.test(ua)) browser = 'Yandex';
+    else if (/Firefox|FxiOS/i.test(ua)) browser = 'Firefox';
+    else if (/Chrome|CriOS/i.test(ua)) browser = 'Chrome';
+    else if (/Safari/i.test(ua)) browser = 'Safari';
+  }
+
+  // 6. Generic iOS WKWebView / Android WebView / real browser engine fallback
+  if (!browser) {
+    if (/(iPhone|iPad|iPod)/i.test(ua) && /AppleWebKit\/\d+/i.test(ua)) {
+      browser = 'Trình duyệt trong app';
+      isInApp = true;
+    } else if (/Android/i.test(ua) && /AppleWebKit\/\d+/i.test(ua)) {
+      browser = 'Trình duyệt trong app';
+      isInApp = true;
+    } else if (/^Mozilla\/5\.0\b/i.test(ua) && /(AppleWebKit\/|Gecko\/)/i.test(ua) && Boolean(os)) {
+      browser = 'Trình duyệt web';
+    }
+  }
+
+  const hasOriginOrReferer = Boolean(origin || referer || secFetchSite === 'same-origin');
+  const hasWebAppSignal = webClientHeader === 'web' && Boolean(acceptLang);
+
+  // 7. Unrecognized User-Agent: only flag as script if ALL real browser headers are also missing
+  if (!browser) {
+    if (acceptLang || hasOriginOrReferer || webClientHeader === 'web') {
+      return {
+        ip,
+        clientKind: 'unknown',
+        clientType: 'unknown',
+        clientLabel: os ? `Ứng dụng khác · ${os}` : 'Ứng dụng / Trình duyệt khác',
+        clientReason: '',
+      };
+    }
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'script',
+      clientLabel: 'Script / Công cụ lạ',
+      clientReason: 'User-Agent không thuộc trình duyệt và thiếu toàn bộ header trình duyệt (Origin/Referer/Accept-Language)',
+    };
+  }
+
+  // 8. Spoofed browser check on write APIs (POST/PUT/PATCH/DELETE).
+  if (isApiWrite && !hasOriginOrReferer && !hasWebAppSignal) {
+    return {
+      ip,
+      clientKind: 'script',
+      clientType: 'spoofed',
+      clientLabel: `Nghi Script giả ${browser}`,
+      clientReason: `Giả mạo ${browser} nhưng gọi API ghi trực tiếp không qua giao diện web (thiếu Origin/Referer)`,
+    };
+  }
+
+  return {
+    ip,
+    clientKind: 'browser',
+    clientType: isInApp ? 'inapp' : 'browser',
+    clientLabel: os ? `${browser} · ${os}` : browser,
+    clientReason: '',
+  };
 }
 
 function hasValidSession(req) {
@@ -301,6 +578,7 @@ const READ_ONLY_POST_PATHS = new Set([
   '/customer/resolve-role-id',
   '/tools/identity/lookup',
   '/tools/identity/profile',
+  '/admin/monitor/suspicious/clear',
 ]);
 
 app.use('/api', (req, res, next) => {
@@ -318,14 +596,53 @@ app.use('/api', (req, res, next) => {
 
   res.json = body => {
     const actor = req.user || req.auditUser;
-    const recordActivity = Boolean(actor && isMutation && res.statusCode !== 429 && !req.skipAudit);
+    const statusCode = res.statusCode;
+    const isCtvBlockedGet = Boolean(
+      !isMutation &&
+      actor &&
+      actor.role === 'ctv' &&
+      (statusCode === 403 || statusCode === 429)
+    );
+    const isRamOnlyGet = Boolean(!isMutation && actor && (req.recordRamAudit === true || isCtvBlockedGet));
+    const recordActivity = Boolean(actor && !req.skipAudit && (isMutation || isRamOnlyGet));
     let committed = null;
     if (recordActivity) {
-      pushAuditRecord(actor, `${req.method} ${apiPath}`, { status: res.statusCode, ...req.auditDetails });
-      if (isWriteMutation || req.needsSave) {
+      const clientInfo = req.clientInfo || classifyClientInfo(req);
+      const actionStr = `${req.method} ${apiPath}`;
+      const isUnauthAdminFailure = actor.role === 'admin' && !req.user && statusCode >= 400;
+      const includeClientMeta = actor.role !== 'admin' || isUnauthAdminFailure;
+      const details = {
+        status: statusCode,
+        ...(includeClientMeta ? {
+          ip: clientInfo.ip,
+          clientLabel: clientInfo.clientLabel,
+          clientKind: clientInfo.clientKind,
+          ...(clientInfo.clientType ? { clientType: clientInfo.clientType } : {}),
+          ...(clientInfo.clientReason ? { clientReason: clientInfo.clientReason } : {}),
+        } : {}),
+        ...req.auditDetails,
+      };
+      if (statusCode >= 400 && body && typeof body === 'object') {
+        if (body.code && !details.errorCode) details.errorCode = String(body.code).slice(0, 64);
+        if (typeof body.message === 'string' && !details.errorMessage) {
+          details.errorMessage = sanitizeUpstreamText(body.message).slice(0, 160);
+        }
+      }
+      if (actor.role === 'ctv' && (req.user || statusCode < 400)) {
+        trackCtvClientPresence(actor, clientInfo, req);
+      }
+      if (isMutation && !req.ramOnlyAudit && statusCode !== 429) {
+        pushAuditRecord(actor, actionStr, details);
+      } else {
+        pushRamOnlyAuditRecord(actor, actionStr, details);
+      }
+      evaluateSuspiciousActivity(actor, actionStr, statusCode, details);
+      if (!req.skipDbSave && isMutation && (isWriteMutation || req.needsSave)) {
+        committed = saveDb(db);
+      } else if (!req.skipDbSave && req.needsSave) {
         committed = saveDb(db);
       }
-    } else if (req.needsSave) {
+    } else if (!req.skipDbSave && req.needsSave) {
       committed = saveDb(db);
     } else if (apiPath !== '/ping' && postgres?.hasPending?.()) {
       committed = postgres.flush();
@@ -335,11 +652,16 @@ app.use('/api', (req, res, next) => {
     return res;
   };
   if (postgres && apiPath !== '/ping') {
-    if (!storageHealthy) return unavailable();
-    if (isWriteMutation) {
+    if (!storageHealthy) {
+      tryRecoverTransientPostgres();
+      return unavailable();
+    }
+    const mayMutatePostgres = isWriteMutation && Boolean(req.headers.authorization);
+    if (mayMutatePostgres) {
       postgres.ready().then(ready => {
         if (!ready) {
           storageHealthy = false;
+          storageFailureTransient = false;
           console.error('PostgreSQL writer lock was taken by another instance; marking storage unhealthy for restart.');
           return unavailable();
         }
@@ -565,6 +887,206 @@ function verifyPasswordAsync(plain, stored) {
   });
 }
 
+const LOGIN_SPRAY_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_SPRAY_DISTINCT_THRESHOLD = 3;
+const LOGIN_SCRIPT_FAIL_THRESHOLD = 3;
+const LOGIN_AUTO_BLOCK_MS = 30 * 60 * 1000;
+const ADMIN_LOGIN_FAIL_DELAY_MS = process.env.ADMIN_LOGIN_FAIL_DELAY_MS !== undefined
+  ? Math.min(5000, Math.max(0, Number(process.env.ADMIN_LOGIN_FAIL_DELAY_MS) || 0))
+  : 500;
+
+const loginIpFailTracker = new Map(); // ip -> Array<{ ts, username, isScript, isAdmin }>
+const autoBlockedLoginIps = new Map(); // ip -> { ip, reason, blockedAt, expiresAt, attempts, usernames }
+
+function isValidBlockableIp(ip) {
+  const clean = normalizeClientIp(ip);
+  if (isLoopbackIp(clean)) return false;
+  return /^(?:\d{1,3}\.){3}\d{1,3}$/.test(clean) || /^[0-9a-f:]{3,45}$/i.test(clean);
+}
+
+function sanitizeBlockedIps(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of rawList) {
+    const ip = normalizeClientIp(typeof item === 'string' ? item : item?.ip);
+    if (!isValidBlockableIp(ip) || seen.has(ip)) continue;
+    seen.add(ip);
+    out.push({
+      ip,
+      reason: sanitizeUpstreamText(String((typeof item === 'object' && item?.reason) || 'Admin chặn thủ công')).slice(0, 180),
+      blockedAt: (typeof item === 'object' && typeof item?.blockedAt === 'string' && item.blockedAt) || new Date().toISOString(),
+      blockedBy: String((typeof item === 'object' && item?.blockedBy) || 'admin').slice(0, 64),
+    });
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+function getManualIpBlockEntry(ip) {
+  const clean = normalizeClientIp(ip);
+  if (isLoopbackIp(clean)) return null;
+  const list = Array.isArray(db?.settings?.blockedIps) ? db.settings.blockedIps : [];
+  const found = list.find(entry => entry && entry.ip === clean);
+  if (!found) return null;
+  return {
+    ip: clean,
+    mode: 'manual',
+    reason: found.reason || 'Admin chặn thủ công',
+    blockedAt: found.blockedAt || null,
+    blockedBy: found.blockedBy || 'admin',
+    expiresAt: null,
+  };
+}
+
+function getAutoIpBlockEntry(ip, now = Date.now()) {
+  const clean = normalizeClientIp(ip);
+  if (isLoopbackIp(clean)) return null;
+  const entry = autoBlockedLoginIps.get(clean);
+  if (!entry) return null;
+  if (now >= entry.expiresAt) {
+    autoBlockedLoginIps.delete(clean);
+    return null;
+  }
+  return {
+    ip: clean,
+    mode: 'auto',
+    reason: entry.reason,
+    blockedAt: entry.blockedAt,
+    expiresAt: entry.expiresAt,
+    attempts: entry.attempts || 0,
+    usernames: Array.isArray(entry.usernames) ? entry.usernames : [],
+  };
+}
+
+function getIpBlockEntry(ip, now = Date.now()) {
+  return getManualIpBlockEntry(ip) || getAutoIpBlockEntry(ip, now);
+}
+
+function autoBlockLoginIp(ip, reason, durationMs = LOGIN_AUTO_BLOCK_MS, extra = {}, now = Date.now()) {
+  const clean = normalizeClientIp(ip);
+  if (!isValidBlockableIp(clean)) return null;
+  if (!autoBlockedLoginIps.has(clean) && autoBlockedLoginIps.size >= 500) {
+    for (const [k, v] of autoBlockedLoginIps) {
+      if (now >= v.expiresAt) autoBlockedLoginIps.delete(k);
+    }
+    if (autoBlockedLoginIps.size >= 500) {
+      autoBlockedLoginIps.delete(autoBlockedLoginIps.keys().next().value);
+    }
+  }
+  const existing = autoBlockedLoginIps.get(clean);
+  const mergedUsers = Array.from(new Set([
+    ...(existing?.usernames || []),
+    ...(Array.isArray(extra.usernames) ? extra.usernames : []),
+  ].filter(Boolean))).slice(0, 12);
+  const entry = {
+    ip: clean,
+    reason: sanitizeUpstreamText(String(reason || 'Tự động khóa tạm do dò mật khẩu bất thường')).slice(0, 180),
+    blockedAt: existing?.blockedAt || new Date(now).toISOString(),
+    expiresAt: Math.max(existing?.expiresAt || 0, now + Math.max(60000, Number(durationMs) || LOGIN_AUTO_BLOCK_MS)),
+    attempts: Math.max(Number(existing?.attempts || 0), Number(extra.attempts || 0)),
+    usernames: mergedUsers,
+  };
+  autoBlockedLoginIps.set(clean, entry);
+  return entry;
+}
+
+function recordIpLoginFailure(ip, { username = '', isScript = false, isAdmin = false } = {}, now = Date.now()) {
+  const cleanIp = normalizeClientIp(ip);
+  const cleanUser = String(username || '').trim().toLowerCase().slice(0, 120);
+  if (!loginIpFailTracker.has(cleanIp) && loginIpFailTracker.size >= 500) {
+    for (const [k, arr] of loginIpFailTracker) {
+      const fresh = Array.isArray(arr) ? arr.filter(x => now - x.ts <= LOGIN_SPRAY_WINDOW_MS) : [];
+      if (fresh.length === 0) loginIpFailTracker.delete(k);
+      else loginIpFailTracker.set(k, fresh);
+    }
+    if (loginIpFailTracker.size >= 500) {
+      loginIpFailTracker.delete(loginIpFailTracker.keys().next().value);
+    }
+  }
+  const prev = loginIpFailTracker.get(cleanIp) || [];
+  const fresh = prev.filter(x => now - x.ts <= LOGIN_SPRAY_WINDOW_MS);
+  fresh.push({ ts: now, username: cleanUser, isScript: Boolean(isScript), isAdmin: Boolean(isAdmin) });
+  if (fresh.length > 50) fresh.splice(0, fresh.length - 50);
+  loginIpFailTracker.set(cleanIp, fresh);
+
+  const distinctUsernames = [];
+  let scriptFails = 0;
+  let adminFails = 0;
+  for (const item of fresh) {
+    if (item.username && item.username !== '(rỗng)' && !distinctUsernames.includes(item.username)) {
+      distinctUsernames.push(item.username);
+    }
+    if (item.isScript) scriptFails += 1;
+    if (item.isAdmin) adminFails += 1;
+  }
+  const cappedUsers = distinctUsernames.slice(0, 12);
+  let autoBlocked = false;
+  let blockReason = '';
+  if (isValidBlockableIp(cleanIp)) {
+    if (cappedUsers.length >= LOGIN_SPRAY_DISTINCT_THRESHOLD) {
+      blockReason = `Tự động khóa 30 phút: dò sai ${cappedUsers.length} tài khoản khác nhau từ cùng 1 IP`;
+      autoBlockLoginIp(cleanIp, blockReason, LOGIN_AUTO_BLOCK_MS, { usernames: cappedUsers, attempts: fresh.length }, now);
+      autoBlocked = true;
+    } else if (isScript && scriptFails >= LOGIN_SCRIPT_FAIL_THRESHOLD) {
+      blockReason = `Tự động khóa 30 phút: Script/Tool tự động đăng nhập sai ${scriptFails} lần liên tiếp`;
+      autoBlockLoginIp(cleanIp, blockReason, LOGIN_AUTO_BLOCK_MS, { usernames: cappedUsers, attempts: fresh.length }, now);
+      autoBlocked = true;
+    } else if (isAdmin && adminFails >= LOGIN_FAIL_THRESHOLD) {
+      blockReason = `Tự động khóa 30 phút: dò sai mật khẩu Quản trị viên ${adminFails} lần liên tiếp`;
+      autoBlockLoginIp(cleanIp, blockReason, LOGIN_AUTO_BLOCK_MS, { usernames: cappedUsers, attempts: fresh.length }, now);
+      autoBlocked = true;
+    }
+  }
+  return {
+    distinctUsernames: cappedUsers,
+    totalFails: fresh.length,
+    scriptFails,
+    adminFails,
+    autoBlocked,
+    blockReason,
+  };
+}
+
+function getBlockedIpsSummary(now = Date.now()) {
+  const result = [];
+  const manualSet = new Set();
+  const manualList = Array.isArray(db?.settings?.blockedIps) ? db.settings.blockedIps : [];
+  for (const entry of manualList) {
+    if (!entry || !entry.ip) continue;
+    manualSet.add(entry.ip);
+    result.push({
+      ip: entry.ip,
+      mode: 'manual',
+      reason: entry.reason || 'Admin chặn thủ công',
+      blockedAt: entry.blockedAt || null,
+      blockedBy: entry.blockedBy || 'admin',
+      expiresAt: null,
+      remainingMinutes: null,
+      usernames: [],
+    });
+  }
+  for (const [ip, entry] of autoBlockedLoginIps) {
+    if (now >= entry.expiresAt) {
+      autoBlockedLoginIps.delete(ip);
+      continue;
+    }
+    if (manualSet.has(ip)) continue;
+    result.push({
+      ip: entry.ip,
+      mode: 'auto',
+      reason: entry.reason,
+      blockedAt: entry.blockedAt,
+      blockedBy: 'system',
+      expiresAt: new Date(entry.expiresAt).toISOString(),
+      remainingMinutes: Math.max(1, Math.ceil((entry.expiresAt - now) / 60000)),
+      usernames: Array.isArray(entry.usernames) ? entry.usernames : [],
+    });
+  }
+  result.sort((a, b) => (Date.parse(b.blockedAt || 0) || 0) - (Date.parse(a.blockedAt || 0) || 0));
+  return result;
+}
+
 function checkLoginRateLimit(ip) {
   return loginIpLimiter.hit(ip, 60000, 15);
 }
@@ -575,8 +1097,38 @@ function checkLoginRateLimit(ip) {
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
 const DB_PATH = path.join(DATA_DIR, 'db.json');
 let storageHealthy = true;
+let storageFailureTransient = false;
+let storageRecoverPromise = null;
+let lastStorageRecoverAt = 0;
 let postgres;
 const storageError = () => Object.assign(new Error('Không lưu được dữ liệu. Tạm dừng thao tác để bảo vệ số dư.'), { status: 503 });
+
+function tryRecoverTransientPostgres() {
+  if (!postgres || storageHealthy || !storageFailureTransient) return null;
+  const now = Date.now();
+  if (storageRecoverPromise || now - lastStorageRecoverAt < 10000) return storageRecoverPromise;
+  lastStorageRecoverAt = now;
+  storageRecoverPromise = (async () => {
+    try {
+      const stillOwner = await postgres.ready();
+      if (!stillOwner) {
+        storageFailureTransient = false;
+        return false;
+      }
+      await postgres.save(db);
+      storageHealthy = true;
+      storageFailureTransient = false;
+      console.log('Đã tự khôi phục kết nối PostgreSQL thành công.');
+      return true;
+    } catch (err) {
+      if (!postgres.isTransientError?.(err)) storageFailureTransient = false;
+      return false;
+    } finally {
+      storageRecoverPromise = null;
+    }
+  })();
+  return storageRecoverPromise;
+}
 
 function asyncRoute(handler) {
   return (req, res, next) => handler(req, res, next).catch(next);
@@ -591,6 +1143,7 @@ const DEFAULT_DB = {
     brandName: 'ebongiu',
     maintenanceMode: false,
     clientUpdateVersion: 0,
+    blockedIps: [],
     defaultMarkup: 5000,
     categoryMarkups: {
       fruit_coin: 5000,
@@ -712,6 +1265,7 @@ async function saveDb(data) {
   } catch (err) {
     console.error('saveDb failed; marking storage unhealthy:', err?.code || 'ERR', err?.message || String(err));
     storageHealthy = false;
+    storageFailureTransient = Boolean(postgres && postgres.isTransientError?.(err));
     throw storageError();
   }
 }
@@ -751,6 +1305,7 @@ function normalizeDb(raw) {
         ...DEFAULT_DB.settings.hoanNguyen,
         ...(raw.settings?.hoanNguyen || {}),
       },
+      blockedIps: sanitizeBlockedIps(raw.settings?.blockedIps),
     },
   };
   if (!Array.isArray(merged.users) || !merged.users.some(user => user.role === 'admin')) {
@@ -1243,13 +1798,1028 @@ if (process.env.DATABASE_URL) {
   if (loaded.migrated || pruned.changed) await saveDb(db);
 }
 
-function pushAuditRecord(actor, action, details = {}) {
-  db.auditLog.unshift({
-    id: crypto.randomUUID(), actorId: actor.id, actorName: actor.name,
-    actorRole: actor.role, action: String(action).slice(0, 160), details,
-    createdAt: new Date().toISOString(),
+const CTV_ACTIVITY_LIMIT = 20;
+const SUSPICIOUS_MAX_ITEMS = 10;
+const SUSPICIOUS_TTL_MS = 24 * 60 * 60 * 1000;
+const SLIDING_WINDOW_MAX_ENTRIES = 200;
+const SPAM_WINDOW_MS = 5 * 60 * 1000;
+const SPAM_THRESHOLD = 10; // Strictly > 10 repetitions (triggers at 11+)
+const ERROR_BURST_WINDOW_MS = 3 * 60 * 1000;
+const ERROR_BURST_THRESHOLD = 5;
+const LOGIN_FAIL_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_FAIL_THRESHOLD = 3;
+const SUSPICIOUS_MERGE_WINDOW_MS = 2 * 60 * 1000;
+const ABUSE_MERGE_WINDOW_MS = 10 * 60 * 1000;
+const BOT_BURST_WINDOW_MS = 15 * 1000;
+const BOT_INTERACTIVE_BURST_THRESHOLD = 12;
+const BOT_TOTAL_API_BURST_THRESHOLD = 25;
+const HEADERLESS_GET_WINDOW_MS = 2 * 60 * 1000;
+const HEADERLESS_GET_THRESHOLD = 12;
+const PERSONAL_LOOKUP_WINDOW_MS = 15 * 60 * 1000;
+const PERSONAL_ORDER_WINDOW_MS = 30 * 60 * 1000;
+const PERSONAL_LOOKUP_MASS_THRESHOLD = 15;
+const PERSONAL_STALK_THRESHOLD = 8;
+const PERSONAL_REFRESH_WINDOW_MS = 10 * 60 * 1000;
+const PERSONAL_REFRESH_THRESHOLD = 18;
+const SHARED_IP_WINDOW_MS = 30 * 60 * 1000;
+
+const ramActorEvents = new Map(); // actorId -> up to 20 recent events today (RAM-only mirror + GET views)
+const ctvViewDedupe = new Map(); // `${actorId}|${viewKey}|${kind}` -> lastTs
+const ctvLastClient = new Map(); // ctvId -> { ip, clientKind, clientType, clientLabel, clientReason, seenAt }
+const ipToCtvMap = new Map(); // ip -> Map<ctvId, { id, name, username, clientKind, clientType, clientLabel, seenAt }>
+const ctvActionWindows = new Map(); // `${actorId}|${normAction}` -> timestamps[]
+const ctvErrorWindows = new Map(); // actorId -> timestamps[]
+const loginFailWindows = new Map(); // key -> timestamps[]
+const ctvBurstWindows = new Map(); // actorId -> timestamps[] (15s interactive actions)
+const ctvTotalApiWindows = new Map(); // actorId -> timestamps[] (15s all non-passive API calls)
+const ctvHeaderlessWindows = new Map(); // actorId -> timestamps[] (2m headerless GET scraping)
+const ctvLookupWindows = new Map(); // actorId -> Array<{ ts, targetKey, targetLabel }> (15m lookups)
+const ctvRefreshWindows = new Map(); // actorId -> timestamps[] (10m deduped live refreshes)
+const ctvRefreshLastHit = new Map(); // actorId -> lastTs (2s dedupe for paired UI refresh)
+const ctvOrderWindows = new Map(); // actorId -> timestamps[] (30m successful orders)
+let suspiciousLog = [];
+let suspiciousAutoClearCount = 0;
+let suspiciousLastClearedAt = null;
+
+function getMonitorVnDayKey(ts = Date.now()) {
+  const n = Number(ts);
+  if (!Number.isFinite(n)) return '';
+  return new Date(n + VN_OFFSET_MS).toISOString().slice(0, 10);
+}
+let monitorCurrentVnDay = getMonitorVnDayKey();
+
+function clearAllMonitorRuntimeState(now = Date.now()) {
+  ramActorEvents.clear();
+  ctvViewDedupe.clear();
+  ctvLastClient.clear();
+  ipToCtvMap.clear();
+  ctvActionWindows.clear();
+  ctvErrorWindows.clear();
+  loginFailWindows.clear();
+  loginIpFailTracker.clear();
+  for (const [ip, entry] of autoBlockedLoginIps) {
+    if (now >= entry.expiresAt) autoBlockedLoginIps.delete(ip);
+  }
+  ctvBurstWindows.clear();
+  ctvTotalApiWindows.clear();
+  ctvHeaderlessWindows.clear();
+  ctvLookupWindows.clear();
+  ctvRefreshWindows.clear();
+  ctvRefreshLastHit.clear();
+  ctvOrderWindows.clear();
+  if (suspiciousLog.length > 0) {
+    suspiciousLog = [];
+    suspiciousLastClearedAt = new Date(now).toISOString();
+  }
+}
+
+function ensureMonitorDayFresh(now = Date.now()) {
+  const today = getMonitorVnDayKey(now);
+  if (today && today !== monitorCurrentVnDay) {
+    monitorCurrentVnDay = today;
+    clearAllMonitorRuntimeState(now);
+    return true;
+  }
+  return false;
+}
+
+function pruneTimestampWindowMap(map, now, windowMs) {
+  for (const [k, arr] of map) {
+    const fresh = Array.isArray(arr) ? arr.filter(ts => now - ts <= windowMs) : [];
+    if (fresh.length === 0) map.delete(k);
+    else if (fresh.length !== arr.length) map.set(k, fresh);
+  }
+}
+
+function pruneMonitorRuntimeMaps(now = Date.now()) {
+  if (ensureMonitorDayFresh(now)) return;
+  pruneExpiredSuspicious(now);
+  pruneTimestampWindowMap(ctvActionWindows, now, SPAM_WINDOW_MS);
+  pruneTimestampWindowMap(ctvErrorWindows, now, ERROR_BURST_WINDOW_MS);
+  pruneTimestampWindowMap(loginFailWindows, now, LOGIN_FAIL_WINDOW_MS);
+  pruneTimestampWindowMap(ctvBurstWindows, now, BOT_BURST_WINDOW_MS);
+  pruneTimestampWindowMap(ctvTotalApiWindows, now, BOT_BURST_WINDOW_MS);
+  pruneTimestampWindowMap(ctvHeaderlessWindows, now, HEADERLESS_GET_WINDOW_MS);
+  pruneTimestampWindowMap(ctvRefreshWindows, now, PERSONAL_REFRESH_WINDOW_MS);
+  pruneTimestampWindowMap(ctvOrderWindows, now, PERSONAL_ORDER_WINDOW_MS);
+  for (const [uid, arr] of ctvLookupWindows) {
+    const fresh = Array.isArray(arr) ? arr.filter(x => now - x.ts <= PERSONAL_LOOKUP_WINDOW_MS) : [];
+    if (fresh.length === 0) ctvLookupWindows.delete(uid);
+    else if (fresh.length !== arr.length) ctvLookupWindows.set(uid, fresh);
+  }
+  for (const [k, ts] of ctvRefreshLastHit) {
+    if (now - ts > PERSONAL_REFRESH_WINDOW_MS) ctvRefreshLastHit.delete(k);
+  }
+  for (const [k, ts] of ctvViewDedupe) {
+    if (now - ts > 60000) ctvViewDedupe.delete(k);
+  }
+  for (const [ip, m] of ipToCtvMap) {
+    for (const [uid, info] of m) {
+      if (now - info.seenAt > SHARED_IP_WINDOW_MS) m.delete(uid);
+    }
+    if (m.size === 0) ipToCtvMap.delete(ip);
+  }
+  for (const [uid, info] of ctvLastClient) {
+    if (now - info.seenAt > SUSPICIOUS_TTL_MS) ctvLastClient.delete(uid);
+  }
+  for (const [ip, arr] of loginIpFailTracker) {
+    const fresh = Array.isArray(arr) ? arr.filter(x => now - x.ts <= LOGIN_SPRAY_WINDOW_MS) : [];
+    if (fresh.length === 0) loginIpFailTracker.delete(ip);
+    else if (fresh.length !== arr.length) loginIpFailTracker.set(ip, fresh);
+  }
+  for (const [ip, entry] of autoBlockedLoginIps) {
+    if (now >= entry.expiresAt) autoBlockedLoginIps.delete(ip);
+  }
+  for (const [ip, until] of ipTempBan) {
+    if (now >= until) ipTempBan.delete(ip);
+  }
+  for (const [k, v] of actionLimits) {
+    if (v.until <= now) actionLimits.delete(k);
+  }
+  for (const [k, v] of lookupPages) {
+    if (v.until <= now) lookupPages.delete(k);
+  }
+  for (const [k, v] of chosenCustomers) {
+    if (v.until <= now) chosenCustomers.delete(k);
+  }
+  for (const [k, v] of searchResults) {
+    if (v.until <= now) searchResults.delete(k);
+  }
+}
+
+function countFreshTimestamps(map, key, now, windowMs) {
+  const arr = map.get(key);
+  if (!Array.isArray(arr) || arr.length === 0) return 0;
+  const fresh = arr.filter(ts => now - ts <= windowMs);
+  if (fresh.length === 0) map.delete(key);
+  else if (fresh.length !== arr.length) map.set(key, fresh);
+  return fresh.length;
+}
+
+function buildClientMeta(clientInfo) {
+  if (!clientInfo) return {};
+  return {
+    ...(clientInfo.ip ? { ip: clientInfo.ip } : {}),
+    ...(clientInfo.clientLabel ? { clientLabel: clientInfo.clientLabel } : {}),
+    ...(clientInfo.clientKind ? { clientKind: clientInfo.clientKind } : {}),
+    ...(clientInfo.clientType ? { clientType: clientInfo.clientType } : {}),
+    ...(clientInfo.clientReason ? { clientReason: clientInfo.clientReason } : {}),
+  };
+}
+
+function trackCtvBehaviorSignals(req, user, clientInfo) {
+  if (!req || !user || user.role !== 'ctv' || !user.id || !clientInfo) return;
+  if (req._ctvBehaviorTracked) return;
+  req._ctvBehaviorTracked = true;
+
+  const now = Date.now();
+  const method = String(req.method || 'GET').toUpperCase();
+  const rawPath = String(req.originalUrl || req.path || '').split('?')[0];
+  const cleanPath = rawPath.startsWith('/api/') ? rawPath.slice(4) : (rawPath || '/');
+  const actionStr = `${method} ${cleanPath}`;
+  const clientMeta = buildClientMeta(clientInfo);
+
+  // 1. Confirmed Tool / Bot / Automation Script on authenticated CTV activity
+  if (clientInfo.clientKind === 'script') {
+    const toolTypeKey = `${clientInfo.clientType || 'script'}:${clientInfo.clientLabel || 'script'}`;
+    recordSuspiciousIncident({
+      type: 'tool_bot',
+      severity: 'high',
+      actorId: user.id,
+      actorName: user.name,
+      actorUsername: user.username || '',
+      action: actionStr,
+      normAction: `tool_bot:${toolTypeKey}`,
+      count: 1,
+      reason: `Phát hiện dùng ${clientInfo.clientLabel}${clientInfo.clientReason ? ` — ${clientInfo.clientReason}` : ''}`,
+      details: {
+        ...clientMeta,
+        toolCategory: clientInfo.clientType || 'script',
+      },
+    });
+  }
+
+  // Skip passive keep-alive/session polling from burst & scraping detectors
+  const isPassivePoll = cleanPath === '/ping' || cleanPath === '/auth/me';
+  if (isPassivePoll) return;
+
+  // 2. Headerless GET API scraping loop (spoofed browser UA with zero browser headers repeated rapidly)
+  if (method === 'GET' && clientInfo.clientKind === 'browser') {
+    const hasOriginOrReferer = Boolean(req.headers?.origin || req.headers?.referer || String(req.headers?.['sec-fetch-site'] || '').toLowerCase() === 'same-origin');
+    const hasAcceptLang = hasRealAcceptLanguage(req);
+    const hasWebClient = ['web'].includes(String(req.headers?.['x-ebong-client'] || req.headers?.['x-zn-client'] || '').toLowerCase());
+    if (!hasOriginOrReferer && !hasAcceptLang && !hasWebClient) {
+      const headerlessCount = pushSlidingTimestamp(ctvHeaderlessWindows, user.id, now, HEADERLESS_GET_WINDOW_MS);
+      if (headerlessCount >= HEADERLESS_GET_THRESHOLD) {
+        const scrapeLabel = `Nghi Tool cào giả ${clientInfo.clientLabel}`;
+        const scrapeReason = 'Gọi đọc API liên tục không có Origin, Referer, Accept-Language hay dấu hiệu giao diện web';
+        const curLast = ctvLastClient.get(user.id);
+        if (curLast) {
+          ctvLastClient.set(user.id, { ...curLast, clientKind: 'script', clientType: 'spoofed', clientLabel: scrapeLabel, clientReason: scrapeReason });
+        }
+        recordSuspiciousIncident({
+          type: 'tool_bot',
+          severity: 'high',
+          actorId: user.id,
+          actorName: user.name,
+          actorUsername: user.username || '',
+          action: actionStr,
+          normAction: 'tool_bot:headerless_get',
+          count: headerlessCount,
+          reason: `Gửi liên tục ${headerlessCount} yêu cầu đọc API trong 2 phút giả ${clientInfo.clientLabel} nhưng thiếu hoàn toàn header trình duyệt (Origin/Referer/Accept-Language) — nghi Tool/Script cào dữ liệu`,
+          details: {
+            ...clientMeta,
+            clientKind: 'script',
+            clientType: 'spoofed',
+            clientLabel: scrapeLabel,
+            clientReason: scrapeReason,
+          },
+        });
+      }
+    }
+  }
+
+  // 3. Live upstream refresh spam (GET ...?refresh=1), deduping paired UI clicks within 2s
+  const isLiveRefresh = method === 'GET' && String(req.query?.refresh || '') === '1' &&
+    (cleanPath === '/catalog' || cleanPath === '/orders');
+  let countedNewRefresh = false;
+  if (isLiveRefresh) {
+    const lastHit = ctvRefreshLastHit.get(user.id) || 0;
+    if (now - lastHit >= 2000) {
+      if (!ctvRefreshLastHit.has(user.id) && ctvRefreshLastHit.size >= 300) {
+        ctvRefreshLastHit.delete(ctvRefreshLastHit.keys().next().value);
+      }
+      ctvRefreshLastHit.set(user.id, now);
+      countedNewRefresh = true;
+      const refreshCount = pushSlidingTimestamp(ctvRefreshWindows, user.id, now, PERSONAL_REFRESH_WINDOW_MS);
+      const recentOrders = countFreshTimestamps(ctvOrderWindows, user.id, now, PERSONAL_ORDER_WINDOW_MS);
+      if ((refreshCount >= PERSONAL_REFRESH_THRESHOLD && recentOrders === 0) || refreshCount >= 25) {
+        recordSuspiciousIncident({
+          type: 'personal_abuse',
+          severity: (refreshCount >= 25 || clientInfo.clientKind === 'script') ? 'high' : 'medium',
+          actorId: user.id,
+          actorName: user.name,
+          actorUsername: user.username || '',
+          action: actionStr,
+          normAction: 'personal_refresh_spam',
+          count: refreshCount,
+          reason: `Spam làm mới bảng giá/dữ liệu trực tiếp ${refreshCount} lần trong 10 phút${recentOrders === 0 ? ' (0 đơn đặt mới trong 30 phút)' : ''} — nghi cào bảng giá hoặc theo dõi nguồn cho mục đích cá nhân`,
+          details: {
+            ...clientMeta,
+            recentOrders,
+          },
+        });
+      }
+    }
+  }
+
+  // 4. Machine-speed burst detection (Bot / Auto-click / Scraper)
+  if (cleanPath !== '/auth/logout' && cleanPath !== '/catalog/preview-fruit') {
+    const totalBurst = pushSlidingTimestamp(ctvTotalApiWindows, user.id, now, BOT_BURST_WINDOW_MS);
+    if (totalBurst >= BOT_TOTAL_API_BURST_THRESHOLD) {
+      recordSuspiciousIncident({
+        type: 'bot_burst',
+        severity: 'high',
+        actorId: user.id,
+        actorName: user.name,
+        actorUsername: user.username || '',
+        action: actionStr,
+        normAction: 'bot_burst:api_flood',
+        count: totalBurst,
+        reason: `Gửi dồn dập ${totalBurst} yêu cầu API chỉ trong 15 giây — tốc độ phi nhân loại, nghi dùng Bot / Tool cào dữ liệu tự động`,
+        details: clientMeta,
+      });
+    }
+
+    const isInteractiveWrite = (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') && cleanPath !== '/auth/login';
+    if (isInteractiveWrite || countedNewRefresh) {
+      const interactiveBurst = pushSlidingTimestamp(ctvBurstWindows, user.id, now, BOT_BURST_WINDOW_MS);
+      if (interactiveBurst >= BOT_INTERACTIVE_BURST_THRESHOLD) {
+        recordSuspiciousIncident({
+          type: 'bot_burst',
+          severity: 'high',
+          actorId: user.id,
+          actorName: user.name,
+          actorUsername: user.username || '',
+          action: actionStr,
+          normAction: 'bot_burst:interactive',
+          count: interactiveBurst,
+          reason: `Thao tác tương tác dồn dập ${interactiveBurst} lần chỉ trong 15 giây — tốc độ bất thường, nghi dùng Bot / Auto-click hoặc Script tự động`,
+          details: clientMeta,
+        });
+      }
+    }
+  }
+}
+
+function trackCtvClientPresence(user, clientInfo, req = null) {
+  if (!user || user.role !== 'ctv' || !user.id || !clientInfo) return;
+  const now = Date.now();
+  ensureMonitorDayFresh(now);
+  const ip = clientInfo.ip || 'unknown';
+  const entry = {
+    id: user.id,
+    name: user.name || user.username || 'CTV',
+    username: user.username || '',
+    ip,
+    clientKind: clientInfo.clientKind || 'browser',
+    clientType: clientInfo.clientType || 'browser',
+    clientLabel: clientInfo.clientLabel || 'Trình duyệt',
+    clientReason: clientInfo.clientReason || '',
+    seenAt: now,
+  };
+  if (!ctvLastClient.has(user.id) && ctvLastClient.size >= 250) {
+    ctvLastClient.delete(ctvLastClient.keys().next().value);
+  }
+  ctvLastClient.set(user.id, entry);
+
+  if (req) {
+    trackCtvBehaviorSignals(req, user, clientInfo);
+  }
+
+  if (isLoopbackIp(ip)) return;
+  if (!ipToCtvMap.has(ip) && ipToCtvMap.size >= 500) {
+    for (const [k, m] of ipToCtvMap) {
+      for (const [uid, info] of m) if (now - info.seenAt > SHARED_IP_WINDOW_MS) m.delete(uid);
+      if (m.size === 0) ipToCtvMap.delete(k);
+    }
+    if (ipToCtvMap.size >= 500) ipToCtvMap.delete(ipToCtvMap.keys().next().value);
+  }
+  const group = ipToCtvMap.get(ip) || new Map();
+  for (const [uid, info] of group) {
+    if (now - info.seenAt > SHARED_IP_WINDOW_MS) group.delete(uid);
+  }
+  group.set(user.id, entry);
+  ipToCtvMap.set(ip, group);
+
+  if (group.size >= 2) {
+    const members = [...group.values()].sort((a, b) => b.seenAt - a.seenAt);
+    const labelList = members.map(m => `${m.name}${m.username ? ` (@${m.username})` : ''}`).join(', ');
+    recordSuspiciousIncident({
+      type: 'shared_ip',
+      severity: 'high',
+      actorId: user.id,
+      actorName: user.name,
+      actorUsername: user.username || '',
+      action: 'SHARED_IP',
+      normAction: `shared_ip:${ip}`,
+      count: group.size,
+      reason: `${group.size} tài khoản CTV cùng dùng chung IP ${ip}: ${labelList}`,
+      details: {
+        ip,
+        clientLabel: entry.clientLabel,
+        clientKind: entry.clientKind,
+        clientType: entry.clientType,
+        sharedAccounts: members.map(m => ({ id: m.id, name: m.name, username: m.username, clientLabel: m.clientLabel, clientKind: m.clientKind, clientType: m.clientType })),
+      },
+    });
+  }
+}
+
+function getActiveSharedIpGroups() {
+  const now = Date.now();
+  ensureMonitorDayFresh(now);
+  const groups = [];
+  for (const [ip, m] of ipToCtvMap) {
+    for (const [uid, info] of m) {
+      if (now - info.seenAt > SHARED_IP_WINDOW_MS) m.delete(uid);
+    }
+    if (m.size === 0) {
+      ipToCtvMap.delete(ip);
+      continue;
+    }
+    if (m.size >= 2) {
+      const members = [...m.values()].sort((a, b) => b.seenAt - a.seenAt);
+      groups.push({
+        ip,
+        count: members.length,
+        accounts: members.map(x => ({
+          id: x.id,
+          name: x.name,
+          username: x.username,
+          clientLabel: x.clientLabel,
+          clientKind: x.clientKind,
+          clientType: x.clientType,
+          seenAt: new Date(x.seenAt).toISOString(),
+        })),
+      });
+    }
+  }
+  return groups.slice(0, 20);
+}
+
+function recordCtvViewActivity(req, user, viewKey, viewSummary, extra = {}) {
+  if (!user || user.role !== 'ctv' || !viewKey) return;
+  const now = Date.now();
+  const clientInfo = req?.clientInfo || (req ? classifyClientInfo(req) : null);
+  if (clientInfo) trackCtvClientPresence(user, clientInfo, req);
+  const kind = extra.refresh ? 'refresh' : 'view';
+  const windowMs = extra.refresh ? 10000 : 25000;
+  const key = `${user.id}|${viewKey}|${kind}`;
+  const prev = ctvViewDedupe.get(key) || 0;
+  if (now - prev < windowMs) return;
+  if (ctvViewDedupe.size >= 500) {
+    for (const [k, ts] of ctvViewDedupe) if (now - ts > 60000) ctvViewDedupe.delete(k);
+    if (ctvViewDedupe.size >= 500) ctvViewDedupe.delete(ctvViewDedupe.keys().next().value);
+  }
+  ctvViewDedupe.set(key, now);
+  pushRamOnlyAuditRecord(user, `VIEW ${viewKey}`, {
+    status: 200,
+    category: viewKey,
+    viewSummary,
+    ...(clientInfo ? buildClientMeta(clientInfo) : {}),
+    ...extra,
   });
+}
+
+function rememberRamActorEvent(actorId, record) {
+  if (!actorId || actorId === 'anonymous') return;
+  ensureMonitorDayFresh();
+  if (!ramActorEvents.has(actorId) && ramActorEvents.size >= 250) {
+    ramActorEvents.delete(ramActorEvents.keys().next().value);
+  }
+  const list = ramActorEvents.get(actorId) || [];
+  list.unshift(record);
+  if (list.length > CTV_ACTIVITY_LIMIT) list.length = CTV_ACTIVITY_LIMIT;
+  ramActorEvents.set(actorId, list);
+}
+
+function pushRamOnlyAuditRecord(actor, action, details = {}) {
+  const record = {
+    id: crypto.randomUUID(),
+    actorId: actor.id,
+    actorName: actor.name,
+    actorRole: actor.role,
+    action: String(action).slice(0, 160),
+    details,
+    createdAt: new Date().toISOString(),
+  };
+  rememberRamActorEvent(actor.id, record);
+  return record;
+}
+
+function sanitizeAuditEvent(e) {
+  if (!e || typeof e !== 'object') return e;
+  const details = e.details && typeof e.details === 'object'
+    ? Object.fromEntries(
+        Object.entries(e.details)
+          .filter(([k]) => k === 'passwordReset' || !/password|token|secret/i.test(k))
+          .map(([k, v]) => [k, typeof v === 'string' ? sanitizeUpstreamText(v) : v])
+      )
+    : {};
+  return {
+    id: e.id,
+    actorId: e.actorId,
+    actorName: sanitizeUpstreamText(String(e.actorName || '')),
+    actorRole: e.actorRole,
+    action: sanitizeUpstreamText(String(e.action || '')),
+    details,
+    createdAt: e.createdAt,
+  };
+}
+
+function pushAuditRecord(actor, action, details = {}) {
+  const record = {
+    id: crypto.randomUUID(),
+    actorId: actor.id,
+    actorName: actor.name,
+    actorRole: actor.role,
+    action: String(action).slice(0, 160),
+    details,
+    createdAt: new Date().toISOString(),
+  };
+  db.auditLog.unshift(record);
   if (db.auditLog.length > MAX_AUDIT_LOG_ENTRIES) db.auditLog = db.auditLog.slice(0, MAX_AUDIT_LOG_ENTRIES);
+  rememberRamActorEvent(actor.id, record);
+  if (details?.userId && details.userId !== actor.id) {
+    rememberRamActorEvent(details.userId, record);
+  }
+  return record;
+}
+
+function normalizeActionForSpam(action) {
+  return String(action || '')
+    .replace(/^((?:PUT|DELETE|GET)\s+\/orders\/)[^/\s]+\/\d+(\/toggle-active)?$/i, '$1:category/:id$2')
+    .replace(/^((?:PUT|DELETE)\s+\/orders\/weather_buff\/)\d+(\/slots\/)\d+$/i, '$1:id$2:slot')
+    .replace(/^((?:PUT|POST)\s+\/orders\/weather_buff\/)\d+(\/(?:weathers|share-link))$/i, '$1:id$2');
+}
+
+function pushSlidingTimestamp(map, key, now, windowMs, maxKeys = 500, maxEntries = SLIDING_WINDOW_MAX_ENTRIES) {
+  if (!map.has(key) && map.size >= maxKeys) {
+    for (const [k, arr] of map) {
+      const fresh = arr.filter(ts => now - ts <= windowMs);
+      if (fresh.length === 0) map.delete(k);
+      else map.set(k, fresh);
+    }
+    if (map.size >= maxKeys) map.delete(map.keys().next().value);
+  }
+  const prev = map.get(key) || [];
+  const next = prev.filter(ts => now - ts <= windowMs);
+  next.push(now);
+  if (next.length > maxEntries) next.splice(0, next.length - maxEntries);
+  map.set(key, next);
+  return next.length;
+}
+
+function pruneExpiredSuspicious(now = Date.now()) {
+  if (ensureMonitorDayFresh(now)) return;
+  if (suspiciousLog.length === 0) return;
+  const before = suspiciousLog.length;
+  const todayKey = getMonitorVnDayKey(now);
+  suspiciousLog = suspiciousLog.filter(item => {
+    const ts = Date.parse(item.updatedAt || item.createdAt || 0);
+    return Number.isFinite(ts) && now - ts <= SUSPICIOUS_TTL_MS && getMonitorVnDayKey(ts) === todayKey;
+  });
+  if (before > 0 && suspiciousLog.length === 0) {
+    suspiciousLastClearedAt = new Date(now).toISOString();
+  }
+}
+
+function recordSuspiciousIncident({ type, severity = 'medium', actorId, actorName, actorUsername = '', action, normAction, count = 1, reason, details = {} }) {
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  pruneExpiredSuspicious(now);
+
+  const mergeWindowMs = type === 'shared_ip'
+    ? SHARED_IP_WINDOW_MS
+    : (['tool_bot', 'bot_burst', 'personal_abuse', 'admin_login_attempt', 'login_ip_blocked'].includes(type) ? ABUSE_MERGE_WINDOW_MS : SUSPICIOUS_MERGE_WINDOW_MS);
+
+  const isIpScopedLoginAlert = Boolean(
+    details?.ip && details.ip !== 'unknown' && (
+      type === 'admin_login_attempt' ||
+      type === 'login_ip_blocked' ||
+      (actorId === 'anonymous' && (type === 'failed_login_burst' || (type === 'rate_limit' && normAction === 'POST /auth/login')))
+    )
+  );
+  const sanitizeDetailsMap = (obj) => Object.fromEntries(
+    Object.entries(obj || {})
+      .filter(([k]) => !/password|token|secret/i.test(k))
+      .map(([k, v]) => [
+        k,
+        typeof v === 'string'
+          ? sanitizeUpstreamText(v)
+          : (Array.isArray(v) ? v.map(x => typeof x === 'string' ? sanitizeUpstreamText(x) : x) : v),
+      ])
+  );
+  const mergeAttemptedUsernames = (prevDetails = {}, nextDetails = {}) => {
+    const combined = [
+      ...(Array.isArray(prevDetails.attemptedUsernames) ? prevDetails.attemptedUsernames : []),
+      prevDetails.username,
+      ...(Array.isArray(nextDetails.attemptedUsernames) ? nextDetails.attemptedUsernames : []),
+      nextDetails.username,
+    ]
+      .map(x => String(x || '').trim())
+      .filter(Boolean);
+    return Array.from(new Set(combined)).slice(0, 12);
+  };
+
+  const existingIdx = suspiciousLog.findIndex(
+    item =>
+      (type === 'shared_ip'
+        ? item.normAction === normAction
+        : (isIpScopedLoginAlert
+          ? item.normAction === normAction && item.details?.ip === details.ip
+          : item.actorId === actorId && item.normAction === normAction)) &&
+      item.type === type &&
+      now - Date.parse(item.updatedAt || item.createdAt || 0) <= mergeWindowMs
+  );
+  if (existingIdx >= 0) {
+    const existing = suspiciousLog[existingIdx];
+    existing.count = type === 'shared_ip' ? Math.max(1, Number(count || 1)) : Math.max(existing.count + 1, count);
+    if (severity === 'high') existing.severity = 'high';
+    existing.updatedAt = nowIso;
+    if (action) existing.action = sanitizeUpstreamText(String(action));
+    existing.reason = reason ? sanitizeUpstreamText(String(reason)) : existing.reason;
+    const cleanNextDetails = sanitizeDetailsMap(details);
+    const mergedUsernames = mergeAttemptedUsernames(existing.details, cleanNextDetails);
+    existing.details = {
+      ...existing.details,
+      ...cleanNextDetails,
+      ...(mergedUsernames.length > 0 ? { attemptedUsernames: mergedUsernames } : {}),
+    };
+    if (existing.actorId === 'anonymous' && mergedUsernames.length > 1) {
+      existing.actorUsername = `${mergedUsernames[0]} (+${mergedUsernames.length - 1})`;
+    }
+    if (existingIdx > 0) {
+      suspiciousLog.splice(existingIdx, 1);
+      suspiciousLog.unshift(existing);
+    }
+    return existing;
+  }
+
+  // Strictly capped at 10 items: when a new (11th) distinct incident arrives, auto-clear old items first.
+  if (suspiciousLog.length >= SUSPICIOUS_MAX_ITEMS) {
+    suspiciousLog = [];
+    suspiciousAutoClearCount += 1;
+    suspiciousLastClearedAt = nowIso;
+  }
+
+  const cleanDetails = sanitizeDetailsMap(details);
+  const initialUsernames = mergeAttemptedUsernames({}, cleanDetails);
+  if (initialUsernames.length > 0) cleanDetails.attemptedUsernames = initialUsernames;
+  const resolvedActorUsername = (actorId === 'anonymous' || !actorId) && initialUsernames.length > 1
+    ? `${initialUsernames[0]} (+${initialUsernames.length - 1})`
+    : String(actorUsername || '');
+
+  const item = {
+    id: crypto.randomUUID(),
+    type,
+    severity,
+    actorId: actorId || 'anonymous',
+    actorName: sanitizeUpstreamText(String(actorName || 'Không xác định')),
+    actorUsername: resolvedActorUsername,
+    action: sanitizeUpstreamText(String(action || '')),
+    normAction: String(normAction || action || ''),
+    count: Math.max(1, Number(count || 1)),
+    reason: sanitizeUpstreamText(String(reason || '')),
+    details: cleanDetails,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  suspiciousLog.unshift(item);
+  return item;
+}
+
+function evaluateSuspiciousActivity(actor, action, statusCode, details = {}) {
+  if (!actor) return;
+  const isFailedAdminLogin = action === 'POST /auth/login' && actor.role === 'admin' && statusCode >= 400;
+  if (actor.role === 'admin' && !isFailedAdminLogin) return;
+  const now = Date.now();
+  const userObj = actor.id && actor.id !== 'anonymous' ? db.users.find(u => u.id === actor.id) : null;
+  const actorUsername = userObj?.username || details?.username || '';
+  const actorName = userObj?.name || actor.name || actorUsername || 'Chưa xác thực';
+  const normAction = normalizeActionForSpam(action);
+
+  const clientMeta = {
+    ...(details.ip ? { ip: details.ip } : {}),
+    ...(details.clientLabel ? { clientLabel: details.clientLabel } : {}),
+    ...(details.clientKind ? { clientKind: details.clientKind } : {}),
+    ...(details.clientType ? { clientType: details.clientType } : {}),
+    ...(details.clientReason ? { clientReason: details.clientReason } : {}),
+  };
+
+  // 1. Login security monitoring: failed admin login attempts, IP auto/manual blocks, rate limit, or failed bursts
+  if (action === 'POST /auth/login') {
+    const attemptedUsernames = Array.from(new Set([
+      ...(Array.isArray(details.attemptedUsernames) ? details.attemptedUsernames : []),
+      actorUsername,
+    ].map(x => String(x || '').trim()).filter(Boolean))).slice(0, 12);
+
+    if (isFailedAdminLogin) {
+      const adminFailKey = `admin_login:${details.ip || 'unknown'}`;
+      const adminFailCount = pushSlidingTimestamp(loginFailWindows, adminFailKey, now, LOGIN_FAIL_WINDOW_MS);
+      const reason = details.autoBlocked
+        ? `Dò mật khẩu tài khoản Quản trị viên (${adminFailCount} lần) — đã tự động khóa IP 30 phút`
+        : (statusCode === 429
+          ? `Bị chặn khi tiếp tục dò mật khẩu tài khoản Quản trị viên (${adminFailCount} lần)`
+          : `Phát hiện đăng nhập thất bại vào tài khoản Quản trị viên (${adminFailCount} lần trong 5 phút)`);
+      recordSuspiciousIncident({
+        type: 'admin_login_attempt',
+        severity: 'high',
+        actorId: actor.id,
+        actorName: actorName || 'Quản trị viên',
+        actorUsername,
+        action,
+        normAction,
+        count: adminFailCount,
+        reason,
+        details: {
+          username: actorUsername || undefined,
+          ...(attemptedUsernames.length > 0 ? { attemptedUsernames } : {}),
+          loginOutcome: details.loginOutcome || (statusCode === 429 ? 'rate_limited' : 'wrong_password'),
+          ...(details.autoBlocked ? { autoBlocked: true, blockMode: 'auto' } : {}),
+          status: statusCode,
+          ...clientMeta,
+        },
+      });
+      return;
+    }
+
+    if (details.autoBlocked || details.loginOutcome === 'ip_blocked') {
+      const blockMode = details.blockMode || 'auto';
+      const reason = details.blockReason || (blockMode === 'manual'
+        ? 'IP đang bị Admin chặn nhưng vẫn tiếp tục gửi yêu cầu đăng nhập'
+        : 'Đã tự động khóa tạm IP 30 phút do dò mật khẩu bất thường');
+      recordSuspiciousIncident({
+        type: 'login_ip_blocked',
+        severity: 'high',
+        actorId: actor.id,
+        actorName,
+        actorUsername,
+        action,
+        normAction,
+        count: Math.max(1, attemptedUsernames.length),
+        reason,
+        details: {
+          username: actorUsername || undefined,
+          ...(attemptedUsernames.length > 0 ? { attemptedUsernames } : {}),
+          loginOutcome: details.loginOutcome || 'ip_blocked',
+          blockMode,
+          status: statusCode,
+          ...clientMeta,
+        },
+      });
+      return;
+    }
+
+    if (statusCode === 429) {
+      recordSuspiciousIncident({
+        type: 'rate_limit',
+        severity: 'high',
+        actorId: actor.id,
+        actorName,
+        actorUsername,
+        action,
+        normAction,
+        count: 1,
+        reason: 'Đăng nhập sai hoặc gửi yêu cầu đăng nhập vượt giới hạn tốc độ (429)',
+        details: {
+          username: actorUsername || undefined,
+          ...(attemptedUsernames.length > 0 ? { attemptedUsernames } : {}),
+          loginOutcome: 'rate_limited',
+          status: statusCode,
+          ...clientMeta,
+        },
+      });
+      return;
+    }
+    if (statusCode === 401 || statusCode === 403) {
+      const loginKey = actor.id !== 'anonymous'
+        ? actor.id
+        : (details.ip && details.ip !== 'unknown' ? `login_ip:${details.ip}` : `login:${actorUsername || 'unknown'}`);
+      const failCount = pushSlidingTimestamp(loginFailWindows, loginKey, now, LOGIN_FAIL_WINDOW_MS);
+      if (failCount >= LOGIN_FAIL_THRESHOLD) {
+        const reason = attemptedUsernames.length > 1
+          ? `Đăng nhập thất bại ${failCount} lần với ${attemptedUsernames.length} tài khoản khác nhau trong 5 phút`
+          : `Đăng nhập thất bại liên tiếp ${failCount} lần trong 5 phút`;
+        recordSuspiciousIncident({
+          type: 'failed_login_burst',
+          severity: 'high',
+          actorId: actor.id,
+          actorName,
+          actorUsername,
+          action,
+          normAction,
+          count: failCount,
+          reason,
+          details: {
+            username: actorUsername || undefined,
+            ...(attemptedUsernames.length > 0 ? { attemptedUsernames } : {}),
+            loginOutcome: details.loginOutcome || (statusCode === 403 ? 'locked' : 'wrong_password'),
+            status: statusCode,
+            ...clientMeta,
+          },
+        });
+      }
+      return;
+    }
+  }
+
+  if (actor.role !== 'ctv') return;
+
+  // 2. Unauthorized / forbidden action (403)
+  if (statusCode === 403) {
+    recordSuspiciousIncident({
+      type: 'unauthorized_attempt',
+      severity: 'high',
+      actorId: actor.id,
+      actorName,
+      actorUsername,
+      action,
+      normAction,
+      count: 1,
+      reason: 'Thao tác vượt quyền hoặc truy cập mục bị hạn chế (403)',
+      details: {
+        category: details.category,
+        remoteOrderId: details.remoteOrderId,
+        errorCode: details.errorCode,
+        status: statusCode,
+        ...clientMeta,
+      },
+    });
+    return;
+  }
+
+  // 3. Rate limit exceeded (429)
+  if (statusCode === 429) {
+    recordSuspiciousIncident({
+      type: 'rate_limit',
+      severity: 'high',
+      actorId: actor.id,
+      actorName,
+      actorUsername,
+      action,
+      normAction,
+      count: 1,
+      reason: 'Spam thao tác vượt giới hạn tốc độ hệ thống (429)',
+      details: {
+        category: details.category,
+        roleId: details.roleId,
+        nickname: details.nickname,
+        status: statusCode,
+        ...clientMeta,
+      },
+    });
+    return;
+  }
+
+  // 3b. Record productive order placement so normal selling CTVs are not mistaken for personal-lookup abusers
+  if (action === 'POST /orders/place' && statusCode < 400) {
+    pushSlidingTimestamp(ctvOrderWindows, actor.id, now, PERSONAL_ORDER_WINDOW_MS);
+  }
+
+  // 3c. Personal abuse detection on player/ID lookup tools
+  const isLookupAction = statusCode < 400 && (
+    action === 'POST /tools/identity/lookup' ||
+    action === 'POST /tools/identity/profile' ||
+    action === 'POST /customer/search-ingame' ||
+    action === 'POST /customer/resolve-role-id'
+  );
+  if (isLookupAction) {
+    const rawRoleId = String(details.roleId || details.query || '').trim();
+    const rawNick = String(details.nickname || '').trim();
+    const rawSuid = String(details.suid || '').trim();
+    const targetKey = rawRoleId ? `id:${rawRoleId.toLowerCase()}` : (rawSuid ? `suid:${rawSuid}` : (rawNick ? `nick:${rawNick.toLowerCase()}` : ''));
+    const targetLabel = rawNick && rawRoleId
+      ? `${rawNick} (ID ${rawRoleId})`
+      : (rawNick || (rawRoleId ? `ID ${rawRoleId}` : (rawSuid ? `SUID ${rawSuid}` : '')));
+    if (!ctvLookupWindows.has(actor.id) && ctvLookupWindows.size >= 300) {
+      ctvLookupWindows.delete(ctvLookupWindows.keys().next().value);
+    }
+    const prevLookups = ctvLookupWindows.get(actor.id) || [];
+    const freshLookups = prevLookups.filter(x => now - x.ts <= PERSONAL_LOOKUP_WINDOW_MS);
+    freshLookups.push({ ts: now, targetKey, targetLabel });
+    if (freshLookups.length > 100) freshLookups.splice(0, freshLookups.length - 100);
+    ctvLookupWindows.set(actor.id, freshLookups);
+
+    const recentOrders = countFreshTimestamps(ctvOrderWindows, actor.id, now, PERSONAL_ORDER_WINDOW_MS);
+    const sameTargetCount = targetKey ? freshLookups.filter(x => x.targetKey === targetKey).length : 0;
+    const totalLookups = freshLookups.length;
+    const distinctTargets = new Set(freshLookups.map(x => x.targetKey).filter(Boolean)).size;
+
+    if (targetKey && ((sameTargetCount >= PERSONAL_STALK_THRESHOLD && recentOrders === 0) || sameTargetCount >= 12)) {
+      recordSuspiciousIncident({
+        type: 'personal_abuse',
+        severity: (sameTargetCount >= 12 || details.clientKind === 'script') ? 'high' : 'medium',
+        actorId: actor.id,
+        actorName,
+        actorUsername,
+        action,
+        normAction: `personal_stalk:${targetKey}`,
+        count: sameTargetCount,
+        reason: `Tra cứu/soi lặp lại cùng 1 nhân vật "${targetLabel}" ${sameTargetCount} lần trong 15 phút${recentOrders === 0 ? ' (0 đơn đặt mới)' : ''} — nghi dùng công cụ cho mục đích cá nhân`,
+        details: {
+          roleId: details.roleId || details.query,
+          nickname: details.nickname,
+          recentOrders,
+          ...clientMeta,
+        },
+      });
+    } else if (totalLookups >= PERSONAL_LOOKUP_MASS_THRESHOLD && recentOrders === 0) {
+      recordSuspiciousIncident({
+        type: 'personal_abuse',
+        severity: (totalLookups >= 20 || details.clientKind === 'script') ? 'high' : 'medium',
+        actorId: actor.id,
+        actorName,
+        actorUsername,
+        action,
+        normAction: 'personal_lookup_mass',
+        count: totalLookups,
+        reason: `Lạm dụng tra cứu ID/nhân vật ${totalLookups} lần${distinctTargets > 1 ? ` (${distinctTargets} mục tiêu)` : ''} trong 15 phút nhưng không phát sinh đơn hàng nào (0 đơn/30 phút) — nghi dùng cho mục đích cá nhân hoặc cào dữ liệu`,
+        details: {
+          roleId: details.roleId || details.query,
+          nickname: details.nickname,
+          recentOrders,
+          ...clientMeta,
+        },
+      });
+    }
+  }
+
+  // 4. Same action repeated > 10 times within 5 minutes (11+ calls)
+  const repeatKey = `${actor.id}|${normAction}`;
+  const repeatCount = pushSlidingTimestamp(ctvActionWindows, repeatKey, now, SPAM_WINDOW_MS);
+  if (repeatCount > SPAM_THRESHOLD) {
+    const isHighRisk = /^(POST \/orders\/place|PUT \/orders\/|DELETE \/)/.test(normAction) || details.clientKind === 'script';
+    const recentOrders = countFreshTimestamps(ctvOrderWindows, actor.id, now, PERSONAL_ORDER_WINDOW_MS);
+    const isPersonalLook = /^(POST \/tools\/identity|POST \/customer\/|POST \/catalog\/preview-fruit)/.test(normAction);
+    const spamReason = details.clientKind === 'script'
+      ? `Dùng ${details.clientLabel || 'Script/Tool'} spam lặp lại thao tác ${repeatCount} lần trong 5 phút`
+      : (isPersonalLook && recentOrders === 0
+        ? `Spam lặp lại thao tác ${repeatCount} lần trong 5 phút (0 đơn đặt mới — nghi lạm dụng cho mục đích cá nhân)`
+        : `Lặp lại thao tác ${repeatCount} lần trong 5 phút (vượt ngưỡng >10 lần)`);
+    recordSuspiciousIncident({
+      type: 'action_spam',
+      severity: isHighRisk ? 'high' : 'medium',
+      actorId: actor.id,
+      actorName,
+      actorUsername,
+      action,
+      normAction,
+      count: repeatCount,
+      reason: spamReason,
+      details: {
+        roleId: details.roleId || details.query,
+        nickname: details.nickname,
+        category: details.category,
+        remoteOrderId: details.remoteOrderId,
+        ...clientMeta,
+      },
+    });
+  }
+
+  // 5. Repeated rejected/invalid requests (400 / 409 >= 5 times in 3 minutes)
+  if (statusCode === 400 || statusCode === 409) {
+    const errCount = pushSlidingTimestamp(ctvErrorWindows, actor.id, now, ERROR_BURST_WINDOW_MS);
+    if (errCount >= ERROR_BURST_THRESHOLD) {
+      recordSuspiciousIncident({
+        type: 'repeated_errors',
+        severity: 'medium',
+        actorId: actor.id,
+        actorName,
+        actorUsername,
+        action,
+        normAction: 'error_burst',
+        count: errCount,
+        reason: `Gửi ${errCount} yêu cầu bị từ chối/lỗi liên tiếp trong 3 phút`,
+        details: {
+          category: details.category,
+          errorCode: details.errorCode,
+          status: statusCode,
+          ...clientMeta,
+        },
+      });
+    }
+  }
+}
+
+function getMergedCtvEvents(ctvId, limit = CTV_ACTIVITY_LIMIT) {
+  const now = Date.now();
+  ensureMonitorDayFresh(now);
+  const todayKey = getMonitorVnDayKey(now);
+  const cap = Math.min(CTV_ACTIVITY_LIMIT, Math.max(1, Number(limit) || CTV_ACTIVITY_LIMIT));
+  const seen = new Set();
+  const merged = [];
+  const isToday = (e) => {
+    const ts = Date.parse(e?.createdAt || 0);
+    return Number.isFinite(ts) && getMonitorVnDayKey(ts) === todayKey;
+  };
+  const ramList = ramActorEvents.get(ctvId) || [];
+  for (const e of ramList) {
+    if (!e || seen.has(e.id) || !isToday(e)) continue;
+    seen.add(e.id);
+    merged.push(e);
+  }
+  for (const e of db.auditLog) {
+    if (!e || seen.has(e.id) || !isToday(e)) continue;
+    if (e.actorId === ctvId || e.details?.userId === ctvId) {
+      seen.add(e.id);
+      merged.push(e);
+    }
+  }
+  merged.sort((a, b) => (Date.parse(b.createdAt || 0) || 0) - (Date.parse(a.createdAt || 0) || 0));
+  return merged.slice(0, cap);
+}
+
+function getPublicSuspiciousState() {
+  pruneExpiredSuspicious();
+  return {
+    items: suspiciousLog.slice(0, SUSPICIOUS_MAX_ITEMS),
+    meta: {
+      maxItems: SUSPICIOUS_MAX_ITEMS,
+      activityLimit: CTV_ACTIVITY_LIMIT,
+      spamThreshold: SPAM_THRESHOLD,
+      resetDailyTz: 'UTC+7',
+      autoClearCount: suspiciousAutoClearCount,
+      lastClearedAt: suspiciousLastClearedAt,
+    },
+  };
+}
+
+function computeCtvWalletReconciliation(ctv, ctvTransactions) {
+  const uArch = ctv?.archivedStats || {};
+  let totalTopup = Number(uArch.totalTopup || 0);
+  let deducted = Number(uArch.totalDeduct || 0);
+  let totalSpent = Number(uArch.prunedOrderSpent || 0);
+  let held = 0;
+  for (const t of ctvTransactions || []) {
+    const amt = Number(t.amount || 0);
+    if (t.type === 'admin_topup' && amt > 0) totalTopup += amt;
+    else if (t.type === 'admin_deduct' && amt < 0) deducted += Math.abs(amt);
+    else if (t.type === 'order_debit') totalSpent += -amt;
+    else if (t.type === 'order_refund') totalSpent -= amt;
+    else if (t.type === 'order_hold') held += -amt;
+    else if (t.type === 'order_release') held -= amt;
+  }
+  const balance = Number(ctv?.balance || 0);
+  const unaccountedBalance = balance - (totalTopup - totalSpent - held - deducted);
+  return {
+    totalTopup,
+    totalSpent: Math.max(0, totalSpent),
+    held: Math.max(0, held),
+    deducted,
+    unaccountedBalance,
+  };
 }
 
 function validMoney(value, allowZero = true) {
@@ -2246,8 +3816,20 @@ function requireAuth(req, res, next) {
       message: MAINTENANCE_MESSAGE,
     });
   }
+  if (user.role !== 'admin') {
+    const manualBlock = getManualIpBlockEntry(getClientIp(req));
+    if (manualBlock) {
+      return res.status(403).json({
+        success: false,
+        code: 'IP_BLOCKED',
+        message: 'Địa chỉ IP này hiện đang bị quản trị viên chặn truy cập.',
+      });
+    }
+  }
   req.user = user;
   touchUserLastSeen(user);
+  req.clientInfo = classifyClientInfo(req);
+  if (user.role === 'ctv') trackCtvClientPresence(user, req.clientInfo, req);
   next();
 }
 
@@ -2418,26 +4000,77 @@ app.get('/api/ping', (req, res) => {
 });
 
 app.post('/api/auth/login', asyncRoute(async (req, res) => {
-  const ip = getClientIp(req);
-  const ipLimit = checkLoginRateLimit(ip);
-  if (!ipLimit.allowed) {
-    req.skipAudit = true;
-    recordAbuseStrike(ip, 4);
-    return sendRateLimited(res, ipLimit.retryAfterSec, 'Bạn đã thử đăng nhập quá nhiều lần. Vui lòng đợi 1 phút rồi thử lại.');
-  }
+  req.auditUser = { id: 'anonymous', name: 'Đăng nhập chưa xác thực', role: 'unauthenticated' };
+  const clientInfo = classifyClientInfo(req);
+  req.clientInfo = clientInfo;
+  const ip = clientInfo.ip;
 
   const { identifier, email, username, password } = req.body || {};
   const loginKey = String(identifier || email || username || '').trim().toLowerCase();
   const pwd = String(password || '');
+
+  const ipBlock = getIpBlockEntry(ip);
+  if (ipBlock) {
+    req.skipDbSave = true;
+    req.ramOnlyAudit = true;
+    req.auditDetails = {
+      username: loginKey || undefined,
+      loginOutcome: 'ip_blocked',
+      blockMode: ipBlock.mode,
+      blockReason: ipBlock.reason,
+      ...(Array.isArray(ipBlock.usernames) && ipBlock.usernames.length > 0 ? { attemptedUsernames: ipBlock.usernames } : {}),
+    };
+    if (ipBlock.mode === 'manual') {
+      return res.status(403).json({
+        success: false,
+        code: 'IP_BLOCKED',
+        message: 'Địa chỉ IP này đang bị quản trị viên chặn đăng nhập.',
+      });
+    }
+    const minsLeft = Math.max(1, Math.ceil((ipBlock.expiresAt - Date.now()) / 60000));
+    return res.status(429).json({
+      success: false,
+      code: 'LOGIN_IP_BLOCKED',
+      message: `Địa chỉ IP này đang bị tạm khóa đăng nhập (còn khoảng ${minsLeft} phút) do có dấu hiệu dò mật khẩu bất thường.`,
+    });
+  }
+
+  const ipLimit = checkLoginRateLimit(ip);
+  if (!ipLimit.allowed) {
+    req.skipDbSave = true;
+    req.ramOnlyAudit = true;
+    req.auditDetails = { username: loginKey || undefined, loginOutcome: 'rate_limited' };
+    recordAbuseStrike(ip, 4);
+    return sendRateLimited(res, ipLimit.retryAfterSec, 'Bạn đã thử đăng nhập quá nhiều lần. Vui lòng đợi 1 phút rồi thử lại.');
+  }
+
   if (!loginKey || loginKey.length > 254 || !pwd || pwd.length > 128 || !storageHealthy) {
-    req.skipAudit = true;
+    req.skipDbSave = true;
+    req.ramOnlyAudit = true;
+    if (storageHealthy && clientInfo.clientKind === 'script') {
+      const ipCheck = recordIpLoginFailure(ip, { username: loginKey || '(rỗng)', isScript: true, isAdmin: false });
+      req.auditDetails = {
+        username: loginKey || undefined,
+        loginOutcome: 'wrong_password',
+        ...(ipCheck.distinctUsernames.length > 0 ? { attemptedUsernames: ipCheck.distinctUsernames } : {}),
+        ...(ipCheck.autoBlocked ? { autoBlocked: true, blockMode: 'auto', blockReason: ipCheck.blockReason } : {}),
+      };
+    }
     return res.status(storageHealthy ? 401 : 503).json({ success: false, message: 'Không thể đăng nhập. Kiểm tra thông tin hoặc liên hệ admin.' });
   }
 
   // Account-level brute-force protection BEFORE running CPU-heavy scrypt (stops distributed botnets)
   const acctFailures = loginAccountFailures.peek(loginKey);
   if (acctFailures && acctFailures.count >= 10) {
-    req.skipAudit = true;
+    req.skipDbSave = true;
+    req.ramOnlyAudit = true;
+    const throttledUser = db.users.find(
+      (u) => u.email?.toLowerCase() === loginKey || u.username?.toLowerCase() === loginKey
+    );
+    if (throttledUser) {
+      req.auditUser = { id: throttledUser.id, name: throttledUser.name, role: throttledUser.role };
+    }
+    req.auditDetails = { username: throttledUser?.username || loginKey, loginOutcome: 'rate_limited' };
     const retryAfterSec = Math.max(1, Math.ceil((acctFailures.resetAt - Date.now()) / 1000));
     return sendRateLimited(res, retryAfterSec, 'Tài khoản tạm bị khóa đăng nhập do nhập sai quá nhiều lần. Vui lòng thử lại sau ít phút.');
   }
@@ -2447,14 +4080,30 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
   );
 
   if (!user || !(await verifyPasswordAsync(pwd, user.password)) || !db.users.includes(user)) {
+    req.skipDbSave = true;
     loginAccountFailures.hit(loginKey, 10 * 60 * 1000, 10);
     recordAbuseStrike(ip, 2);
-    // Only persist first 3 failed-login audit entries per IP/minute so attackers cannot flood auditLog/DB
+    const ipCheck = recordIpLoginFailure(ip, {
+      username: user?.username || loginKey,
+      isScript: clientInfo.clientKind === 'script',
+      isAdmin: user?.role === 'admin',
+    });
+    if (user) {
+      req.auditUser = { id: user.id, name: user.name, role: user.role };
+    }
+    req.auditDetails = {
+      username: user?.username || loginKey,
+      loginOutcome: 'wrong_password',
+      ...(ipCheck.distinctUsernames.length > 0 ? { attemptedUsernames: ipCheck.distinctUsernames } : {}),
+      ...(ipCheck.autoBlocked ? { autoBlocked: true, blockMode: 'auto', blockReason: ipCheck.blockReason } : {}),
+    };
+    // Only record first 3 failed-login entries per IP/minute in db.auditLog so attackers cannot bloat it
     const auditAllowed = loginAuditThrottle.hit(ip, 60000, 3).allowed;
-    if (auditAllowed) {
-      req.auditUser = { id: 'anonymous', name: 'Đăng nhập chưa xác thực', role: 'unauthenticated' };
-    } else {
-      req.skipAudit = true;
+    if (!auditAllowed) {
+      req.ramOnlyAudit = true;
+    }
+    if (user?.role === 'admin' && ADMIN_LOGIN_FAIL_DELAY_MS > 0 && !isLoopbackIp(ip)) {
+      await new Promise(resolve => setTimeout(resolve, ADMIN_LOGIN_FAIL_DELAY_MS));
     }
     return res.status(401).json({
       success: false,
@@ -2464,6 +4113,9 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
   loginAccountFailures.clear(loginKey);
 
   if (user.isLocked) {
+    req.skipDbSave = true;
+    req.auditUser = { id: user.id, name: user.name, role: user.role };
+    req.auditDetails = { username: user.username, loginOutcome: 'locked' };
     return res.status(403).json({
       success: false,
       message: 'Tài khoản của bạn đang tạm khóa. Vui lòng liên hệ Admin ebongiu.',
@@ -2471,12 +4123,27 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
   }
 
   if (user.role !== 'admin' && isMaintenanceActive()) {
+    req.skipDbSave = true;
+    req.auditUser = { id: user.id, name: user.name, role: user.role };
+    req.auditDetails = { username: user.username, loginOutcome: 'maintenance' };
     return res.status(503).json({
       success: false,
       code: 'MAINTENANCE',
       maintenance: true,
       message: MAINTENANCE_MESSAGE,
     });
+  }
+
+  if (postgres) {
+    const ready = await postgres.ready().catch(() => false);
+    if (!ready || !storageHealthy) {
+      if (!ready) {
+        storageHealthy = false;
+        storageFailureTransient = false;
+      }
+      req.skipDbSave = true;
+      return res.status(503).json({ success: false, message: 'Kho dữ liệu tạm thời chưa sẵn sàng.' });
+    }
   }
 
   const token = crypto.randomBytes(32).toString('hex');
@@ -2488,6 +4155,7 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
   db.sessions[token] = { userId: user.id, createdAt: Date.now(), authVersion: AUTH_VERSION };
   user.lastSeenAt = new Date().toISOString();
   req.user = user;
+  req.auditDetails = { username: user.username };
   req.needsSave = true;
 
   res.json({
@@ -2513,7 +4181,19 @@ app.get('/api/auth/me', (req, res) => {
       user: sanitizeUser(user),
     });
   }
+  if (user.role !== 'admin') {
+    const manualBlock = getManualIpBlockEntry(getClientIp(req));
+    if (manualBlock) {
+      return res.status(403).json({
+        success: false,
+        code: 'IP_BLOCKED',
+        message: 'Địa chỉ IP này hiện đang bị quản trị viên chặn truy cập.',
+      });
+    }
+  }
   touchUserLastSeen(user);
+  req.clientInfo = classifyClientInfo(req);
+  if (user.role === 'ctv') trackCtvClientPresence(user, req.clientInfo, req);
   res.json({
     success: true,
     maintenance: isMaintenanceActive(),
@@ -2998,6 +4678,17 @@ app.get('/api/catalog', requireAuth, async (req, res) => {
 
     // Pre-order / manual refresh (?refresh=1): ALWAYS fetch live from HoanNguyen (deduplicated, 1.5s burst guard for CTV, hard 5.5s deadline < 7s!).
     const wantRefresh = req.query.refresh === '1';
+    if (!isAdmin) {
+      const scopeKey = scope && scope !== 'summary' ? scope : 'catalog';
+      const catLabel = CATEGORY_METADATA[scopeKey]?.menuLabel || 'bảng giá';
+      recordCtvViewActivity(
+        req,
+        user,
+        scopeKey,
+        wantRefresh ? `Làm mới bảng giá ${catLabel}` : `Xem bảng giá ${catLabel}`,
+        { refresh: wantRefresh }
+      );
+    }
     if (wantRefresh && !isAdmin) {
       const rLimit = refreshUserLimiter.hit(`cat:${user.id}`, 60000, 25);
       if (!rLimit.allowed) {
@@ -3279,7 +4970,7 @@ app.get('/api/catalog', requireAuth, async (req, res) => {
 
 // Preview Fruit Order Price (Calculates CTV selling price using Admin's per-fruit/per-mutation prices)
 app.post('/api/catalog/preview-fruit', requireAuth, limitInteractive, async (req, res) => {
-  req.skipAudit = true;
+  req.ramOnlyAudit = true;
   try {
     const user = req.user;
     const isAdmin = user.role === 'admin';
@@ -3316,6 +5007,13 @@ app.post('/api/catalog/preview-fruit', requireAuth, limitInteractive, async (req
       };
     }
 
+    req.auditDetails = {
+      category: 'fruit_by_fruit',
+      fruitName: fi.name || fi.title || `Trái #${fi.id}`,
+      totalQty: qty,
+      mutationCount: muts.length,
+      sellPrice,
+    };
     res.json({
       success: true,
       data: responseData,
@@ -4493,6 +6191,17 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     const isAdmin = user.role === 'admin';
     const categoryFilter = req.query.category || 'all';
     const wantRefresh = req.query.refresh === '1';
+    if (!isAdmin) {
+      const viewKey = categoryFilter && categoryFilter !== 'all' ? categoryFilter : 'order_history';
+      const catLabel = CATEGORY_METADATA[viewKey]?.menuLabel || 'lịch sử đơn hàng';
+      recordCtvViewActivity(
+        req,
+        user,
+        viewKey,
+        wantRefresh ? `Làm mới danh sách đơn ${catLabel}` : `Xem danh sách đơn ${catLabel}`,
+        { refresh: wantRefresh }
+      );
+    }
     if (wantRefresh && !isAdmin) {
       const rLimit = refreshUserLimiter.hit(`ord:${user.id}`, 60000, 25);
       if (!rLimit.allowed) {
@@ -5388,6 +7097,7 @@ app.get('/api/settlements', requireAuth, async (req, res) => {
         ...(req.query.paged === '1' ? listPage(req, { transactions: displayTrx }) : { localOrders: db.localOrders, transactions: displayTrx.slice(0, 100) }),
       });
     } else {
+      recordCtvViewActivity(req, user, 'weekly_settlements', 'Xem đối soát tuần & số dư ví');
       const myOrders = db.localOrders.filter((o) => o.status !== 'cancelled' && o.placedBy?.id === user.id);
       const myWeekOrders = myOrders.filter((o) => isTimestampInWeek(o.createdAt, weekRange));
       const uArch = user.archivedStats || {};
@@ -5446,6 +7156,16 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
   const sourceSpent = (typeof spent === 'number' || (typeof spent === 'string' && /^\d+$/.test(spent))) && Number.isSafeInteger(Number(spent)) && Number(spent) >= 0
     ? Number(spent) : null;
   const orderStatsByCtv = new Map();
+  const txByCtv = new Map();
+  for (const t of db.transactions || []) {
+    if (!t?.userId) continue;
+    let list = txByCtv.get(t.userId);
+    if (!list) {
+      list = [];
+      txByCtv.set(t.userId, list);
+    }
+    list.push(t);
+  }
   const gWeek = db.settings.weeklyArchive?.[weekStart] || {};
   let weekOrderTotal = Number(gWeek.ctvOrderCount || 0);
   let weekCtvSell = Number(gWeek.ctvRevenue || 0);
@@ -5491,10 +7211,14 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
         weekOrderCount: 0, weekSell: 0, weekProfit: 0,
         lastOrderAt: null,
       };
+      const wallet = computeCtvWalletReconciliation(u, txByCtv.get(u.id));
       return {
         ...base,
         ...st,
         ...getPendingReviewSummary(u.id),
+        totalTopup: wallet.totalTopup,
+        totalSpent: wallet.totalSpent,
+        unaccountedBalance: wallet.unaccountedBalance,
         orderCount: st.orderCount + Number(uArch.orderCount || 0),
         totalSell: st.totalSell + Number(uArch.totalSell || 0),
         totalProfit: st.totalProfit + Number(uArch.totalProfit || 0),
@@ -5503,6 +7227,12 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
         weekProfit: st.weekProfit + Number(uWeek.profit || 0),
       };
     });
+  const walletTotals = { totalTopup: 0, totalSpent: 0, balance: 0 };
+  for (const ctv of ctvs) {
+    walletTotals.totalTopup += Number(ctv.totalTopup || 0);
+    walletTotals.totalSpent += Number(ctv.totalSpent || 0);
+    walletTotals.balance += Number(ctv.balance || 0);
+  }
   const orderByIntentId = new Map();
   for (const o of db.localOrders) {
     if (o.intentId) orderByIntentId.set(o.intentId, o);
@@ -5518,25 +7248,177 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
         sellPrice: i.sellPrice ?? (linked ? Number(linked.sellPrice) : i.heldAmount),
       };
     });
-  const totalBalance = ctvs.reduce((sum, ctv) => sum + Number(ctv.balance || 0), 0);
+  const totalBalance = walletTotals.balance;
+  const suspicious = getPublicSuspiciousState();
+  const sharedIpGroups = getActiveSharedIpGroups();
+  const sharedPeersByCtv = new Map();
+  for (const grp of sharedIpGroups) {
+    for (const acc of grp.accounts) {
+      const peers = grp.accounts.filter(x => x.id !== acc.id).map(x => `${x.name}${x.username ? ` (@${x.username})` : ''}`);
+      sharedPeersByCtv.set(acc.id, { ip: grp.ip, peers });
+    }
+  }
+  const activeSessionsByCtv = new Map();
+  const nowSessionMs = Date.now();
+  for (const sess of Object.values(db.sessions || {})) {
+    const uid = typeof sess === 'string' ? sess : sess?.userId;
+    const valid = sess && sess.authVersion === AUTH_VERSION && Number.isFinite(sess.createdAt) && (nowSessionMs - Number(sess.createdAt) <= SESSION_TTL_MS);
+    if (uid && valid) {
+      activeSessionsByCtv.set(uid, (activeSessionsByCtv.get(uid) || 0) + 1);
+    }
+  }
+  const suspiciousCountByCtv = new Map();
+  const suspiciousTypesByCtv = new Map();
+  const addSuspType = (uid, type) => {
+    if (!uid || uid === 'anonymous' || !type) return;
+    let set = suspiciousTypesByCtv.get(uid);
+    if (!set) {
+      set = new Set();
+      suspiciousTypesByCtv.set(uid, set);
+    }
+    set.add(type);
+  };
+  for (const item of suspicious.items) {
+    if (item.type === 'shared_ip' && Array.isArray(item.details?.sharedAccounts)) {
+      for (const acc of item.details.sharedAccounts) {
+        if (acc?.id) {
+          suspiciousCountByCtv.set(acc.id, (suspiciousCountByCtv.get(acc.id) || 0) + 1);
+          addSuspType(acc.id, item.type);
+        }
+      }
+      continue;
+    }
+    if (item.actorId && item.actorId !== 'anonymous') {
+      suspiciousCountByCtv.set(item.actorId, (suspiciousCountByCtv.get(item.actorId) || 0) + 1);
+      addSuspType(item.actorId, item.type);
+    }
+  }
+  const ctvActivitySummary = ctvs.map((u) => {
+    const evs = getMergedCtvEvents(u.id, CTV_ACTIVITY_LIMIT);
+    const latest = evs[0] ? sanitizeAuditEvent(evs[0]) : null;
+    const lastClient = ctvLastClient.get(u.id) || null;
+    const sharedInfo = sharedPeersByCtv.get(u.id) || null;
+    return {
+      id: u.id,
+      name: u.name,
+      username: u.username,
+      isLocked: Boolean(u.isLocked),
+      recentEventCount: evs.length,
+      lastActivityAt: latest?.createdAt || null,
+      lastActivityAction: latest ? sanitizeUpstreamText(String(latest.action || '')) : null,
+      lastActivityCategory: latest?.details?.category || null,
+      lastIp: lastClient?.ip || latest?.details?.ip || null,
+      lastClientLabel: lastClient?.clientLabel || latest?.details?.clientLabel || null,
+      lastClientKind: lastClient?.clientKind || latest?.details?.clientKind || null,
+      lastClientType: lastClient?.clientType || latest?.details?.clientType || null,
+      lastClientReason: lastClient?.clientReason || latest?.details?.clientReason || null,
+      activeSessions: activeSessionsByCtv.get(u.id) || 0,
+      sharedIpPeers: sharedInfo ? sharedInfo.peers : [],
+      suspiciousTypes: [...(suspiciousTypesByCtv.get(u.id) || [])],
+      suspiciousCount: suspiciousCountByCtv.get(u.id) || 0,
+    };
+  });
+  const sanitizedAuditLog = db.auditLog.map(sanitizeAuditEvent);
   res.json({
     success: true, storageHealthy,
+    walletTotals,
     weekSummary: { weekStart, weekEnd, orderCount: weekOrderTotal, ctvSell: weekCtvSell, ctvCost: weekCtvCost, ctvProfit: weekCtvProfit },
     availableWeeks: listAvailableWeekStarts(),
     payment: { weekStart, weekEnd, sourceSpent, totalBalance, amount: sourceSpent === null ? null : sourceSpent + totalBalance },
+    ctvActivitySummary,
+    sharedIpGroups,
+    blockedIps: getBlockedIpsSummary(),
+    suspiciousActivities: suspicious.items,
+    suspiciousMeta: suspicious.meta,
     ...listPage(req, {
       ctvs,
       intents: monitorIntents,
       cancellations: db.localOrders.filter(o => o.cancelRequested || o.refundPending),
-      events: req.query.paged === '1' ? db.auditLog : db.auditLog.slice(0, 200),
+      events: req.query.paged === '1' ? sanitizedAuditLog : sanitizedAuditLog.slice(0, 200),
     }),
   });
 }));
+
+app.post('/api/admin/monitor/suspicious/clear', (req, res) => {
+  const clearedCount = suspiciousLog.length;
+  suspiciousLog = [];
+  suspiciousLastClearedAt = new Date().toISOString();
+  req.auditDetails = { clearedSuspiciousCount: clearedCount };
+  res.json({
+    success: true,
+    message: clearedCount > 0 ? `Đã xóa ${clearedCount} cảnh báo hoạt động đáng ngờ.` : 'Danh sách hoạt động đáng ngờ hiện đang trống.',
+    suspiciousActivities: [],
+    suspiciousMeta: getPublicSuspiciousState().meta,
+  });
+});
+
+app.post('/api/admin/monitor/ip-block', (req, res) => {
+  const ip = normalizeClientIp(req.body?.ip);
+  if (!isValidBlockableIp(ip)) {
+    return res.status(400).json({ success: false, message: 'Địa chỉ IP không hợp lệ hoặc là địa chỉ nội bộ (localhost) không thể chặn.' });
+  }
+  const callerIp = getClientIp(req);
+  if (ip === callerIp) {
+    return res.status(400).json({ success: false, message: 'Không thể tự chặn địa chỉ IP hiện tại của bạn.' });
+  }
+  const reason = sanitizeUpstreamText(String(req.body?.reason || 'Admin chặn thủ công từ bảng giám sát')).slice(0, 180) || 'Admin chặn thủ công';
+  if (!Array.isArray(db.settings.blockedIps)) db.settings.blockedIps = [];
+  const nextEntry = {
+    ip,
+    reason,
+    blockedAt: new Date().toISOString(),
+    blockedBy: req.user?.username || 'admin',
+  };
+  db.settings.blockedIps = [nextEntry, ...db.settings.blockedIps.filter(x => x && x.ip !== ip)].slice(0, 200);
+  autoBlockedLoginIps.delete(ip);
+  req.needsSave = true;
+  req.auditDetails = { blockedIp: ip, reason };
+  res.json({
+    success: true,
+    message: `Đã chặn địa chỉ IP ${ip}.`,
+    blockedIps: getBlockedIpsSummary(),
+  });
+});
+
+app.post('/api/admin/monitor/ip-unblock', (req, res) => {
+  const ip = normalizeClientIp(req.body?.ip);
+  if (!ip || ip === 'unknown') {
+    return res.status(400).json({ success: false, message: 'Thiếu địa chỉ IP cần bỏ chặn.' });
+  }
+  const prevManual = Array.isArray(db.settings.blockedIps) ? db.settings.blockedIps : [];
+  const hadManual = prevManual.some(x => x && x.ip === ip);
+  if (hadManual) {
+    db.settings.blockedIps = prevManual.filter(x => x && x.ip !== ip);
+    req.needsSave = true;
+  }
+  const hadAuto = autoBlockedLoginIps.delete(ip);
+  const hadTempBan = ipTempBan.delete(ip);
+  loginIpFailTracker.delete(ip);
+  loginIpLimiter.clear(ip);
+  abuseStrikeCounter.clear(ip);
+  req.auditDetails = { unblockedIp: ip };
+  const removed = hadManual || hadAuto || hadTempBan;
+  res.json({
+    success: true,
+    message: removed ? `Đã bỏ chặn địa chỉ IP ${ip}.` : `Địa chỉ IP ${ip} hiện không nằm trong danh sách chặn.`,
+    blockedIps: getBlockedIpsSummary(),
+  });
+});
 
 app.get('/api/admin/monitor/ctv/:id', (req, res) => {
   const ctv = db.users.find(u => u.id === req.params.id && u.role === 'ctv');
   if (!ctv) {
     return res.status(404).json({ success: false, message: 'Không tìm thấy tài khoản CTV này.' });
+  }
+  if (req.query.only === 'events' && req.query.paged !== '1') {
+    const mergedEvents = getMergedCtvEvents(ctv.id, CTV_ACTIVITY_LIMIT);
+    const cap = Math.min(CTV_ACTIVITY_LIMIT, Math.max(1, Number(req.query.events) || CTV_ACTIVITY_LIMIT));
+    return res.json({
+      success: true,
+      ctv: sanitizeUser(ctv),
+      eventCount: mergedEvents.length,
+      events: mergedEvents.slice(0, cap).map(sanitizeAuditEvent),
+    });
   }
   if (Date.now() - lastRetentionPruneAt >= RETENTION_CHECK_INTERVAL_MS && storageHealthy) {
     if (pruneExpiredData().changed) req.needsSave = true;
@@ -5586,28 +7468,65 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
   }
 
   const ctvTransactions = db.transactions.filter(t => t.userId === ctv.id);
-  const totalTopup = Number(uArch.totalTopup || 0) + ctvTransactions
-    .filter(t => t.type === 'admin_topup' && Number(t.amount) > 0)
+  const ctvTopups = ctvTransactions.filter(t => t.type === 'admin_topup' && Number(t.amount) > 0);
+  const wallet = computeCtvWalletReconciliation(ctv, ctvTransactions);
+  const totalTopup = wallet.totalTopup;
+  const weekTopup = Number(uWeek.topup || 0) + ctvTopups
+    .filter(t => isTimestampInWeek(t.createdAt, weekRange))
     .reduce((sum, t) => sum + Number(t.amount || 0), 0);
-  const weekTopup = Number(uWeek.topup || 0) + ctvTransactions
-    .filter(t => t.type === 'admin_topup' && Number(t.amount) > 0 && isTimestampInWeek(t.createdAt, weekRange))
-    .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+  const topupSummary = {
+    totalCount: ctvTopups.length,
+    mainCount: ctvTopups.length,
+    mainTotal: totalTopup,
+    archivedMainTopup: Number(uArch.totalTopup || 0),
+    lastTopupAt: ctvTopups[0]?.createdAt || null,
+  };
+
+  // Link order debits for transparent per-order wallet reconciliation
+  const debitRows = ctvTransactions.filter(t => t.type === 'order_debit');
+  const debits = new Map(debitRows.map(t => [t.id, -Number(t.amount)]));
+  const claimed = new Set(ctvOrders.map(o => o.intentId).filter(Boolean));
+  const legacyKey = (dt, price) => JSON.stringify([dt, Number(price)]);
+  const oldOrders = new Map();
+  for (const o of ctvOrders) {
+    if (o.intentId) continue;
+    const k = legacyKey(o.createdAt, o.sellPrice);
+    const list = oldOrders.get(k) || [];
+    list.push(o);
+    oldOrders.set(k, list);
+  }
+  const oldDebits = new Map();
+  for (const d of debitRows) {
+    if (claimed.has(d.id)) continue;
+    const k = legacyKey(d.createdAt, -d.amount);
+    const list = oldDebits.get(k) || [];
+    list.push(d);
+    oldDebits.set(k, list);
+  }
+  for (const [key, orders] of oldOrders) {
+    const matches = oldDebits.get(key);
+    if (orders.length === 1 && matches?.length === 1 && orders[0].summary && matches[0].note?.endsWith(orders[0].summary)) {
+      debits.set(orders[0].id, -Number(matches[0].amount));
+    }
+  }
 
   const ctvEvents = db.auditLog
-    .filter(e => e.actorId === ctv.id || e.details?.userId === ctv.id);
+    .filter(e => e.actorId === ctv.id || e.details?.userId === ctv.id)
+    .map(sanitizeAuditEvent);
 
   const search = String(req.query.q || '').trim().toLowerCase();
-  const filtered = ctvOrders.filter(o => (!req.query.category || o.category === req.query.category) &&
+  const filtered = ctvOrders.filter(o => (!req.query.category || req.query.category === 'all' || o.category === req.query.category) &&
     (!search || [o.customer?.nickname, o.customer?.suid, o.remoteOrderId, o.id, o.summary].some(v => String(v ?? '').toLowerCase().includes(search))));
   const page = req.query.paged === '1'
-    ? listPage(req, { orders: filtered, events: ctvEvents, transactions: ctvTransactions })
-    : { orders: filtered.slice(0, 300), events: ctvEvents.slice(0, 200), transactions: ctvTransactions.slice(0, 200) };
+    ? listPage(req, { orders: filtered, events: ctvEvents, transactions: ctvTransactions, topups: ctvTopups })
+    : { orders: filtered.slice(0, 300), events: ctvEvents.slice(0, 200), transactions: ctvTransactions.slice(0, 200), topups: ctvTopups.slice(0, 200) };
   if (req.query.paged === '1' && req.query.tab && !req.query.only) {
-    for (const key of ['orders', 'events', 'transactions']) if (key !== req.query.tab) delete page[key];
+    for (const key of ['orders', 'events', 'transactions', 'topups']) if (key !== req.query.tab) delete page[key];
   }
   res.json({
     success: true,
     ctv: sanitizeUser(ctv),
+    topupSummary,
     summary: {
       balance: Number(ctv.balance || 0),
       weekStart: weekRange.weekStart,
@@ -5620,6 +7539,10 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
       totalCost,
       totalProfit,
       totalTopup,
+      totalSpent: wallet.totalSpent,
+      held: wallet.held,
+      deducted: wallet.deducted,
+      unaccountedBalance: wallet.unaccountedBalance,
       weekOrderCount,
       weekCompletedCount,
       weekRunningCount,
@@ -5638,6 +7561,8 @@ app.get('/api/admin/monitor/ctv/:id', (req, res) => {
       categoryName: CATEGORY_METADATA[o.category]?.menuLabel || o.categoryName || o.category,
       summary: o.summary,
       customer: o.customer || null,
+      debit: debits.get(o.intentId || o.id) ?? null,
+      refundedAmount: Number(o.refundedAmount || 0),
       sellPrice: Number(o.sellPrice || 0),
       costPrice: Number(o.costPrice || 0),
       markupAmount: Number(o.markupAmount || 0),
@@ -6526,6 +8451,7 @@ app.use((req, res) => {
 });
 
 let retentionTimer = null;
+let runtimeCleanupTimer = null;
 const httpServer = app.listen(PORT, HOST, async () => {
   ensureProtectedAssets();
   // Release idle esbuild child service process after startup bundle is cached (~23-59MB RAM saved)
@@ -6542,6 +8468,12 @@ const httpServer = app.listen(PORT, HOST, async () => {
       }
     }, RETENTION_CHECK_INTERVAL_MS);
     retentionTimer.unref?.();
+
+    runtimeCleanupTimer = setInterval(() => {
+      if (!storageHealthy) tryRecoverTransientPostgres();
+      pruneMonitorRuntimeMaps(Date.now());
+    }, 60 * 1000);
+    runtimeCleanupTimer.unref?.();
   }
   try {
     await hnApiCall('/api/settings?keys=is_send_task', 'GET', null, true, 5500);
@@ -6567,6 +8499,10 @@ async function gracefulShutdown() {
   if (retentionTimer) {
     clearInterval(retentionTimer);
     retentionTimer = null;
+  }
+  if (runtimeCleanupTimer) {
+    clearInterval(runtimeCleanupTimer);
+    runtimeCleanupTimer = null;
   }
   try {
     if (httpServer && typeof httpServer.close === 'function') {

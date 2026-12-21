@@ -1852,3 +1852,381 @@ button.pkg-picker-card, .dashboard-category {
   padding: 2px;
 }
 #sidebarActiveOrdersCount[hidden] { display: none; }
+
+/* ==========================================================================
+   MONITOR: WALLET OVERVIEW, SUSPICIOUS SECURITY ALERTS & PER-CTV ACTIVITY
+   (Styled to match ebongiu kawaii pink theme with crisp light contrast)
+   ========================================================================== */
+.monitor-wallet-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.monitor-wallet-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.monitor-wallet-card.is-highlight {
+  background: linear-gradient(135deg, rgba(182, 56, 107, 0.08), rgba(255, 240, 246, 0.85));
+  box-shadow: rgba(182, 56, 107, 0.28) 0 0 0 1px inset;
+}
+.monitor-wallet-label {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.monitor-wallet-card .wallet-value {
+  font-size: 20px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.monitor-wallet-sub {
+  font-size: 11px;
+  line-height: 1.35;
+}
+.monitor-ctv-table th,
+.monitor-compact-table th {
+  font-size: 11px;
+  padding: 8px 9px;
+  white-space: nowrap;
+}
+.monitor-ctv-table td,
+.monitor-compact-table td {
+  font-size: 12.5px;
+  padding: 8px 9px;
+  vertical-align: middle;
+}
+.monitor-ctv-table tr.is-selected-ctv-row td {
+  background: rgba(182, 56, 107, 0.09);
+}
+.monitor-num-cell {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.monitor-actions-cell {
+  white-space: nowrap;
+  width: 1%;
+}
+.monitor-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+.monitor-act-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  line-height: 1.25;
+  border-radius: 7px;
+  white-space: nowrap;
+}
+.monitor-mini-badge {
+  font-size: 10.5px;
+  padding: 2px 7px;
+}
+.monitor-topup-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.monitor-topup-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fff9fb;
+  box-shadow: var(--shadow-subtle);
+}
+.monitor-topup-stat strong {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.monitor-ledger-warning {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: rgba(217, 119, 6, 0.1);
+  box-shadow: rgba(217, 119, 6, 0.35) 0 0 0 1px inset;
+  color: #895d0a;
+  font-size: 12.5px;
+}
+.monitor-suspicious-panel.has-alerts {
+  box-shadow: rgba(171, 51, 74, 0.38) 0 0 0 1px inset, var(--shadow-card);
+}
+.suspicious-row.is-high td:first-child {
+  box-shadow: inset 3px 0 0 #c0395b;
+}
+.suspicious-row.is-medium td:first-child {
+  box-shadow: inset 3px 0 0 #d97706;
+}
+.suspicious-ctv-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--color-pure-white);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.suspicious-ctv-link:hover strong {
+  color: var(--color-void-violet);
+  text-decoration: underline;
+}
+.audit-row-error {
+  background: rgba(171, 51, 74, 0.07);
+}
+.monitor-activity-ctv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 245px), 1fr));
+  gap: 10px;
+}
+.monitor-activity-ctv-card {
+  border: none;
+  background: #fff9fb;
+  box-shadow: var(--shadow-subtle);
+  border-radius: 11px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  transition: box-shadow 0.14s ease, background 0.14s ease;
+}
+.monitor-activity-ctv-card:hover {
+  background: #fff1f6;
+  box-shadow: rgba(182, 56, 107, 0.34) 0 0 0 1px inset;
+}
+.monitor-activity-ctv-card.is-active {
+  background: rgba(182, 56, 107, 0.1);
+  box-shadow: rgba(182, 56, 107, 0.55) 0 0 0 1.5px inset;
+}
+.monitor-activity-ctv-card.has-warning:not(.is-active) {
+  background: rgba(171, 51, 74, 0.05);
+  box-shadow: rgba(171, 51, 74, 0.38) 0 0 0 1px inset;
+}
+.monitor-activity-ctv-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.monitor-activity-ctv-last {
+  font-size: 11.5px;
+  color: var(--color-fog-veil);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.monitor-activity-detail-box {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(180, 75, 117, 0.16);
+}
+.monitor-client-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+}
+.monitor-client-pill,
+.monitor-ip-pill,
+.monitor-session-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.monitor-client-pill {
+  background: rgba(54, 120, 95, 0.1);
+  color: #245a46;
+  box-shadow: rgba(54, 120, 95, 0.22) 0 0 0 1px inset;
+}
+.monitor-client-pill.is-inapp {
+  background: rgba(69, 107, 157, 0.12);
+  color: #2d4e7a;
+  box-shadow: rgba(69, 107, 157, 0.28) 0 0 0 1px inset;
+}
+.monitor-client-pill.is-unknown {
+  background: rgba(121, 94, 109, 0.1);
+  color: var(--color-moon-mist);
+  box-shadow: rgba(121, 94, 109, 0.22) 0 0 0 1px inset;
+}
+.monitor-client-pill.is-script {
+  background: rgba(171, 51, 74, 0.14);
+  color: #9b1c36;
+  font-weight: 700;
+  box-shadow: rgba(171, 51, 74, 0.42) 0 0 0 1px inset;
+}
+.monitor-script-reason {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #9b1c36;
+  font-weight: 600;
+}
+.monitor-abuse-banner,
+.monitor-shared-ip-banner,
+.monitor-blocked-ip-banner {
+  background: rgba(171, 51, 74, 0.06);
+  box-shadow: rgba(171, 51, 74, 0.34) 0 0 0 1px inset;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.monitor-abuse-head,
+.monitor-shared-ip-head,
+.monitor-blocked-ip-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  font-size: 12.5px;
+  color: #8f1d38;
+}
+.monitor-abuse-list,
+.monitor-shared-ip-accounts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.monitor-abuse-chip,
+.monitor-shared-ip-chip {
+  border: none;
+  background: #ffffff;
+  color: var(--color-pure-white);
+  box-shadow: rgba(217, 119, 6, 0.36) 0 0 0 1px inset;
+  border-radius: 7px;
+  padding: 4px 9px;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+.monitor-abuse-chip.is-high,
+.monitor-shared-ip-chip.is-script {
+  background: rgba(171, 51, 74, 0.1);
+  color: #8f1d38;
+  box-shadow: rgba(171, 51, 74, 0.42) 0 0 0 1px inset;
+}
+.monitor-abuse-chip:hover,
+.monitor-shared-ip-chip:hover {
+  background: #fff0f5;
+}
+.monitor-abuse-chip em {
+  font-style: normal;
+  color: #9b1c36;
+  font-weight: 600;
+}
+.monitor-ip-pill {
+  font-family: var(--font-mono);
+  background: rgba(180, 75, 117, 0.08);
+  color: var(--color-moon-mist);
+  box-shadow: rgba(180, 75, 117, 0.18) 0 0 0 1px inset;
+}
+.monitor-ip-pill.is-alert {
+  background: rgba(171, 51, 74, 0.14);
+  color: #8f1d38;
+  font-weight: 700;
+  box-shadow: rgba(171, 51, 74, 0.42) 0 0 0 1px inset;
+}
+.monitor-session-pill {
+  background: rgba(217, 119, 6, 0.12);
+  color: #895d0a;
+  box-shadow: rgba(217, 119, 6, 0.3) 0 0 0 1px inset;
+}
+.monitor-shared-ip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.monitor-blocked-ip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.monitor-blocked-ip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: rgba(171, 51, 74, 0.2) 0 0 0 1px inset;
+}
+.monitor-blocked-ip-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.monitor-row-ip-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.monitor-ip-action-btn {
+  border: none;
+  border-radius: 6px;
+  padding: 3px 9px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.14s ease, opacity 0.14s ease;
+}
+.monitor-ip-action-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.monitor-ip-action-btn.is-block {
+  background: rgba(171, 51, 74, 0.14);
+  color: #8f1d38;
+  box-shadow: rgba(171, 51, 74, 0.4) 0 0 0 1px inset;
+}
+.monitor-ip-action-btn.is-block:hover:not(:disabled) {
+  background: rgba(171, 51, 74, 0.24);
+}
+.monitor-ip-action-btn.is-unblock {
+  background: rgba(40, 117, 78, 0.13);
+  color: #1f613f;
+  box-shadow: rgba(40, 117, 78, 0.36) 0 0 0 1px inset;
+}
+.monitor-ip-action-btn.is-unblock:hover:not(:disabled) {
+  background: rgba(40, 117, 78, 0.22);
+}
+@media (max-width: 1024px) {
+  .monitor-wallet-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .monitor-wallet-grid,
+  .monitor-topup-summary {
+    grid-template-columns: 1fr;
+  }
+}

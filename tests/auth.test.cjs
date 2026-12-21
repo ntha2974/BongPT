@@ -3191,3 +3191,199 @@ test('buff_sao supports separate Sale and Base package selections, exact saleId 
   assert.match(element('appModalBody').innerHTML, /Giá Sale đang mở/);
   assert.match(element('appModalBody').innerHTML, /Giá thường/);
 });
+
+test('upgraded admin monitor tracks per-CTV daily activity, top-up history, wallet reconciliation, client/bot detection, shared IP, and IP block/unblock', async t => {
+  const server = await startTestServer(t, financeSource(), {
+    env: { RENDER: 'true', ADMIN_LOGIN_FAIL_DELAY_MS: '0' },
+    seed: data => {
+      const seller = data.users.find(u => u.id === 'seller');
+      seller.balance = 50000;
+      data.users.push({
+        id: 'seller2',
+        username: 'seller2',
+        email: 'seller2@test.local',
+        password: 'seller2-test-password',
+        name: 'Seller Hai',
+        role: 'ctv',
+        balance: 20000,
+        isLocked: false,
+        createdAt: new Date().toISOString(),
+      });
+      data.transactions.push(
+        { id: 'tx-top-1', userId: 'seller', userName: 'Seller', type: 'admin_topup', amount: 50000, balanceAfter: 50000, note: 'Nap dau ky', createdAt: new Date().toISOString() },
+        { id: 'tx-top-2', userId: 'seller2', userName: 'Seller Hai', type: 'admin_topup', amount: 20000, balanceAfter: 20000, note: 'Nap CTV 2', createdAt: new Date().toISOString() }
+      );
+    },
+  });
+
+  const reqWithHeaders = async (urlPath, method, token, body, extraHeaders = {}) => {
+    const res = await fetch(`${server.base}${urlPath}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...extraHeaders,
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+
+  // Admin login from distinct IP so admin can block attacker IP without self-blocking
+  const adminLogin = await reqWithHeaders('/api/auth/login', 'POST', null, {
+    username: 'owner',
+    password: 'owner-test-password',
+  }, {
+    'cf-connecting-ip': '203.0.113.10',
+    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36',
+    'accept-language': 'vi-VN,vi;q=0.9',
+    'x-ebong-client': 'web',
+  });
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.body.token;
+
+  // 1. Two CTVs logging in from the SAME non-loopback IP trigger shared_ip alert; TikTok in-app UA recognized as real browser
+  const s1Login = await reqWithHeaders('/api/auth/login', 'POST', null, {
+    username: 'seller',
+    password: 'seller-test-password',
+  }, {
+    'cf-connecting-ip': '198.51.100.22',
+    'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 musical_ly_34.1.0 JsSdk/2.0 ByteLocale/vi',
+    'accept-language': 'vi-VN,vi;q=0.9',
+    'x-ebong-client': 'web',
+  });
+  assert.equal(s1Login.status, 200);
+  const s1Token = s1Login.body.token;
+
+  const s2Login = await reqWithHeaders('/api/auth/login', 'POST', null, {
+    username: 'seller2',
+    password: 'seller2-test-password',
+  }, {
+    'cf-connecting-ip': '198.51.100.22',
+    'user-agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+    'accept-language': 'vi-VN,vi;q=0.9',
+    'x-ebong-client': 'web',
+  });
+  assert.equal(s2Login.status, 200);
+
+  // 2. CTV calls API via cURL -> detected as tool_bot; CTV views catalog & settlements -> tracked in RAM-only daily activity
+  const curlHit = await reqWithHeaders('/api/catalog?scope=buff_tim', 'GET', s1Token, null, {
+    'cf-connecting-ip': '198.51.100.22',
+    'user-agent': 'curl/8.6.0',
+  });
+  assert.equal(curlHit.status, 200);
+
+  const settleHit = await reqWithHeaders('/api/settlements', 'GET', s1Token, null, {
+    'cf-connecting-ip': '198.51.100.22',
+    'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 musical_ly_34.1.0',
+    'accept-language': 'vi-VN,vi;q=0.9',
+    'x-ebong-client': 'web',
+  });
+  assert.equal(settleHit.status, 200);
+
+  // 3. Attacker probes Admin password from external IP -> triggers admin_login_attempt & auto-blocks on 3rd failure (without DB write bloat)
+  for (let i = 0; i < 3; i++) {
+    const bad = await reqWithHeaders('/api/auth/login', 'POST', null, {
+      username: 'owner',
+      password: 'wrong-admin-password',
+    }, {
+      'cf-connecting-ip': '198.51.100.77',
+      'user-agent': 'python-requests/2.31.0',
+    });
+    assert.equal(bad.status, 401);
+  }
+  const blockedRetry = await reqWithHeaders('/api/auth/login', 'POST', null, {
+    username: 'owner',
+    password: 'owner-test-password',
+  }, {
+    'cf-connecting-ip': '198.51.100.77',
+    'user-agent': 'python-requests/2.31.0',
+  });
+  assert.equal(blockedRetry.status, 429);
+  assert.equal(blockedRetry.body.code, 'LOGIN_IP_BLOCKED');
+
+  // 4. Inspect upgraded /api/admin/monitor payload
+  const monRes = await reqWithHeaders('/api/admin/monitor', 'GET', adminToken, null, {
+    'cf-connecting-ip': '203.0.113.10',
+  });
+  assert.equal(monRes.status, 200);
+  const mon = monRes.body;
+  assert.equal(mon.walletTotals.totalTopup, 70000);
+  assert.equal(mon.walletTotals.balance, 70000);
+  assert.equal(mon.sharedIpGroups.length, 1);
+  assert.equal(mon.sharedIpGroups[0].ip, '198.51.100.22');
+  assert.ok(mon.suspiciousActivities.some(x => x.type === 'shared_ip'));
+  assert.ok(mon.suspiciousActivities.some(x => x.type === 'tool_bot'));
+  assert.ok(mon.suspiciousActivities.some(x => x.type === 'admin_login_attempt'));
+  assert.ok(mon.blockedIps.some(b => b.ip === '198.51.100.77' && b.mode === 'auto'));
+  const s1Act = mon.ctvActivitySummary.find(c => c.id === 'seller');
+  assert.ok(s1Act && s1Act.recentEventCount >= 2);
+  assert.ok(s1Act.sharedIpPeers.length >= 1);
+  assert.match(s1Act.lastClientLabel, /TikTok/i);
+
+  // 5. Per-CTV fast daily events endpoint (?only=events&events=20) + full detail topups & wallet reconciliation
+  const ctvEv = await reqWithHeaders('/api/admin/monitor/ctv/seller?only=events&events=20', 'GET', adminToken, null, {
+    'cf-connecting-ip': '203.0.113.10',
+  });
+  assert.equal(ctvEv.status, 200);
+  assert.ok(ctvEv.body.events.some(e => e.action === 'VIEW weekly_settlements'));
+
+  const ctvDet = await reqWithHeaders('/api/admin/monitor/ctv/seller', 'GET', adminToken, null, {
+    'cf-connecting-ip': '203.0.113.10',
+  });
+  assert.equal(ctvDet.status, 200);
+  assert.equal(ctvDet.body.summary.unaccountedBalance, 0);
+  assert.equal(ctvDet.body.topupSummary.mainTotal, 50000);
+  assert.equal(ctvDet.body.topups.length, 1);
+
+  // 6. Manual IP block rejects loopback & self IP, blocks CTV IP cleanly, and unblock restores access
+  const blockLoopback = await reqWithHeaders('/api/admin/monitor/ip-block', 'POST', adminToken, { ip: '127.0.0.1' }, { 'cf-connecting-ip': '203.0.113.10' });
+  assert.equal(blockLoopback.status, 400);
+  const blockSelf = await reqWithHeaders('/api/admin/monitor/ip-block', 'POST', adminToken, { ip: '203.0.113.10' }, { 'cf-connecting-ip': '203.0.113.10' });
+  assert.equal(blockSelf.status, 400);
+  const blockCtvIp = await reqWithHeaders('/api/admin/monitor/ip-block', 'POST', adminToken, { ip: '198.51.100.22', reason: 'Test block' }, { 'cf-connecting-ip': '203.0.113.10' });
+  assert.equal(blockCtvIp.status, 200);
+  const blockedCtvMe = await reqWithHeaders('/api/auth/me', 'GET', s1Token, null, { 'cf-connecting-ip': '198.51.100.22' });
+  assert.equal(blockedCtvMe.status, 403);
+  assert.equal(blockedCtvMe.body.code, 'IP_BLOCKED');
+
+  const unblockCtvIp = await reqWithHeaders('/api/admin/monitor/ip-unblock', 'POST', adminToken, { ip: '198.51.100.22' }, { 'cf-connecting-ip': '203.0.113.10' });
+  assert.equal(unblockCtvIp.status, 200);
+  const restoredCtvMe = await reqWithHeaders('/api/auth/me', 'GET', s1Token, null, { 'cf-connecting-ip': '198.51.100.22' });
+  assert.equal(restoredCtvMe.status, 200);
+
+  // 7. Clear suspicious activity alerts
+  const cleared = await reqWithHeaders('/api/admin/monitor/suspicious/clear', 'POST', adminToken, {}, { 'cf-connecting-ip': '203.0.113.10' });
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(cleared.body.suspiciousActivities, []);
+
+  // 8. Client monitor HTML renders new panels cleanly and escapes XSS in suspicious/activity/topups
+  const { context, state } = createClient();
+  state.adminMonitor = {
+    ...mon,
+    suspiciousActivities: [{
+      id: 'susp-1',
+      type: 'tool_bot',
+      severity: 'high',
+      actorId: 'seller',
+      actorName: '<img src=x onerror=alert(1)>',
+      actorUsername: 'seller',
+      action: 'GET /catalog',
+      count: 2,
+      reason: '<script>xss()</script>',
+      details: { ip: '198.51.100.22', clientLabel: 'Script cURL', clientKind: 'script' },
+      createdAt: new Date().toISOString(),
+    }],
+  };
+  state.adminMonitorCtvId = 'seller';
+  state.adminMonitorCtvTab = 'topups';
+  state.adminMonitorCtvDetail = ctvDet.body;
+  const rendered = vm.runInContext('renderAdminMonitorHtml()', context);
+  assert.match(rendered, /monitorSuspiciousPanel/);
+  assert.match(rendered, /monitorCtvActivityPanel/);
+  assert.match(rendered, /monitorSharedIpBanner/);
+  assert.match(rendered, /monitorBlockedIpsBanner/);
+  assert.match(rendered, /Lịch sử nạp ví/);
+  assert.doesNotMatch(rendered, /<img|<script/);
+  assert.match(rendered, /&lt;script&gt;xss\(\)&lt;\/script&gt;/);
+});

@@ -48,6 +48,9 @@ const state = {
   settlementWeekStart: '',
   settlementWeekOnly: true,
   adminMonitor: null,
+  adminMonitorActivityCtvId: null,
+  adminMonitorActivityData: null,
+  adminMonitorActivityLoading: false,
   pricingCtvId: '',
   pricingCatalog: null,
   pricingLoading: false,
@@ -217,9 +220,28 @@ function showToast(message, duration = 4000) {
   }, duration);
 }
 
+let cachedAutomationSignal = null;
+function getClientAutomationSignal() {
+  if (cachedAutomationSignal !== null) return cachedAutomationSignal;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.webdriver === true) {
+      cachedAutomationSignal = 'webdriver';
+    } else if (typeof window !== 'undefined' && (window.__playwright || window.__pw_manual || window._phantom || window.callPhantom)) {
+      cachedAutomationSignal = 'playwright';
+    } else {
+      cachedAutomationSignal = '';
+    }
+  } catch {
+    cachedAutomationSignal = '';
+  }
+  return cachedAutomationSignal;
+}
+
 async function apiFetch(url, method = 'GET', body = null, timeoutMs = 0) {
   const requestToken = state.token;
-  const headers = { 'Accept': 'application/json' };
+  const headers = { 'Accept': 'application/json', 'X-Ebong-Client': 'web' };
+  const autoSig = getClientAutomationSignal();
+  if (autoSig) headers['X-Ebong-Auto'] = autoSig;
   if (state.token) {
     headers['Authorization'] = `Bearer ${state.token}`;
   }
@@ -550,6 +572,9 @@ function clearAuthState() {
   state.adminMonitorCtvTab = 'orders';
   state.adminMonitorCtvOrderSearch = '';
   state.adminMonitorCtvCatFilter = 'all';
+  state.adminMonitorActivityCtvId = null;
+  state.adminMonitorActivityData = null;
+  state.adminMonitorActivityLoading = false;
   setCtvMaintenanceOverlay(false);
   setCtvUpdateBanner(false);
   state.seenUpdateVersion = null;
@@ -968,7 +993,14 @@ function switchView(viewKey) {
   state.orderSearch = '';
   state.orderActiveFilter = 'all';
   state.orderProgressFilter = 'all';
-  if (viewKey === 'admin_monitor') { state.adminMonitor = null; state.adminMonitorCtvId = null; state.adminMonitorCtvDetail = null; }
+  if (viewKey === 'admin_monitor') {
+    state.adminMonitor = null;
+    state.adminMonitorCtvId = null;
+    state.adminMonitorCtvDetail = null;
+    state.adminMonitorActivityCtvId = null;
+    state.adminMonitorActivityData = null;
+    state.adminMonitorActivityLoading = false;
+  }
   document.querySelectorAll('.sidebar-item[data-view]').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.view === viewKey);
   });

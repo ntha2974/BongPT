@@ -15,8 +15,43 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     weather_buff: 'Buff Thời Tiết',
   };
 
-  function formatAuditAction(action) {
+  function resolveOrderCatFromAction(action, details) {
+    if (details?.category && CAT_LABELS[details.category]) return details.category;
     const a = String(action || '');
+    const mView = a.match(/^VIEW\s+([a-z0-9_]+)$/i);
+    if (mView && CAT_LABELS[mView[1]]) return mView[1];
+    const mOrder = a.match(/^(?:PUT|DELETE|GET)\s+\/orders\/([a-z0-9_]+)\/\d+/i);
+    if (mOrder && CAT_LABELS[mOrder[1]]) return mOrder[1];
+    return null;
+  }
+
+  function formatAuditAction(action, details = null) {
+    const a = String(action || '');
+    const cat = resolveOrderCatFromAction(a, details);
+    if (a === 'SHARED_IP') return '🚨 Phát hiện dùng chung địa chỉ IP';
+    if (a === 'TOOL_BOT') return '🤖 Phát hiện dùng Tool / Bot tự động';
+    if (a === 'BOT_BURST') return '⚡ Phát hiện thao tác tốc độ Bot';
+    if (a === 'PERSONAL_ABUSE') return '⚠️ Nghi lạm dụng công cụ cho mục đích cá nhân';
+
+    if (a === 'POST /tools/identity/lookup' || a === 'POST /tools/identity/profile') {
+      return '🔎 Thao tác ở công cụ Trích xuất ID Game / Tên nhân vật';
+    }
+    if (a === 'POST /catalog/preview-fruit') return '🧮 Thao tác ở danh mục Trái cây lẻ';
+    if (cat && CAT_LABELS[cat]) {
+      if (a.startsWith('VIEW ')) return `👀 Xem danh mục ${CAT_LABELS[cat]}`;
+      if (a === 'POST /orders/place') return `🛒 Đặt đơn · ${CAT_LABELS[cat]}`;
+      if (/^PUT \/orders\/[^/]+\/\d+\/toggle-active$/.test(a)) return `⏯️ Bật / Tắt đơn · ${CAT_LABELS[cat]}`;
+      if (/^DELETE \/orders\/[^/]+\/\d+$/.test(a)) return `🗑️ Hủy đơn · ${CAT_LABELS[cat]}`;
+      if (/^PUT \/orders\/weather_buff\/\d+\/slots\/\d+$/.test(a)) return '👤 Gán / Đổi khách Buff Thời Tiết';
+      if (/^DELETE \/orders\/weather_buff\/\d+\/slots\/\d+$/.test(a)) return '👤 Gỡ khách Buff Thời Tiết';
+      if (/^PUT \/orders\/weather_buff\/\d+\/weathers$/.test(a)) return '☁️ Lưu cấu hình thời tiết';
+      if (/^POST \/orders\/weather_buff\/\d+\/share-link$/.test(a)) return '🔗 Lấy link theo dõi thời tiết';
+      return `📦 Thao tác ở danh mục ${CAT_LABELS[cat]}`;
+    }
+
+    if (a === 'VIEW weekly_settlements' || a === 'GET /settlements') return '📊 Xem đối soát tuần';
+    if (a === 'VIEW order_history') return '📋 Xem lịch sử đơn hàng';
+    if (a === 'VIEW catalog' || /^GET \/catalog/.test(a)) return '🏷️ Xem bảng giá';
     if (a === 'POST /auth/login') return '🔑 Đăng nhập hệ thống';
     if (a === 'POST /auth/logout') return '🚪 Đăng xuất';
     if (a === 'POST /orders/place') return '🛒 Đặt đơn hàng mới';
@@ -29,40 +64,106 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     if (a === 'POST /customer/search-ingame') return '🔍 Tìm nhân vật trong game';
     if (a === 'POST /customer/select-ingame') return '✓ Chọn nhân vật khách hàng';
     if (a === 'POST /customer/resolve-role-id') return '🆔 Tra cứu khách theo Role ID';
-    if (a === 'POST /catalog/preview-fruit') return '🧮 Xem trước giá trái cây';
-    if (a === 'POST /tools/identity/lookup') return '🔎 Trích xuất ID Game / Tên nhân vật';
-    if (a === 'POST /tools/identity/profile') return '👤 Xem hồ sơ nhân vật chi tiết';
     if (/^POST \/admin\/ctv\/[^/]+\/balance$/.test(a)) return '💰 Admin nạp / trừ ví CTV';
     if (/^PUT \/admin\/ctv\/[^/]+$/.test(a)) return '⚙️ Admin cập nhật tài khoản CTV';
     if (a === 'POST /admin/ctv') return '➕ Admin tạo tài khoản CTV';
     if (a === 'POST /admin/maintenance') return '🛠️ Admin bật / tắt chế độ bảo trì';
     if (a === 'POST /admin/notify-update') return '🔄 Admin gửi thông báo cập nhật cho CTV';
-    if (/^DELETE \/admin\/ctv\/[^/]+$/.test(a)) return '🔒 Admin khóa / lưu trữ CTV';
+    if (/^DELETE \/admin\/ctv\/[^/]+$/.test(a)) return '🔒 Admin khóa / xóa CTV';
     if (/^POST \/admin\/orders\/[^/]+\/refund$/.test(a)) return '↩️ Admin hoàn tiền đối soát';
+    if (/^PUT \/admin\/orders\/[^/]+\/cost$/.test(a)) return '✏️ Admin điều chỉnh giá gốc đơn';
+    if (/^POST \/admin\/intents\//.test(a)) return '🛡️ Admin đối soát / xác nhận chi phí';
+    if (a === 'POST /admin/monitor/ip-block' || a === 'POST /admin/monitor/ip-unblock') return '🚫 Admin chặn / bỏ chặn IP';
+    if (a === 'POST /admin/monitor/suspicious/clear') return '🧹 Admin xóa danh sách cảnh báo';
+    if (/^GET \/admin\//.test(a)) return '🚫 Truy cập trái phép khu vực Quản trị';
     return a;
   }
 
-  function formatAuditDetails(details) {
+  function formatAuditDetails(details, action = '') {
     if (!details || typeof details !== 'object') return '—';
+    const a = String(action || '');
     const parts = [];
-    if (details.category) parts.push(`Mục: ${CAT_LABELS[details.category] || details.category}`);
-    if (details.remoteOrderId) parts.push(`Đơn #${details.remoteOrderId}`);
-    if (details.sellPrice !== undefined) parts.push(`Giá bán: ${money(details.sellPrice)}`);
-    if (details.refundedAmount !== undefined && Number(details.refundedAmount) > 0) parts.push(`Hoàn ví: +${money(details.refundedAmount)}`);
-    if (details.amount !== undefined) parts.push(`Số tiền: ${Number(details.amount) >= 0 ? '+' : ''}${money(details.amount)}`);
-    if (details.balanceAfter !== undefined) parts.push(`Sau GD: ${money(details.balanceAfter)}`);
-    if (details.nickname) parts.push(`Tên tìm: ${details.nickname}${details.resultCount !== undefined ? ` (${details.resultCount} KQ)` : ''}`);
-    if (details.query) parts.push(`Tra cứu: ${details.query}${details.resultCount !== undefined ? ` (${details.resultCount} KQ)` : ''}`);
-    if (details.roleId) parts.push(`Role ID: ${details.roleId}`);
-    if (details.suid) parts.push(`SUID: ${details.suid}`);
-    if (details.totalQty !== undefined) parts.push(`Tổng thời tiết: ${details.totalQty} lần`);
-    if (details.passwordReset) parts.push('Đặt lại mật khẩu');
-    if (details.isLocked === true) parts.push('Đã khóa tài khoản');
-    if (details.note) parts.push(`Ghi chú: ${details.note}`);
-    if (details.status && Number(details.status) >= 400) parts.push(`HTTP ${details.status}`);
+    const httpStatus = Number(details.status);
+    const isErr = Number.isFinite(httpStatus) && httpStatus >= 400;
+
+    if (a === 'SHARED_IP') {
+      if (Array.isArray(details.sharedAccounts) && details.sharedAccounts.length > 0) {
+        return details.sharedAccounts
+          .map(acc => `${acc.name || acc.username || 'CTV'}${acc.clientLabel ? ` (${acc.clientLabel})` : ''}`)
+          .join(' · ');
+      }
+      return '';
+    }
+    if (a === 'TOOL_BOT' || a === 'BOT_BURST' || a === 'PERSONAL_ABUSE') return '';
+    if (a.startsWith('VIEW ') && details.viewSummary) {
+      return details.viewSummary;
+    }
+
+    if (details.blockedIp) {
+      return `Đã chặn IP ${details.blockedIp}${details.reason ? ` (${details.reason})` : ''}`;
+    }
+    if (details.unblockedIp) {
+      return `Đã bỏ chặn IP ${details.unblockedIp}`;
+    }
+    if (details.clearedSuspiciousCount !== undefined) {
+      return `Đã xóa ${details.clearedSuspiciousCount} cảnh báo hoạt động đáng ngờ`;
+    }
+    if (a === 'POST /auth/login' || details.loginOutcome) {
+      const triedUsers = Array.isArray(details.attemptedUsernames)
+        ? details.attemptedUsernames.map(x => String(x || '').trim()).filter(Boolean)
+        : [];
+      if (details.loginOutcome === 'ip_blocked') {
+        parts.push(details.blockMode === 'manual' ? 'Bị chặn đăng nhập (IP đang bị Admin chặn)' : 'Bị chặn đăng nhập (IP đang bị tự động khóa tạm)');
+      } else if (details.loginOutcome === 'wrong_password') {
+        parts.push(`Đăng nhập thất bại (sai mật khẩu${triedUsers.length <= 1 && details.username ? ` · @${details.username}` : ''})`);
+      } else if (details.loginOutcome === 'rate_limited') {
+        parts.push(`Bị chặn tạm do sai mật khẩu nhiều lần${triedUsers.length <= 1 && details.username ? ` (@${details.username})` : ''}`);
+      } else if (details.loginOutcome === 'locked') {
+        parts.push(`Tài khoản đang bị khóa${details.username ? ` (@${details.username})` : ''}`);
+      } else if (details.loginOutcome === 'maintenance') {
+        parts.push('Đăng nhập khi hệ thống đang bảo trì');
+      } else {
+        parts.push(`Đăng nhập hệ thống${details.username ? ` (@${details.username})` : ''}`);
+      }
+      if (triedUsers.length > 1) {
+        parts.push(`Thử ${triedUsers.length} tài khoản: ${triedUsers.map(u => `@${u}`).join(', ')}`);
+      }
+      return parts.join(' · ');
+    }
+    if (a === 'POST /auth/logout') return 'Đăng xuất khỏi hệ thống';
+
+    if (a === 'POST /catalog/preview-fruit') {
+      parts.push(`Xem giá ${details.fruitName || 'trái cây'}${details.totalQty ? ` × ${details.totalQty}` : ''}${details.mutationCount > 0 ? ` (${details.mutationCount} đột biến)` : ''}${details.sellPrice !== undefined ? ` · ${money(details.sellPrice)}` : ''}`);
+    } else if (a === 'POST /tools/identity/lookup') {
+      const target = details.nickname ? `tên "${details.nickname}"` : (details.query ? `ID ${details.query}` : 'nhân vật');
+      parts.push(`Tra cứu ${target}${details.resultCount !== undefined ? ` (${details.resultCount} kết quả)` : ''}`);
+    } else if (a === 'POST /tools/identity/profile') {
+      parts.push(`Xem hồ sơ ${details.roleId ? `ID ${details.roleId}` : (details.suid ? `SUID ${details.suid}` : 'nhân vật')}`);
+    } else {
+      if (details.category) parts.push(`Mục: ${CAT_LABELS[details.category] || details.category}`);
+      if (details.remoteOrderId) parts.push(`Đơn #${details.remoteOrderId}`);
+      if (details.sellPrice !== undefined) parts.push(`Giá bán: ${money(details.sellPrice)}`);
+      if (details.oldCost !== undefined && details.newCost !== undefined) parts.push(`Giá gốc: ${money(details.oldCost)} → ${money(details.newCost)}`);
+      if (details.adjustedCost !== undefined) parts.push(`Giá gốc đối soát: ${money(details.adjustedCost)}`);
+      if (details.refundedAmount !== undefined && Number(details.refundedAmount) > 0) parts.push(`Hoàn ví: +${money(details.refundedAmount)}`);
+      if (details.amount !== undefined) parts.push(`Số tiền: ${Number(details.amount) >= 0 ? '+' : ''}${money(details.amount)}`);
+      if (details.balanceAfter !== undefined) parts.push(`Sau GD: ${money(details.balanceAfter)}`);
+      if (details.nickname) parts.push(`Tên tìm: ${details.nickname}${details.resultCount !== undefined ? ` (${details.resultCount} KQ)` : ''}`);
+      if (details.query) parts.push(`Tra cứu: ${details.query}${details.resultCount !== undefined ? ` (${details.resultCount} KQ)` : ''}`);
+      if (details.roleId) parts.push(`Role ID: ${details.roleId}`);
+      if (details.suid) parts.push(`SUID: ${details.suid}`);
+      if (details.totalQty !== undefined) parts.push(`Tổng thời tiết: ${details.totalQty} lần`);
+      if (details.passwordReset) parts.push('Đặt lại mật khẩu');
+      if (details.isLocked === true) parts.push('Đã khóa tài khoản');
+      else if (details.isLocked === false) parts.push('Mở khóa tài khoản');
+      if (details.note) parts.push(`Ghi chú: ${details.note}`);
+    }
+    if (isErr) {
+      parts.push(details.errorMessage ? `Bị từ chối: ${details.errorMessage}` : `HTTP ${httpStatus}`);
+    }
     if (parts.length > 0) return parts.join(' · ');
-    const raw = JSON.stringify(details);
-    return raw === '{}' ? '—' : raw;
+    if (Number.isFinite(httpStatus) && httpStatus >= 200 && httpStatus < 300) return 'Hoàn tất';
+    return '—';
   }
 
   const IDENTITY_MODES = [
@@ -664,6 +765,29 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     });
   }
 
+  let activityVersion = 0;
+  async function loadCtvActivityPanel(ctvId, silent = false) {
+    if (state.user?.role !== 'admin' || !ctvId) return;
+    const version = ++activityVersion;
+    state.adminMonitorActivityCtvId = ctvId;
+    if (!silent && state.adminMonitorActivityData?.ctv?.id !== ctvId) {
+      state.adminMonitorActivityLoading = true;
+      if (state.currentView === 'admin_monitor') renderCurrentView();
+    }
+    try {
+      const response = await apiFetch(`/api/admin/monitor/ctv/${encodeURIComponent(ctvId)}?only=events&events=20`);
+      if (version !== activityVersion || state.user?.role !== 'admin' || state.adminMonitorActivityCtvId !== ctvId) return;
+      state.adminMonitorActivityData = response;
+    } catch (error) {
+      if (!silent) showToast(error.message);
+    } finally {
+      if (version === activityVersion) {
+        state.adminMonitorActivityLoading = false;
+        if (state.currentView === 'admin_monitor') renderCurrentView();
+      }
+    }
+  }
+
   let detailVersion = 0;
   async function loadAdminMonitorCtvDetail(ctvId, silent = false, retain = false) {
     if (state.user?.role !== 'admin' || !ctvId) return;
@@ -709,12 +833,339 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
       if (version !== monitorVersion || state.user?.role !== 'admin' || state.currentView !== 'admin_monitor') return;
       state.adminMonitor = response;
 
-      if (state.adminMonitorCtvId) {
-        await loadAdminMonitorCtvDetail(state.adminMonitorCtvId, true, retain === true);
+      const tasks = [];
+      if (state.adminMonitorCtvId) tasks.push(loadAdminMonitorCtvDetail(state.adminMonitorCtvId, true, retain === true));
+      if (state.adminMonitorActivityCtvId) tasks.push(loadCtvActivityPanel(state.adminMonitorActivityCtvId, true));
+      if (tasks.length) {
+        await Promise.all(tasks);
         return;
       }
       if (state.currentView === 'admin_monitor') renderCurrentView();
     } catch (error) { showToast(error.message); }
+  }
+
+  function renderClientMetaChip(ip, clientLabel, clientKind, activeSessions = 0, clientType = '', clientReason = '', showReasonInline = false) {
+    const cleanIp = ip && ip !== 'unknown' ? String(ip) : '';
+    const cleanLabel = clientLabel ? String(clientLabel) : '';
+    const cleanReason = clientReason ? String(clientReason) : '';
+    const isScript = clientKind === 'script';
+    const isInApp = !isScript && (clientType === 'inapp' || (clientKind === 'browser' && /^(TikTok|Zalo|Facebook|Messenger|Instagram|Threads|Telegram|Discord|LINE|WeChat|X \(Twitter\)|Shopee|Google App|Snapchat|CapCut|Viber|WhatsApp|Trình duyệt trong app)\b/i.test(cleanLabel)));
+    const isUnknown = !isScript && clientKind === 'unknown';
+    const sess = Number(activeSessions || 0);
+    if (!cleanIp && !cleanLabel && sess <= 1) return '';
+    const bits = [];
+    if (cleanLabel) {
+      const pillCls = isScript ? ' is-script' : (isInApp ? ' is-inapp' : (isUnknown ? ' is-unknown' : ''));
+      const pillTitle = isScript
+        ? (cleanReason || 'Phát hiện dấu hiệu Tool / Bot / Script tự động')
+        : (isInApp
+          ? 'Trình duyệt tích hợp trong ứng dụng (người dùng thật)'
+          : (isUnknown ? 'Ứng dụng hoặc trình duyệt chưa rõ tên (có header hợp lệ)' : 'Trình duyệt web tiêu chuẩn'));
+      bits.push(`<span class="monitor-client-pill${pillCls}" title="${esc(pillTitle)}">${isScript ? '⚠️ ' : ''}${esc(cleanLabel)}</span>`);
+    }
+    if (cleanIp) {
+      bits.push(`<span class="monitor-ip-pill">IP: ${esc(cleanIp)}</span>`);
+    }
+    if (sess > 1) {
+      bits.push(`<span class="monitor-session-pill">${sess} phiên</span>`);
+    }
+    const reasonHtml = showReasonInline && isScript && cleanReason
+      ? `<div class="monitor-script-reason">${esc(cleanReason)}</div>`
+      : '';
+    return `<div class="monitor-client-meta">${bits.join('')}</div>${reasonHtml}`;
+  }
+
+  const monitorTable = (headers, rows, extraCls = '') => `<div class="table-wrap"><table class="data-table${extraCls ? ' ' + extraCls : ''}"><thead><tr>${headers.map(title => `<th>${title}</th>`).join('')}</tr></thead><tbody>${rows || `<tr><td colspan="${headers.length}" style="text-align:center;color:var(--color-fog-veil);padding:18px;">Chưa có dữ liệu</td></tr>`}</tbody></table></div>`;
+
+  function renderEventTableHtml(events, targetCtvId = null) {
+    const safeEvents = Array.isArray(events) ? events : [];
+    const rows = safeEvents.map(ev => {
+      const httpStatus = Number(ev?.details?.status);
+      const isErr = Number.isFinite(httpStatus) && httpStatus >= 400;
+      const isAdminOnCtv = Boolean(targetCtvId && ev.actorId && ev.actorId !== targetCtvId);
+      const clientHtml = renderClientMetaChip(
+        ev?.details?.ip,
+        ev?.details?.clientLabel,
+        ev?.details?.clientKind,
+        0,
+        ev?.details?.clientType,
+        ev?.details?.clientReason,
+        true
+      );
+      return `<tr${isErr ? ' class="audit-row-error"' : ''}>
+        <td style="white-space:nowrap;font-size:12px;">${esc(date(ev.createdAt))}</td>
+        <td style="white-space:nowrap;"><strong>${esc(ev.actorName || '—')}</strong>${isAdminOnCtv ? ' <span class="badge-tag violet monitor-mini-badge">Admin</span>' : `<div class="tool-note">${ev.actorRole === 'admin' ? 'Admin' : ev.actorRole === 'ctv' ? 'CTV' : esc(ev.actorRole || '')}</div>`}</td>
+        <td><strong>${esc(formatAuditAction(ev.action, ev.details))}</strong></td>
+        <td style="font-size:12px;color:var(--color-moon-mist);"><div>${esc(formatAuditDetails(ev.details, ev.action))}</div>${clientHtml}</td>
+      </tr>`;
+    }).join('');
+    return monitorTable(['Thời điểm', 'Tài khoản', 'Hoạt động', 'Chi tiết'], rows, 'monitor-compact-table');
+  }
+
+  function renderSuspiciousPanelHtml(data) {
+    const items = Array.isArray(data?.suspiciousActivities) ? data.suspiciousActivities.slice(0, 10) : [];
+    const blockedIps = Array.isArray(data?.blockedIps) ? data.blockedIps : [];
+    const blockedIpMap = new Map(blockedIps.map(b => [b.ip, b]));
+    const meta = data?.suspiciousMeta || { maxItems: 10, spamThreshold: 10 };
+    const maxItems = Number(meta.maxItems || 10);
+    const typeLabels = {
+      admin_login_attempt: 'Dò mật khẩu Admin',
+      login_ip_blocked: 'Tự động chặn IP',
+      tool_bot: 'Tool / Bot tự động',
+      bot_burst: 'Tốc độ Bot / Auto-click',
+      personal_abuse: 'Spam mục đích cá nhân',
+      shared_ip: 'Dùng chung IP',
+      action_spam: 'Spam thao tác',
+      rate_limit: 'Vượt tốc độ',
+      unauthorized_attempt: 'Vượt quyền',
+      failed_login_burst: 'Sai mật khẩu liên tiếp',
+      repeated_errors: 'Lỗi liên tiếp',
+    };
+    const loginAttackItems = items.filter(x => x.type === 'admin_login_attempt' || x.type === 'login_ip_blocked');
+    const toolBotItems = items.filter(x => x.type === 'tool_bot' || x.type === 'bot_burst');
+    const personalAbuseItems = items.filter(x => x.type === 'personal_abuse');
+    const priorityAlerts = [...loginAttackItems, ...toolBotItems, ...personalAbuseItems];
+    const priorityBannerHtml = priorityAlerts.length > 0
+      ? `<div class="monitor-abuse-banner" id="monitorAbuseSummaryBanner">
+          <div class="monitor-abuse-head">
+            <span>🚨</span>
+            <strong>Cảnh báo trọng điểm:</strong>
+            ${loginAttackItems.length > 0 ? `<span class="badge-tag red monitor-mini-badge">${loginAttackItems.length} Dò mật khẩu / Chặn IP</span>` : ''}
+            ${toolBotItems.length > 0 ? `<span class="badge-tag red monitor-mini-badge">${toolBotItems.length} Tool / Bot tự động</span>` : ''}
+            ${personalAbuseItems.length > 0 ? `<span class="badge-tag amber monitor-mini-badge">${personalAbuseItems.length} Nghi spam mục đích cá nhân</span>` : ''}
+          </div>
+          <div class="monitor-abuse-list">
+            ${priorityAlerts.slice(0, 5).map(item => `
+              <button type="button" class="monitor-abuse-chip${item.severity === 'high' ? ' is-high' : ''}" ${item.actorId && item.actorId !== 'anonymous' && item.type !== 'admin_login_attempt' ? `data-open-ctv-activity="${esc(item.actorId)}"` : ''}>
+                <strong>${esc(item.actorName)}</strong> · <span>${esc(typeLabels[item.type] || 'Cảnh báo')}</span> (${Number(item.count || 1)} lần)${item.details?.ip && item.details.ip !== 'unknown' ? ` · <em>${esc(item.details.ip)}</em>` : ''}${item.details?.clientLabel ? ` · <em>${esc(item.details.clientLabel)}</em>` : ''}
+              </button>
+            `).join('')}
+          </div>
+        </div>`
+      : '';
+    const blockedIpsBannerHtml = blockedIps.length > 0
+      ? `<div class="monitor-blocked-ip-banner" id="monitorBlockedIpsBanner">
+          <div class="monitor-blocked-ip-head">
+            <span>🚫</span>
+            <strong>IP đang bị chặn (${blockedIps.length})</strong>
+            <span class="tool-note">Các IP bị tự động khóa tạm (30 phút) hoặc Admin chặn thủ công</span>
+          </div>
+          <div class="monitor-blocked-ip-list">
+            ${blockedIps.map(b => {
+              const modeLabel = b.mode === 'manual'
+                ? 'Admin chặn thủ công'
+                : `Tự động khóa · còn ${Number(b.remainingMinutes || 1)} phút`;
+              const triedText = Array.isArray(b.usernames) && b.usernames.length > 0
+                ? ` · Thử: ${b.usernames.map(u => `@${u}`).join(', ')}`
+                : '';
+              return `<div class="monitor-blocked-ip-row">
+                <div class="monitor-blocked-ip-info">
+                  <span class="monitor-ip-pill is-alert">IP: ${esc(b.ip)}</span>
+                  <span class="badge-tag ${b.mode === 'manual' ? 'red' : 'amber'} monitor-mini-badge">${esc(modeLabel)}</span>
+                  <span class="tool-note">${esc(b.reason || '')}${esc(triedText)}</span>
+                </div>
+                <button type="button" class="monitor-ip-action-btn is-unblock" data-unblock-ip="${esc(b.ip)}">Bỏ chặn</button>
+              </div>`;
+            }).join('')}
+          </div>
+        </div>`
+      : '';
+    const rows = items.map(item => {
+      const isHigh = item.severity === 'high';
+      const detailText = formatAuditDetails(item.details, item.action);
+      const hasActorCtv = item.actorId && item.actorId !== 'anonymous' && item.type !== 'admin_login_attempt';
+      const actorCell = hasActorCtv
+        ? `<button type="button" class="suspicious-ctv-link" data-open-ctv-activity="${esc(item.actorId)}" title="Xem 20 hoạt động gần nhất trong ngày của ${esc(item.actorName)}"><strong>${esc(item.actorName)}</strong>${item.actorUsername ? `<div class="tool-note">@${esc(item.actorUsername)}</div>` : ''}</button>`
+        : `<strong>${esc(item.actorName)}</strong>${item.actorUsername ? `<div class="tool-note">@${esc(item.actorUsername)}</div>` : ''}`;
+      const countText = item.type === 'shared_ip'
+        ? `${Number(item.count || 2)} CTV`
+        : `${Number(item.count || 1)} lần`;
+      const clientHtml = renderClientMetaChip(
+        item.details?.ip,
+        item.details?.clientLabel,
+        item.details?.clientKind,
+        0,
+        item.details?.clientType,
+        item.details?.clientReason,
+        false
+      );
+      const rowIp = item.details?.ip ? String(item.details.ip).trim() : '';
+      const canManageIp = Boolean(rowIp && !['unknown', '127.0.0.1', '::1', 'localhost'].includes(rowIp));
+      const blockedEntry = canManageIp ? blockedIpMap.get(rowIp) : null;
+      const ipActionHtml = canManageIp
+        ? (blockedEntry?.mode === 'manual'
+          ? `<div class="monitor-row-ip-actions"><span class="badge-tag red monitor-mini-badge">Đã chặn cứng</span><button type="button" class="monitor-ip-action-btn is-unblock" data-unblock-ip="${esc(rowIp)}">Bỏ chặn IP</button></div>`
+          : `<div class="monitor-row-ip-actions">${blockedEntry?.mode === 'auto' ? `<span class="badge-tag amber monitor-mini-badge">Đang khóa tạm ${Number(blockedEntry.remainingMinutes || 1)}p</span>` : ''}<button type="button" class="monitor-ip-action-btn is-block" data-block-ip="${esc(rowIp)}" data-block-reason="${esc(item.reason || typeLabels[item.type] || 'Hoạt động đáng ngờ')}">${blockedEntry?.mode === 'auto' ? 'Chặn cứng IP' : 'Chặn IP'}</button>${blockedEntry?.mode === 'auto' ? `<button type="button" class="monitor-ip-action-btn is-unblock" data-unblock-ip="${esc(rowIp)}">Mở khóa</button>` : ''}</div>`)
+        : '';
+      return `<tr class="suspicious-row ${isHigh ? 'is-high' : 'is-medium'}">
+        <td style="white-space:nowrap;font-size:12px;">${esc(date(item.updatedAt || item.createdAt))}</td>
+        <td>${actorCell}</td>
+        <td style="white-space:nowrap;"><span class="badge-tag ${isHigh ? 'red' : 'amber'} monitor-mini-badge">${esc(typeLabels[item.type] || 'Bất thường')} · ${countText}</span></td>
+        <td><strong>${esc(formatAuditAction(item.action, item.details))}</strong></td>
+        <td style="font-size:12px;"><div>${esc(item.reason || '—')}</div>${detailText && detailText !== '—' && detailText !== 'Hoàn tất' ? `<div class="tool-note">${esc(detailText)}</div>` : ''}${clientHtml}${ipActionHtml}</td>
+      </tr>`;
+    }).join('');
+    return `<section class="glass-panel monitor-suspicious-panel${items.length > 0 || blockedIps.length > 0 ? ' has-alerts' : ''}" id="monitorSuspiciousPanel">
+      <div class="panel-title-row" style="flex-wrap:wrap;gap:8px;">
+        <span class="panel-title-text">
+          <span>🚨 Hoạt động đáng ngờ &amp; An toàn bảo mật</span>
+          <span class="badge-tag ${items.length > 0 ? 'red' : 'green'}">${items.length}/${maxItems} mục</span>
+        </span>
+        <div class="tool-actions" style="margin:0;">
+          ${items.length > 0 ? button('🗑️ Xóa hết', 'data-clear-suspicious', '', 'monitor-act-btn btn-frost') : ''}
+          ${button('↻ Làm mới', 'data-refresh-monitor', '', 'monitor-act-btn btn-frost')}
+        </div>
+      </div>
+      <p class="tool-note" style="margin:0 0 12px;">
+        Tự động cảnh báo &amp; chặn khi phát hiện <strong>dò mật khẩu Quản trị viên</strong>, <strong>IP dò sai nhiều tài khoản (tự khóa 30 phút)</strong>, <strong>Tool / Script / Bot tự động</strong> (Python, Node, cURL, Postman, WebDriver/Headless), <strong>tốc độ thao tác kiểu Bot</strong>, <strong>spam công cụ cho mục đích cá nhân</strong>, dùng chung IP (≥2 CTV), lặp thao tác (&gt;${Number(meta.spamThreshold || 10)} lần/5 phút), vượt tốc độ (429), sai mật khẩu liên tiếp hoặc vượt quyền (403). Giới hạn ${maxItems} mục — tự làm mới lúc 00:00 mỗi ngày (giờ VN).
+      </p>
+      ${priorityBannerHtml}
+      ${blockedIpsBannerHtml}
+      ${monitorTable(
+        ['Thời điểm', 'Tài khoản', 'Cảnh báo', 'Thao tác', 'Chi tiết'],
+        rows || `<tr><td colspan="5" class="tool-note" style="text-align:center;padding:18px;">Chưa phát hiện hoạt động đáng ngờ nào.</td></tr>`,
+        'monitor-compact-table'
+      )}
+    </section>`;
+  }
+
+  function renderCtvActivityPanelHtml(data) {
+    const ctvSummary = Array.isArray(data?.ctvActivitySummary)
+      ? data.ctvActivitySummary
+      : (Array.isArray(data?.ctvs) ? data.ctvs.filter(u => u.id).map(u => ({
+        id: u.id,
+        name: u.name,
+        username: u.username,
+        isLocked: Boolean(u.isLocked),
+        recentEventCount: 0,
+        lastActivityAt: u.lastSeenAt || null,
+        lastActivityAction: null,
+        lastIp: null,
+        lastClientLabel: null,
+        lastClientKind: null,
+        lastClientType: null,
+        lastClientReason: null,
+        activeSessions: 0,
+        sharedIpPeers: [],
+        suspiciousTypes: [],
+        suspiciousCount: 0,
+      })) : []);
+    const sharedIpGroups = Array.isArray(data?.sharedIpGroups) ? data.sharedIpGroups : [];
+    const sharedBannerHtml = sharedIpGroups.length > 0
+      ? `<div class="monitor-shared-ip-banner" id="monitorSharedIpBanner">
+          <div class="monitor-shared-ip-head">
+            <span>⚠️</span>
+            <strong>Cảnh báo dùng chung IP (${sharedIpGroups.length} nhóm)</strong>
+            <span class="tool-note">Các CTV dưới đây đang truy cập từ cùng một địa chỉ IP trong 30 phút gần nhất</span>
+          </div>
+          ${sharedIpGroups.map(grp => `
+            <div class="monitor-shared-ip-row">
+              <span class="monitor-ip-pill is-alert">IP: ${esc(grp.ip)}</span>
+              <div class="monitor-shared-ip-accounts">
+                ${(grp.accounts || []).map(acc => `
+                  <button type="button" class="monitor-shared-ip-chip${acc.clientKind === 'script' ? ' is-script' : ''}" data-open-ctv-activity="${esc(acc.id)}" title="Xem 20 hoạt động gần nhất trong ngày của ${esc(acc.name)}">
+                    <strong>${esc(acc.name)}</strong>${acc.username ? ` <span class="tool-note">@${esc(acc.username)}</span>` : ''}${acc.clientLabel ? ` · <span>${esc(acc.clientLabel)}</span>` : ''}
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+          `).join('')}
+        </div>`
+      : '';
+    const selectedId = state.adminMonitorActivityCtvId;
+    const actData = state.adminMonitorActivityData;
+    const cardsHtml = ctvSummary.length === 0
+      ? `<p class="tool-note">Chưa có tài khoản CTV nào.</p>`
+      : `<div class="monitor-activity-ctv-grid">
+          ${ctvSummary.map(c => {
+            const active = selectedId === c.id;
+            const sharedPeers = Array.isArray(c.sharedIpPeers) ? c.sharedIpPeers : [];
+            const suspTypes = Array.isArray(c.suspiciousTypes) ? c.suspiciousTypes : [];
+            const isShared = sharedPeers.length > 0;
+            const isScript = c.lastClientKind === 'script';
+            const hasToolBot = isScript || suspTypes.includes('tool_bot') || suspTypes.includes('bot_burst');
+            const hasPersonalAbuse = suspTypes.includes('personal_abuse');
+            const hasWarn = Number(c.suspiciousCount || 0) > 0 || isShared || hasToolBot;
+            const lastText = c.lastActivityAction
+              ? `${formatAuditAction(c.lastActivityAction, { category: c.lastActivityCategory })}${c.lastActivityAt ? ` · ${date(c.lastActivityAt)}` : ''}`
+              : 'Chưa có hoạt động gần đây';
+            const clientHtml = renderClientMetaChip(
+              c.lastIp,
+              c.lastClientLabel,
+              c.lastClientKind,
+              c.activeSessions,
+              c.lastClientType,
+              c.lastClientReason,
+              false
+            );
+            return `<button type="button" class="monitor-activity-ctv-card${active ? ' is-active' : ''}${hasWarn ? ' has-warning' : ''}" data-open-ctv-activity="${esc(c.id)}">
+              <div class="monitor-activity-ctv-head">
+                <div style="min-width:0;text-align:left;">
+                  <strong style="color:var(--color-pure-white);font-size:13.5px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(c.name)}</strong>
+                  <span class="tool-note">@${esc(c.username || '—')}${c.isLocked ? ' · Đã khóa' : ''}</span>
+                </div>
+                <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0;">
+                  ${hasToolBot ? `<span class="badge-tag red monitor-mini-badge" title="${esc(c.lastClientReason || 'Phát hiện dấu hiệu Tool / Bot tự động')}">Tool / Bot</span>` : ''}
+                  ${hasPersonalAbuse ? `<span class="badge-tag amber monitor-mini-badge" title="Nghi lạm dụng công cụ tra cứu / làm mới cho mục đích cá nhân">Spam cá nhân</span>` : ''}
+                  ${isShared ? `<span class="badge-tag red monitor-mini-badge" title="Dùng chung IP với: ${esc(sharedPeers.join(', '))}">Chung IP</span>` : ''}
+                  ${Number(c.suspiciousCount || 0) > 0 ? `<span class="badge-tag red monitor-mini-badge">${Number(c.suspiciousCount)} đáng ngờ</span>` : ''}
+                  <span class="badge-tag ${c.recentEventCount > 0 ? 'green' : ''} monitor-mini-badge">${Math.min(20, Number(c.recentEventCount || 0))}/20</span>
+                </div>
+              </div>
+              <div class="monitor-activity-ctv-last">${esc(lastText)}</div>
+              ${clientHtml}
+            </button>`;
+          }).join('')}
+        </div>`;
+
+    let selectedHtml = '';
+    if (selectedId) {
+      const selectedSummary = ctvSummary.find(c => c.id === selectedId);
+      const ctvName = actData?.ctv?.id === selectedId ? actData.ctv.name : (selectedSummary?.name || 'CTV');
+      const ctvUsername = actData?.ctv?.id === selectedId ? actData.ctv.username : (selectedSummary?.username || '');
+      const events = actData?.ctv?.id === selectedId ? (actData.events || []).slice(0, 20) : [];
+      const selectedClientHtml = selectedSummary
+        ? renderClientMetaChip(
+          selectedSummary.lastIp,
+          selectedSummary.lastClientLabel,
+          selectedSummary.lastClientKind,
+          selectedSummary.activeSessions,
+          selectedSummary.lastClientType,
+          selectedSummary.lastClientReason,
+          true
+        )
+        : '';
+      selectedHtml = `
+        <div class="monitor-activity-detail-box" id="monitorCtvActivityDetail">
+          <div class="panel-title-row" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+            <span class="panel-title-text" style="font-size:14px;">
+              <span>🕒 20 hoạt động gần nhất hôm nay · ${esc(ctvName)}${ctvUsername ? ` (@${esc(ctvUsername)})` : ''}</span>
+              <span class="badge-tag green">${events.length}/20</span>
+            </span>
+            <div class="tool-actions" style="margin:0;">
+              ${button('↻ Làm mới', 'data-refresh-ctv-activity', selectedId, 'monitor-act-btn btn-frost')}
+              ${button('✕ Đóng', 'data-close-ctv-activity', '', 'monitor-act-btn btn-frost')}
+            </div>
+          </div>
+          ${selectedClientHtml ? `<div style="margin:-4px 0 10px;">${selectedClientHtml}</div>` : ''}
+          ${state.adminMonitorActivityLoading && actData?.ctv?.id !== selectedId
+            ? `<p class="tool-note" style="padding:14px 0;">Đang tải 20 hoạt động gần nhất của ${esc(ctvName)}…</p>`
+            : renderEventTableHtml(events, selectedId)
+          }
+        </div>
+      `;
+    }
+
+    return `<section class="glass-panel" id="monitorCtvActivityPanel">
+      <div class="panel-title-row">
+        <span class="panel-title-text">
+          <span>📡 Hoạt động theo từng CTV (tối đa 20 mục/CTV · tự xóa lúc 00:00 giờ VN)</span>
+        </span>
+      </div>
+      ${sharedBannerHtml}
+      ${cardsHtml}
+      ${selectedHtml}
+    </section>`;
   }
 
   function renderSelectedCtvDetailHtml() {
@@ -746,8 +1197,15 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     });
 
     const trxList = Array.isArray(detail.transactions) ? detail.transactions : [];
+    const topupList = Array.isArray(detail.topups) ? detail.topups : [];
     const evList = Array.isArray(detail.events) ? detail.events : [];
-    const table = (headers, rows) => `<div class="table-wrap"><table class="data-table"><thead><tr>${headers.map(title => `<th>${title}</th>`).join('')}</tr></thead><tbody>${rows || `<tr><td colspan="${headers.length}" style="text-align:center;color:var(--color-fog-veil);padding:20px;">Chưa có dữ liệu</td></tr>`}</tbody></table></div>`;
+    const ts = detail.topupSummary || {
+      totalCount: detail.pageInfo?.topups?.total ?? topupList.length,
+      mainCount: topupList.length,
+      mainTotal: sum.totalTopup || 0,
+      archivedMainTopup: 0,
+      lastTopupAt: topupList[0]?.createdAt || null,
+    };
 
     let tabBody = '';
     if (tab === 'orders') {
@@ -763,7 +1221,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
         const isLoss = profitVal < 0;
         return `
           <tr${isLoss ? ' style="background:rgba(171,51,74,0.08);"' : ''}>
-            <td style="white-space:nowrap;font-size:12px;">${date(o.createdAt)}</td>
+            <td style="white-space:nowrap;font-size:12px;">${esc(date(o.createdAt))}</td>
             <td>
               <strong style="color:var(--color-pure-white);">${esc(o.categoryName || CAT_LABELS[o.category] || o.category)}</strong>
               <div class="tool-note">#${esc(o.remoteOrderId || o.id)}</div>
@@ -776,11 +1234,15 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
               <span class="badge-tag">${esc(o.summary || '—')}</span>
               ${o.trackUrl ? `<div class="tool-note" style="max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(o.trackUrl.replace(/^https?:\/\//, ''))}</div>` : ''}
             </td>
-            <td><strong style="color:#895d0a;">${money(o.sellPrice)}</strong></td>
+            <td>
+              <strong style="color:#895d0a;">${money(o.debit ?? o.sellPrice)}</strong>
+              ${o.debit == null ? `<div class="tool-note">Giá đơn ${money(o.sellPrice)}</div>` : ''}
+              ${Number(o.refundedAmount || 0) > 0 ? `<div class="tool-note" style="color:#28754e;">Đã hoàn ${money(o.refundedAmount)}</div>` : ''}
+            </td>
             <td>
               <div style="font-size:12px;color:var(--color-moon-mist);">Gốc: ${money(o.costPrice)}</div>
               <div style="font-size:11px;color:${isLoss ? '#ab334a' : '#28754e'};font-weight:600;">Lãi: ${profitVal > 0 ? '+' : ''}${money(profitVal)}</div>
-              <div style="margin-top:4px;">${button('✏️ Sửa giá gốc', 'data-adjust-order-cost', o.id, isLoss ? 'btn-violet' : 'btn-frost')}</div>
+              <div style="margin-top:4px;">${button('✏️ Sửa giá gốc', 'data-adjust-order-cost', o.id, isLoss ? 'btn-violet monitor-act-btn' : 'btn-frost monitor-act-btn')}</div>
             </td>
             <td>${stBadge}</td>
           </tr>
@@ -795,18 +1257,40 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
             ${Object.entries(CAT_LABELS).map(([k, lbl]) => `<option value="${k}" ${catFilter === k ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
           </select>
         </div>
-        ${table(['Thời điểm', 'Danh mục / Mã', 'Khách hàng', 'Đơn đã đặt', 'Giá CTV trả', 'Gốc & Lãi', 'Trạng thái'], orderRows)}
+        ${monitorTable(['Thời điểm', 'Danh mục / Mã', 'Khách hàng', 'Đơn đã đặt', 'Giá CTV trả', 'Gốc & Lãi', 'Trạng thái'], orderRows, 'monitor-compact-table')}
       `;
-    } else if (tab === 'events') {
-      const evRows = evList.map(ev => `
+    } else if (tab === 'topups') {
+      const topupRows = topupList.map(tx => `
         <tr>
-          <td style="white-space:nowrap;font-size:12px;">${date(ev.createdAt)}</td>
-          <td><strong>${esc(ev.actorName || '—')}</strong><div class="tool-note">${ev.actorRole === 'admin' ? 'Admin' : 'CTV'}</div></td>
-          <td><strong>${esc(formatAuditAction(ev.action))}</strong></td>
-          <td style="font-size:12px;color:var(--color-moon-mist);">${esc(formatAuditDetails(ev.details))}</td>
+          <td style="white-space:nowrap;font-size:12px;">${esc(date(tx.createdAt))}</td>
+          <td style="white-space:nowrap;font-weight:700;color:#28754e;">+${money(tx.amount)}</td>
+          <td style="white-space:nowrap;font-weight:600;color:var(--color-pure-white);">${money(tx.balanceAfter)}</td>
+          <td style="font-size:12px;color:var(--color-moon-mist);">${esc(tx.note || 'Admin nạp ví CTV')}</td>
         </tr>
       `).join('');
-      tabBody = table(['Thời điểm', 'Người thao tác', 'Hành động', 'Chi tiết'], evRows);
+      tabBody = `
+        <div class="monitor-topup-summary">
+          <div class="monitor-topup-stat">
+            <span class="tool-note">Tổng nạp Ví CTV</span>
+            <strong style="color:#28754e;">+${money(ts.mainTotal)}</strong>
+            <span class="tool-note">${Number(ts.totalCount || 0)} lượt nạp gần đây</span>
+          </div>
+          <div class="monitor-topup-stat">
+            <span class="tool-note">Nạp trong tuần này</span>
+            <strong style="color:#95436c;">+${money(sum.weekTopup ?? 0)}</strong>
+            <span class="tool-note">Số dư hiện tại: ${money(sum.balance || 0)}</span>
+          </div>
+          <div class="monitor-topup-stat">
+            <span class="tool-note">Lần nạp gần nhất</span>
+            <strong style="color:var(--color-pure-white);font-size:12.5px;">${ts.lastTopupAt ? esc(date(ts.lastTopupAt)) : 'Chưa có lượt nạp'}</strong>
+            <span class="tool-note">Chỉ hiện giao dịch nạp ví</span>
+          </div>
+        </div>
+        ${Number(ts.archivedMainTopup || 0) > 0 ? `<p class="tool-note" style="margin:0 0 8px;">Bao gồm số tiền nạp đã gộp sổ cũ trước đây (>30 ngày): ${money(ts.archivedMainTopup)}.</p>` : ''}
+        ${monitorTable(['Thời điểm', 'Số tiền nạp', 'Số dư sau nạp', 'Ghi chú'], topupRows || '<tr><td colspan="4" class="tool-note" style="text-align:center;padding:18px;">Chưa có lịch sử nạp ví nào cho CTV này.</td></tr>', 'monitor-compact-table')}
+      `;
+    } else if (tab === 'events') {
+      tabBody = renderEventTableHtml(evList, ctvId);
     } else {
       const trxLabels = {
         admin_topup: '<span class="badge-tag green">Nạp ví</span>',
@@ -818,35 +1302,40 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
       };
       const trxRows = trxList.map(tx => `
         <tr>
-          <td style="white-space:nowrap;font-size:12px;">${date(tx.createdAt)}</td>
+          <td style="white-space:nowrap;font-size:12px;">${esc(date(tx.createdAt))}</td>
           <td>${trxLabels[tx.type] || `<span class="badge-tag">${esc(tx.type)}</span>`}</td>
           <td style="font-weight:700;color:${Number(tx.amount) >= 0 ? '#28754e' : '#a8304c'};">${Number(tx.amount) >= 0 ? '+' : ''}${money(tx.amount)}</td>
           <td style="font-weight:600;color:var(--color-pure-white);">${money(tx.balanceAfter)}</td>
           <td style="font-size:12px;color:var(--color-moon-mist);">${esc(tx.note || '—')}</td>
         </tr>
       `).join('');
-      tabBody = table(['Thời điểm', 'Loại GD', 'Số tiền', 'Số dư sau GD', 'Ghi chú'], trxRows);
+      tabBody = monitorTable(['Thời điểm', 'Loại GD', 'Số tiền', 'Số dư sau GD', 'Ghi chú'], trxRows, 'monitor-compact-table');
     }
 
+    const extraNotes = [];
+    if (Number(sum.held || 0) > 0) extraNotes.push(`Đang giữ đơn: ${money(sum.held)}`);
+    if (Number(sum.deducted || 0) > 0) extraNotes.push(`Admin đã trừ ví: ${money(sum.deducted)}`);
+    const unaccounted = Number(sum.unaccountedBalance || 0);
+
     return `
-      <section class="glass-panel" id="monitorCtvDetailPanel" style="border:1px solid rgba(167,139,250,0.45);">
+      <section class="glass-panel" id="monitorCtvDetailPanel" style="border:1px solid rgba(182,56,107,0.35);">
         <div class="panel-title-row" style="flex-wrap:wrap;gap:10px;">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-            <span class="panel-title-text">👤 Chi tiết CTV: ${esc(ctv.name || '—')}</span>
+            <span class="panel-title-text">👤 Đối soát CTV: ${esc(ctv.name || '—')}</span>
             <span class="badge-tag violet">@${esc(ctv.username || '')}</span>
             ${ctv.isLocked ? '<span class="badge-tag red">Đã khóa</span>' : online ? '<span class="badge-tag green">Đang hoạt động</span>' : '<span class="badge-tag">Ngoại tuyến</span>'}
           </div>
           <div class="action-row">
-            ${button('↻ Tải lại CTV', 'data-refresh-ctv-detail', ctvId)}
-            ${button('✕ Đóng chi tiết', 'data-close-ctv-detail', '')}
+            ${button('↻ Tải lại CTV', 'data-refresh-ctv-detail', ctvId, 'btn-frost monitor-act-btn')}
+            ${button('✕ Đóng chi tiết', 'data-close-ctv-detail', '', 'btn-frost monitor-act-btn')}
           </div>
         </div>
 
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:12px 0 16px;">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:12px 0 12px;">
           <div class="stat-subcard">
             <div style="font-size:11px;color:var(--color-fog-veil);">Số dư ví hiện tại</div>
             <div style="font-size:19px;font-weight:700;color:#28754e;margin-top:4px;">${money(sum.balance || 0)}</div>
-            <div class="tool-note">HĐ gần nhất: ${date(ctv.lastSeenAt)}</div>
+            <div class="tool-note">Tổng nạp: ${money(sum.totalTopup || 0)} · Đã dùng: ${money(sum.totalSpent ?? sum.totalSell ?? 0)}</div>
           </div>
           <div class="stat-subcard">
             <div style="font-size:11px;color:var(--color-fog-veil);">Đơn tuần này${sum.weekStart ? ` (${esc(sum.weekStart.slice(5))})` : ''}</div>
@@ -864,11 +1353,14 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
             <div class="tool-note">Tích lũy: ${(sum.totalProfit || 0) > 0 ? '+' : ''}${money(sum.totalProfit || 0)} · Gốc tuần: ${money(sum.weekCost ?? sum.totalCost ?? 0)}</div>
           </div>
         </div>
+        ${extraNotes.length ? `<p class="tool-note" style="margin:0 0 8px;">${esc(extraNotes.join(' · '))}</p>` : ''}
+        ${unaccounted !== 0 ? `<p class="monitor-ledger-warning">⚠️ Chênh lệch đối soát giữa số dư ví và sổ giao dịch: <strong>${unaccounted > 0 ? '+' : ''}${money(unaccounted)}</strong>. Tổng đã nạp và đã dùng chỉ tính các giao dịch có ghi nhận.</p>` : ''}
 
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
-          <button type="button" class="btn-frost ${tab === 'orders' ? 'is-active' : ''}" data-ctv-detail-tab="orders">📦 Đơn đã đặt (${detail.pageInfo?.orders?.total ?? allOrders.length})</button>
-          <button type="button" class="btn-frost ${tab === 'events' ? 'is-active' : ''}" data-ctv-detail-tab="events">🕒 Nhật ký hoạt động (${detail.pageInfo?.events?.total ?? evList.length})</button>
-          <button type="button" class="btn-frost ${tab === 'transactions' ? 'is-active' : ''}" data-ctv-detail-tab="transactions">💳 Biến động ví (${detail.pageInfo?.transactions?.total ?? trxList.length})</button>
+        <div class="monitor-tabs" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+          <button type="button" class="${tab === 'orders' ? 'btn-violet' : 'btn-frost'} monitor-act-btn" data-ctv-detail-tab="orders">📦 Đơn đã đặt (${detail.pageInfo?.orders?.total ?? allOrders.length})</button>
+          <button type="button" class="${tab === 'topups' ? 'btn-violet' : 'btn-frost'} monitor-act-btn" data-ctv-detail-tab="topups">💵 Lịch sử nạp ví (${ts.totalCount})</button>
+          <button type="button" class="${tab === 'transactions' ? 'btn-violet' : 'btn-frost'} monitor-act-btn" data-ctv-detail-tab="transactions">💳 Biến động ví (${detail.pageInfo?.transactions?.total ?? trxList.length})</button>
+          <button type="button" class="${tab === 'events' ? 'btn-violet' : 'btn-frost'} monitor-act-btn" data-ctv-detail-tab="events">🕒 Nhật ký hoạt động (${detail.pageInfo?.events?.total ?? evList.length})</button>
         </div>
 
         ${tabBody}
@@ -883,25 +1375,36 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     const statuses = { processing: 'Đang gửi nguồn', uncertain: 'Chưa xác định kết quả', completed: 'Có chênh lệch chi phí' };
     const ctvList = Array.isArray(data.ctvs) ? data.ctvs : [];
     const selectedId = state.adminMonitorCtvId || '';
+    const curTab = state.adminMonitorCtvTab || 'orders';
 
     const presence = ctvList.map(user => {
       const online = user.lastSeenAt && Date.now() - Date.parse(user.lastSeenAt) < 120000;
       const isSel = Boolean(selectedId && user.id === selectedId);
+      const isOrdersActive = isSel && curTab !== 'topups';
+      const isTopupsActive = isSel && curTab === 'topups';
       const uid = user.id || '';
       const wkCount = Number(user.weekOrderCount ?? user.orderCount ?? 0);
       const wkSell = Number(user.weekSell ?? user.totalSell ?? 0);
       const wkProfit = Number(user.weekProfit ?? user.totalProfit ?? 0);
-      return `<tr ${uid ? `data-select-ctv-row="${esc(uid)}" style="cursor:pointer;${isSel ? 'background:rgba(139,92,246,0.16);' : ''}"` : ''}>
-        <td><strong style="color:var(--color-pure-white);">${esc(user.name)}</strong><div class="tool-note">${esc(user.username)}</div></td>
-        <td><strong style="color:#28754e;">${money(user.balance)}</strong></td>
+      const hasLedgerDiff = Number(user.unaccountedBalance || 0) !== 0;
+      return `<tr class="${isSel ? 'is-selected-ctv-row' : ''}" ${uid ? `data-select-ctv-row="${esc(uid)}" style="cursor:pointer;"` : ''}>
+        <td><strong style="color:var(--color-pure-white);">${esc(user.name)}</strong><div class="tool-note">@${esc(user.username)}</div></td>
+        <td class="monitor-num-cell">
+          <strong style="color:#28754e;">${money(user.balance)}</strong>
+          ${user.totalTopup !== undefined ? `<div class="tool-note">Nạp: ${money(user.totalTopup)} · Dùng: ${money(user.totalSpent || 0)}</div>` : ''}
+          ${hasLedgerDiff ? `<div class="tool-note" style="color:#ab334a;font-weight:600;">Lệch sổ: ${money(user.unaccountedBalance)}</div>` : ''}
+        </td>
         <td>
           <strong>${wkCount} đơn tuần này</strong>
           <div class="tool-note">Mua tuần: ${money(wkSell)} · Lãi tuần: ${wkProfit > 0 ? '+' : ''}${money(wkProfit)}</div>
           ${user.orderCount !== undefined && user.weekOrderCount !== undefined ? `<div class="tool-note">Tích lũy: ${Number(user.orderCount || 0)} đơn (${money(user.totalSell || 0)})</div>` : ''}
         </td>
         <td>${user.isLocked ? '<span class="badge-tag red">Đã khóa</span>' : Number(user.pendingReviewCount || 0) > 0 ? `<span class="badge-tag amber">Chờ đối soát (${Number(user.pendingReviewCount)})</span>` : online ? '<span class="badge-tag green">Hoạt động gần đây</span>' : 'Không có hoạt động gần đây'}</td>
-        <td>${date(user.lastSeenAt)}</td>
-        <td>${uid ? button(isSel ? '✓ Đang xem' : '👁️ Xem nhật ký & đơn', 'data-select-ctv', uid, isSel ? 'btn-violet' : 'btn-frost') : '—'}</td>
+        <td style="white-space:nowrap;font-size:12px;">${esc(date(user.lastSeenAt))}</td>
+        <td class="monitor-actions-cell">${uid ? `<div class="monitor-row-actions">
+          ${button(isOrdersActive ? '✓ Đang xem' : '👁️ Xem đơn', 'data-select-ctv', uid, `monitor-act-btn ${isOrdersActive ? 'btn-violet' : 'btn-frost'}`)}
+          ${button(isTopupsActive ? '✓ Đang xem' : '💵 Lịch sử nạp', 'data-select-ctv-topups', uid, `monitor-act-btn ${isTopupsActive ? 'btn-violet' : 'btn-frost'}`)}
+        </div>` : '—'}</td>
       </tr>`;
     }).join('');
 
@@ -919,24 +1422,45 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
         ? `<div class="tool-note" style="color:${diff > 0 ? '#ab334a' : '#28754e'};font-weight:600;">Thực tế nguồn: ${money(intent.actualCost)} (${diff > 0 ? '+' : ''}${money(diff)})</div>`
         : '';
       const orderTag = intent.remoteOrderId ? ` · Đơn nguồn #${esc(intent.remoteOrderId)}` : '';
-      return `<tr><td>${esc(intent.userName)}<div class="tool-note">${date(intent.createdAt)}</div></td><td>${esc(intent.summary || intent.category)}<div class="tool-note">${esc(intent.id)}${orderTag}</div></td><td>${money(intent.sellPrice ?? intent.heldAmount)}<div class="tool-note">Chi phí dự kiến: ${money(intent.expectedCost)}</div>${diffText}</td><td>${esc(statuses[intent.status] || intent.status)}</td><td>${intent.status === 'uncertain' ? button('Đối soát nguồn', 'data-reconcile-intent', intent.id) : intent.requiresReview ? button('Xác nhận & mở đặt đơn', 'data-ack-intent', intent.id, 'btn-violet') : 'Đợi phản hồi nguồn'}</td></tr>`;
+      return `<tr><td>${esc(intent.userName)}<div class="tool-note">${esc(date(intent.createdAt))}</div></td><td>${esc(intent.summary || intent.category)}<div class="tool-note">${esc(intent.id)}${orderTag}</div></td><td>${money(intent.sellPrice ?? intent.heldAmount)}<div class="tool-note">Chi phí dự kiến: ${money(intent.expectedCost)}</div>${diffText}</td><td>${esc(statuses[intent.status] || intent.status)}</td><td>${intent.status === 'uncertain' ? button('Đối soát nguồn', 'data-reconcile-intent', intent.id) : intent.requiresReview ? button('Xác nhận & mở đặt đơn', 'data-ack-intent', intent.id, 'btn-violet') : 'Đợi phản hồi nguồn'}</td></tr>`;
     }).join('');
     const cancellations = (data.cancellations || []).map(order => `<tr><td>${esc(order.placedBy?.name)}<div class="tool-note">${esc(order.categoryName)} #${esc(order.remoteOrderId)}</div></td><td>${esc(order.summary)}</td><td>${money(order.sellPrice)}<div class="tool-note">Đã hoàn CTV: ${money(order.refundedAmount || 0)}</div></td><td>${order.status === 'cancelled' ? 'Đã hủy tại nguồn, chờ hoàn tiền & dọn đơn' : 'CTV yêu cầu hủy; cần kiểm tra trạng thái nguồn'}</td><td style="display:flex;gap:6px;flex-wrap:wrap;">${order.status === 'cancelled' ? `${button('💰 Hoàn đủ & xóa đơn', 'data-quick-refund-clean', order.id, 'btn-violet')}${button('Hoàn một phần', 'data-refund-order', order.id)}` : button('Hủy & hoàn tiền', 'data-cancel-source', order.id, 'btn-violet')}${order.weatherDeletePending ? button('Xác nhận nguồn đã xóa', 'data-verify-deleted', order.id) : ''}</td></tr>`).join('');
-    const events = (data.events || []).map(event => `<tr><td style="white-space:nowrap;font-size:12px;">${date(event.createdAt)}</td><td>${esc(event.actorName)}<div class="tool-note">${esc(event.actorRole)}</div></td><td>${esc(formatAuditAction(event.action))}</td><td style="font-size:12px;color:var(--color-moon-mist);">${esc(formatAuditDetails(event.details))}</td></tr>`).join('');
-    const table = (headers, rows) => `<div class="table-wrap"><table class="data-table"><thead><tr>${headers.map(title => `<th>${title}</th>`).join('')}</tr></thead><tbody>${rows || `<tr><td colspan="${headers.length}">Chưa có dữ liệu</td></tr>`}</tbody></table></div>`;
 
     const payment = data.payment;
     const wk = data.weekSummary;
+    const wt = data.walletTotals;
     const wkRangeText = payment?.weekStart ? `${payment.weekStart}${payment.weekEnd ? ` → ${payment.weekEnd}` : ''}` : '';
-    const payable = panel('Admin phải thanh toán', `<strong style="font-size:24px">${payment?.amount != null ? money(payment.amount) : 'Chưa có số liệu nguồn'}</strong>
-      <div class="tool-note">Hạn mức nguồn đã dùng trong tuần ${esc(wkRangeText)} · ${payment?.sourceSpent != null ? money(payment.sourceSpent) : 'Chưa xác định'}</div>
-      <div class="tool-note">Tổng số dư ví CTV · ${payment ? money(payment.totalBalance) : '—'}</div>
-      ${wk ? `<div class="tool-note">Doanh số CTV tuần này · ${Number(wk.orderCount || 0)} đơn · Mua ${money(wk.ctvSell || 0)} · Lãi Admin ${wk.ctvProfit > 0 ? '+' : ''}${money(wk.ctvProfit || 0)}</div>` : ''}`);
-    return payable + panel('Giám sát & quản lý từng CTV', `<div class="tool-actions" style="flex-wrap:wrap;"><span class="badge-tag ${data.storageHealthy ? 'green' : 'red'}">${data.storageHealthy ? 'Lưu trữ đang hoạt động' : 'Lỗi ghi dữ liệu: tạm dừng giao dịch'}</span>${ctvSelectHtml}${button('Làm mới', 'data-refresh-monitor', '')}</div><p class="tool-note">Chọn CTV để xem nhật ký hoạt động, đơn đã đặt và biến động ví. Dữ liệu tự cập nhật mỗi phút.</p>${table(['CTV', 'Số dư', 'Đơn đã đặt', 'Trạng thái', 'Hoạt động gần nhất', 'Quản lý'], presence)}${moreButton(data, 'ctvs')}`)
+    const walletOverviewHtml = `<div class="monitor-wallet-grid">
+      <div class="stat-subcard monitor-wallet-card">
+        <span class="tool-note monitor-wallet-label">Tổng đã nạp Ví CTV</span>
+        <strong class="wallet-value" style="color:#28754e;">${wt ? money(wt.totalTopup) : '—'}</strong>
+        <span class="tool-note monitor-wallet-sub">Toàn bộ lượt nạp ghi nhận trên ebongiu</span>
+      </div>
+      <div class="stat-subcard monitor-wallet-card">
+        <span class="tool-note monitor-wallet-label">Tổng đã sử dụng (sau hoàn)</span>
+        <strong class="wallet-value" style="color:#895d0a;">${wt ? money(wt.totalSpent) : '—'}</strong>
+        <span class="tool-note monitor-wallet-sub">${wk ? `Tuần này: ${Number(wk.orderCount || 0)} đơn · Mua ${money(wk.ctvSell || 0)} · Lãi ${wk.ctvProfit > 0 ? '+' : ''}${money(wk.ctvProfit || 0)}` : 'Tính theo sổ giao dịch ví CTV'}</span>
+      </div>
+      <div class="stat-subcard monitor-wallet-card">
+        <span class="tool-note monitor-wallet-label">Tổng số dư Ví CTV còn lại</span>
+        <strong class="wallet-value" style="color:#95436c;">${payment ? money(payment.totalBalance) : (wt ? money(wt.balance) : '—')}</strong>
+        <span class="tool-note monitor-wallet-sub">Số dư nội bộ ebongiu hiện có</span>
+      </div>
+      <div class="stat-subcard monitor-wallet-card is-highlight">
+        <span class="tool-note monitor-wallet-label">Admin phải thanh toán</span>
+        <strong class="wallet-value" style="color:var(--color-void-violet);">${payment?.amount != null ? money(payment.amount) : 'Chưa có số liệu nguồn'}</strong>
+        <span class="tool-note monitor-wallet-sub">Hạn mức nguồn tuần ${esc(wkRangeText)}: ${payment?.sourceSpent != null ? money(payment.sourceSpent) : 'Chưa xác định'} + số dư Ví CTV</span>
+      </div>
+    </div>`;
+
+    return panel('Tổng ví & Đối soát thanh toán', walletOverviewHtml, 'id="monitorWalletTotals"')
+      + panel('Giám sát & đối soát từng CTV', `<div class="tool-actions" style="flex-wrap:wrap;"><span class="badge-tag ${data.storageHealthy ? 'green' : 'red'}">${data.storageHealthy ? 'Lưu trữ đang hoạt động' : 'Lỗi ghi dữ liệu: tạm dừng giao dịch'}</span>${ctvSelectHtml}${button('↻ Làm mới', 'data-refresh-monitor', '', 'monitor-act-btn btn-frost')}</div><p class="tool-note">Chọn CTV để xem đơn đã đặt, lịch sử nạp ví, biến động ví và nhật ký hoạt động. Dữ liệu tự cập nhật mỗi phút.</p>${monitorTable(['CTV', 'Ví CTV (Số dư / Đối soát)', 'Đơn đã đặt', 'Trạng thái', 'Hoạt động gần nhất', 'Quản lý'], presence, 'monitor-ctv-table')}${moreButton(data, 'ctvs')}`, 'id="monitorCtvListPanel"')
       + renderSelectedCtvDetailHtml()
-      + panel('Yêu cầu cần kiểm tra', table(['CTV', 'Đơn / yêu cầu', 'Tiền giữ', 'Kết quả', 'Xử lý'], intents) + moreButton(data, 'intents'))
-      + panel('Yêu cầu hủy / hoàn tiền', `<p class="tool-note">Chỉ hoàn ví sau khi kiểm tra nguồn. Hủy đơn không tự động hoàn toàn bộ tiền.</p>${table(['CTV / nguồn', 'Đơn', 'Giá bán', 'Trạng thái', 'Thao tác'], cancellations)}${moreButton(data, 'cancellations')}`)
-      + panel('Nhật ký hoạt động toàn hệ thống', table(['Thời điểm', 'Tài khoản', 'Hoạt động', 'Chi tiết / đối soát'], events) + moreButton(data, 'events'));
+      + renderSuspiciousPanelHtml(data)
+      + renderCtvActivityPanelHtml(data)
+      + panel('Yêu cầu cần kiểm tra', monitorTable(['CTV', 'Đơn / yêu cầu', 'Tiền giữ', 'Kết quả', 'Xử lý'], intents, 'monitor-compact-table') + moreButton(data, 'intents'))
+      + panel('Yêu cầu hủy / hoàn tiền', `<p class="tool-note">Chỉ hoàn ví sau khi kiểm tra nguồn. Hủy đơn không tự động hoàn toàn bộ tiền.</p>${monitorTable(['CTV / nguồn', 'Đơn', 'Giá bán', 'Trạng thái', 'Thao tác'], cancellations, 'monitor-compact-table')}${moreButton(data, 'cancellations')}`)
+      + panel('Nhật ký hoạt động toàn hệ thống', renderEventTableHtml(data.events || []) + moreButton(data, 'events'));
   }
 
   function openReviewModal(title, content, handler) {
@@ -973,32 +1497,114 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     bindMore(document.getElementById('mainViewContainer'), state.adminMonitor, expanded);
     document.querySelectorAll('[data-refresh-monitor]').forEach(control => control.addEventListener('click', () => loadAdminMonitor(false)));
 
-    const selectCtv = async (ctvId) => {
+    const selectCtv = async (ctvId, initialTab = null) => {
       if (!ctvId) {
         state.adminMonitorCtvId = null;
         state.adminMonitorCtvDetail = null;
         renderCurrentView();
         return;
       }
-      state.adminMonitorCtvTab = state.adminMonitorCtvTab || 'orders';
-      state.adminMonitorCtvOrderSearch = '';
-      state.adminMonitorCtvCatFilter = 'all';
-      await loadAdminMonitorCtvDetail(ctvId, false);
+      const sameCtv = state.adminMonitorCtvId === ctvId && state.adminMonitorCtvDetail?.ctv?.id === ctvId;
+      state.adminMonitorCtvTab = initialTab || state.adminMonitorCtvTab || 'orders';
+      if (!sameCtv) {
+        state.adminMonitorCtvOrderSearch = '';
+        state.adminMonitorCtvCatFilter = 'all';
+      }
+      await loadAdminMonitorCtvDetail(ctvId, sameCtv);
       document.getElementById('monitorCtvDetailPanel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
 
     document.getElementById('monitorCtvQuickSelect')?.addEventListener('change', (e) => {
-      selectCtv(e.target.value);
+      selectCtv(e.target.value, 'orders');
     });
     document.querySelectorAll('[data-select-ctv]').forEach(btn => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        selectCtv(btn.dataset.selectCtv);
+        selectCtv(btn.dataset.selectCtv, 'orders');
+      });
+    });
+    document.querySelectorAll('[data-select-ctv-topups]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        selectCtv(btn.dataset.selectCtvTopups, 'topups');
       });
     });
     document.querySelectorAll('[data-select-ctv-row]').forEach(row => {
       row.addEventListener('click', () => {
-        selectCtv(row.dataset.selectCtvRow);
+        selectCtv(row.dataset.selectCtvRow, 'orders');
+      });
+    });
+    document.querySelectorAll('[data-open-ctv-activity]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const ctvId = btn.dataset.openCtvActivity;
+        if (!ctvId) return;
+        const alreadyOpen = state.adminMonitorActivityCtvId === ctvId && state.adminMonitorActivityData?.ctv?.id === ctvId && btn.classList.contains('monitor-activity-ctv-card');
+        if (alreadyOpen) {
+          state.adminMonitorActivityCtvId = null;
+          state.adminMonitorActivityData = null;
+          renderCurrentView();
+          return;
+        }
+        await loadCtvActivityPanel(ctvId, false);
+        document.getElementById('monitorCtvActivityDetail')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    });
+    document.querySelectorAll('[data-refresh-ctv-activity]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const ctvId = btn.dataset.refreshCtvActivity || state.adminMonitorActivityCtvId;
+        if (ctvId) loadCtvActivityPanel(ctvId, true);
+      });
+    });
+    document.querySelectorAll('[data-close-ctv-activity]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.adminMonitorActivityCtvId = null;
+        state.adminMonitorActivityData = null;
+        renderCurrentView();
+      });
+    });
+    document.querySelectorAll('[data-clear-suspicious]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/api/admin/monitor/suspicious/clear', 'POST');
+          showToast(res.message || 'Đã xóa danh sách hoạt động đáng ngờ.');
+          await loadAdminMonitor(false);
+        } catch (err) {
+          showToast(err.message);
+          btn.disabled = false;
+        }
+      });
+    });
+    document.querySelectorAll('[data-block-ip]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const ip = btn.dataset.blockIp;
+        if (!ip || btn.disabled) return;
+        const reason = btn.dataset.blockReason || 'Admin chặn thủ công từ bảng giám sát';
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/api/admin/monitor/ip-block', 'POST', { ip, reason });
+          showToast(res.message || `Đã chặn IP ${ip}.`);
+          await loadAdminMonitor(false);
+        } catch (err) {
+          showToast(err.message);
+          btn.disabled = false;
+        }
+      });
+    });
+    document.querySelectorAll('[data-unblock-ip]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const ip = btn.dataset.unblockIp;
+        if (!ip || btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/api/admin/monitor/ip-unblock', 'POST', { ip });
+          showToast(res.message || `Đã bỏ chặn IP ${ip}.`);
+          await loadAdminMonitor(false);
+        } catch (err) {
+          showToast(err.message);
+          btn.disabled = false;
+        }
       });
     });
     document.querySelectorAll('[data-refresh-ctv-detail]').forEach(btn => {

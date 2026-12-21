@@ -17,11 +17,33 @@ function serializeRecord(collectionName, record) {
   }
   if (collectionName === 'localOrders' && record.status === 'completed' && !record.requiresReview && !record.refundPending && !record.cancelRequested) {
     const entry = serializedRecordCache.get(record);
-    if (entry && entry.status === record.status && entry.completedCnt === record.completedCnt && entry.note === record.note) {
+    if (
+      entry &&
+      entry.status === record.status &&
+      entry.completedCnt === record.completedCnt &&
+      entry.note === record.note &&
+      entry.costPrice === record.costPrice &&
+      entry.sellPrice === record.sellPrice &&
+      entry.markupAmount === record.markupAmount &&
+      entry.refundedAmount === record.refundedAmount &&
+      entry.sourceRefunded === record.sourceRefunded &&
+      entry.costAdjustedManually === record.costAdjustedManually
+    ) {
       return entry.json;
     }
     const json = JSON.stringify(record);
-    serializedRecordCache.set(record, { status: record.status, completedCnt: record.completedCnt, note: record.note, json });
+    serializedRecordCache.set(record, {
+      status: record.status,
+      completedCnt: record.completedCnt,
+      note: record.note,
+      costPrice: record.costPrice,
+      sellPrice: record.sellPrice,
+      markupAmount: record.markupAmount,
+      refundedAmount: record.refundedAmount,
+      sourceRefunded: record.sourceRefunded,
+      costAdjustedManually: record.costAdjustedManually,
+      json,
+    });
     return json;
   }
   if (collectionName === 'orderIntents' && (record.status === 'completed' || record.status === 'rejected') && !record.requiresReview && !record.response) {
@@ -199,93 +221,105 @@ export async function openPostgres(connectionString, seed, { importOnly = false 
     previous = current;
   }
 
-  const client = await withTransientRetry(() => pool.connect());
-  try {
-    await client.query('BEGIN');
-    await client.query('SELECT pg_advisory_xact_lock(165005931, 1)');
-    // Rename in place while holding the same startup lock as older releases.
-    // Legacy views keep a rolling deployment or rollback on the same records.
-    const {rows: existingTables} = await client.query(`
-      SELECT relname FROM pg_class WHERE relnamespace = current_schema()::regnamespace
-        AND relkind = 'r' AND relname IN ('ebongiu_writer', 'ebongiu_records', 'bonglee_writer', 'bonglee_records', 'znplay_writer', 'znplay_records')`);
-    const tableSet = new Set(existingTables.map(r => r.relname));
-    const hasCurrent = tableSet.has('ebongiu_writer') || tableSet.has('ebongiu_records');
-    if (hasCurrent && (!tableSet.has('ebongiu_writer') || !tableSet.has('ebongiu_records'))) {
-      throw new Error('Thiếu bảng dữ liệu PostgreSQL hiện hành. Dừng khởi động.');
-    }
-    if (!hasCurrent) {
-      const hasBonglee = tableSet.has('bonglee_writer') || tableSet.has('bonglee_records');
-      const hasZnplay = tableSet.has('znplay_writer') || tableSet.has('znplay_records');
-      if (hasBonglee) {
-        if (!tableSet.has('bonglee_writer') || !tableSet.has('bonglee_records')) {
-          throw new Error('Thiếu bảng dữ liệu PostgreSQL cũ. Dừng chuyển đổi.');
-        }
-        await client.query(`
-          ALTER TABLE bonglee_writer RENAME TO ebongiu_writer;
-          ALTER TABLE ebongiu_writer RENAME CONSTRAINT bonglee_writer_pkey TO ebongiu_writer_pkey;
-          ALTER TABLE bonglee_records RENAME TO ebongiu_records;
-          ALTER TABLE ebongiu_records RENAME CONSTRAINT bonglee_records_pkey TO ebongiu_records_pkey;
-          CREATE OR REPLACE VIEW bonglee_writer AS SELECT id, owner FROM ebongiu_writer;
-          CREATE OR REPLACE VIEW bonglee_records AS SELECT key, value FROM ebongiu_records;
-          CREATE OR REPLACE VIEW znplay_writer AS SELECT id, owner FROM ebongiu_writer;
-          CREATE OR REPLACE VIEW znplay_records AS SELECT key, value FROM ebongiu_records`);
-      } else if (hasZnplay) {
-        if (!tableSet.has('znplay_writer') || !tableSet.has('znplay_records')) {
-          throw new Error('Thiếu bảng dữ liệu PostgreSQL cũ. Dừng chuyển đổi.');
-        }
-        await client.query(`
-          ALTER TABLE znplay_writer RENAME TO ebongiu_writer;
-          ALTER TABLE ebongiu_writer RENAME CONSTRAINT znplay_writer_pkey TO ebongiu_writer_pkey;
-          ALTER TABLE znplay_records RENAME TO ebongiu_records;
-          ALTER TABLE ebongiu_records RENAME CONSTRAINT znplay_records_pkey TO ebongiu_records_pkey;
-          CREATE OR REPLACE VIEW znplay_writer AS SELECT id, owner FROM ebongiu_writer;
-          CREATE OR REPLACE VIEW znplay_records AS SELECT key, value FROM ebongiu_records`);
+  const state = await withTransientRetry(async () => {
+    const client = await pool.connect();
+    let failed = false;
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(165005931, 1)');
+      // Rename in place while holding the same startup lock as older releases.
+      // Legacy views keep a rolling deployment or rollback on the same records.
+      const {rows: existingTables} = await client.query(`
+        SELECT relname FROM pg_class WHERE relnamespace = current_schema()::regnamespace
+          AND relkind = 'r' AND relname IN ('ebongiu_writer', 'ebongiu_records', 'bonglee_writer', 'bonglee_records', 'znplay_writer', 'znplay_records')`);
+      const tableSet = new Set(existingTables.map(r => r.relname));
+      const hasCurrent = tableSet.has('ebongiu_writer') || tableSet.has('ebongiu_records');
+      if (hasCurrent && (!tableSet.has('ebongiu_writer') || !tableSet.has('ebongiu_records'))) {
+        throw new Error('Thiếu bảng dữ liệu PostgreSQL hiện hành. Dừng khởi động.');
       }
+      if (!hasCurrent) {
+        const hasBonglee = tableSet.has('bonglee_writer') || tableSet.has('bonglee_records');
+        const hasZnplay = tableSet.has('znplay_writer') || tableSet.has('znplay_records');
+        if (hasBonglee) {
+          if (!tableSet.has('bonglee_writer') || !tableSet.has('bonglee_records')) {
+            throw new Error('Thiếu bảng dữ liệu PostgreSQL cũ. Dừng chuyển đổi.');
+          }
+          await client.query(`
+            ALTER TABLE bonglee_writer RENAME TO ebongiu_writer;
+            ALTER TABLE ebongiu_writer RENAME CONSTRAINT bonglee_writer_pkey TO ebongiu_writer_pkey;
+            ALTER TABLE bonglee_records RENAME TO ebongiu_records;
+            ALTER TABLE ebongiu_records RENAME CONSTRAINT bonglee_records_pkey TO ebongiu_records_pkey;
+            CREATE OR REPLACE VIEW bonglee_writer AS SELECT id, owner FROM ebongiu_writer;
+            CREATE OR REPLACE VIEW bonglee_records AS SELECT key, value FROM ebongiu_records;
+            CREATE OR REPLACE VIEW znplay_writer AS SELECT id, owner FROM ebongiu_writer;
+            CREATE OR REPLACE VIEW znplay_records AS SELECT key, value FROM ebongiu_records`);
+        } else if (hasZnplay) {
+          if (!tableSet.has('znplay_writer') || !tableSet.has('znplay_records')) {
+            throw new Error('Thiếu bảng dữ liệu PostgreSQL cũ. Dừng chuyển đổi.');
+          }
+          await client.query(`
+            ALTER TABLE znplay_writer RENAME TO ebongiu_writer;
+            ALTER TABLE ebongiu_writer RENAME CONSTRAINT znplay_writer_pkey TO ebongiu_writer_pkey;
+            ALTER TABLE znplay_records RENAME TO ebongiu_records;
+            ALTER TABLE ebongiu_records RENAME CONSTRAINT znplay_records_pkey TO ebongiu_records_pkey;
+            CREATE OR REPLACE VIEW znplay_writer AS SELECT id, owner FROM ebongiu_writer;
+            CREATE OR REPLACE VIEW znplay_records AS SELECT key, value FROM ebongiu_records`);
+        }
+      }
+      await client.query(`CREATE TABLE IF NOT EXISTS ebongiu_writer (
+        id smallint PRIMARY KEY CHECK (id = 1), owner uuid NOT NULL
+      ); CREATE TABLE IF NOT EXISTS ebongiu_records (key text PRIMARY KEY, value jsonb NOT NULL)`);
+      const existing = await client.query('SELECT id FROM ebongiu_writer WHERE id = 1 FOR UPDATE');
+      if (importOnly && existing.rowCount) throw new Error('PostgreSQL đã có dữ liệu ebongiu. Dừng nhập để giữ nguyên dữ liệu.');
+      const records = await client.query('SELECT key, value FROM ebongiu_records');
+      if (Boolean(existing.rowCount) !== Boolean(records.rowCount)) throw new Error('Dữ liệu PostgreSQL không đầy đủ.');
+      const loadedState = existing.rowCount ? decode(records.rows) : seed();
+      previous = encode(loadedState);
+      if (!existing.rowCount) {
+        const seedJson = `{${[...previous].map(([k, v]) => `${JSON.stringify(k)}:${v}`).join(',')}}`;
+        await client.query('INSERT INTO ebongiu_records SELECT key, value FROM jsonb_each($1::jsonb)', [seedJson]);
+      }
+      await client.query('INSERT INTO ebongiu_writer VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET owner = excluded.owner', [owner]);
+      await client.query('COMMIT');
+      initialized = true;
+      return loadedState;
+    } catch (error) {
+      failed = true;
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release(failed);
     }
-    await client.query(`CREATE TABLE IF NOT EXISTS ebongiu_writer (
-      id smallint PRIMARY KEY CHECK (id = 1), owner uuid NOT NULL
-    ); CREATE TABLE IF NOT EXISTS ebongiu_records (key text PRIMARY KEY, value jsonb NOT NULL)`);
-    const existing = await client.query('SELECT id FROM ebongiu_writer WHERE id = 1 FOR UPDATE');
-    if (importOnly && existing.rowCount) throw new Error('PostgreSQL đã có dữ liệu ebongiu. Dừng nhập để giữ nguyên dữ liệu.');
-    const records = await client.query('SELECT key, value FROM ebongiu_records');
-    if (Boolean(existing.rowCount) !== Boolean(records.rowCount)) throw new Error('Dữ liệu PostgreSQL không đầy đủ.');
-    const state = existing.rowCount ? decode(records.rows) : seed();
-    previous = encode(state);
-    if (!existing.rowCount) {
-      const seedJson = `{${[...previous].map(([k, v]) => `${JSON.stringify(k)}:${v}`).join(',')}}`;
-      await client.query('INSERT INTO ebongiu_records SELECT key, value FROM jsonb_each($1::jsonb)', [seedJson]);
-    }
-    await client.query('INSERT INTO ebongiu_writer VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET owner = excluded.owner', [owner]);
-    await client.query('COMMIT');
-    initialized = true;
-    return {
-      state,
-      save(data) {
-        const snapshot = encode(data);
-        activeWrites += 1;
-        const run = pending
-          .catch(() => {})
-          .then(() => commit(snapshot))
-          .finally(() => { activeWrites -= 1; });
-        pending = run.catch(() => {});
-        return run;
-      },
-      async ready() {
-        await pending;
-        const result = await withTransientRetry(() =>
-          pool.query('SELECT 1 FROM ebongiu_writer WHERE id = 1 AND owner = $1', [owner])
-        );
-        return result.rowCount === 1;
-      },
-      hasPending: () => activeWrites > 0,
-      flush: () => pending,
-      close: () => pool.end(),
-    };
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => {});
+  }, 4).catch(async error => {
+    await pool.end().catch(() => {});
     throw error;
-  } finally {
-    client.release();
-    if (!initialized || importOnly) await pool.end();
+  });
+
+  if (importOnly) {
+    await pool.end();
   }
+  return {
+    state,
+    save(data) {
+      const snapshot = encode(data);
+      activeWrites += 1;
+      const run = pending
+        .catch(() => {})
+        .then(() => commit(snapshot))
+        .finally(() => { activeWrites -= 1; });
+      pending = run.catch(() => {});
+      return run;
+    },
+    async ready() {
+      await pending;
+      const result = await withTransientRetry(() =>
+        pool.query('SELECT 1 FROM ebongiu_writer WHERE id = 1 AND owner = $1', [owner])
+      );
+      return result.rowCount === 1;
+    },
+    isTransientError: isTransientPgError,
+    hasPending: () => activeWrites > 0,
+    flush: () => pending,
+    close: () => pool.end(),
+  };
 }
