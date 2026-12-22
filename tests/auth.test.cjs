@@ -3530,3 +3530,163 @@ test('manual "Tải dữ liệu mới" syncs live HoanNguyen progress at depth=2
   assert.ok(spam.body.retryAfterSec >= 1);
   assert.equal(upstreamCalls, callsBeforeSpam, 'Blocked manual refresh spam must make 0 upstream calls');
 });
+
+test('PWA manifest, network-first SW, icons, CSP headers, and build sync work across all devices', async t => {
+  const srv = await startTestServer(t);
+
+  // 1. HTML includes manifest, apple-touch-icon, ebongiu-build meta, and install buttons
+  const htmlRes = await fetch(srv.base + '/');
+  assert.equal(htmlRes.status, 200);
+  const csp = htmlRes.headers.get('content-security-policy') || '';
+  assert.match(csp, /worker-src 'self'/);
+  assert.match(csp, /manifest-src 'self'/);
+  const html = await htmlRes.text();
+  assert.match(html, /rel="manifest" href="\/manifest\.webmanifest"/);
+  assert.match(html, /rel="apple-touch-icon"/);
+  assert.match(html, /name="ebongiu-build" content="[a-f0-9]{12}"/);
+  assert.match(html, /id="btnGateInstallPwa"/);
+  assert.match(html, /id="btnSidebarInstallPwa"/);
+  assert.match(html, /id="gateRememberDay"/);
+
+  // 2. /api/ping exposes matching assetVersion for web-to-PWA sync
+  const ping = await srv.request('/api/ping');
+  assert.equal(ping.status, 200);
+  assert.match(ping.body.assetVersion, /^[a-f0-9]{12}$/);
+  assert.ok(html.includes(`content="${ping.body.assetVersion}"`));
+
+  // 3. Manifest & icons serve with proper MIME types
+  const mfRes = await fetch(srv.base + '/manifest.webmanifest');
+  assert.equal(mfRes.status, 200);
+  assert.match(mfRes.headers.get('content-type') || '', /application\/manifest\+json/);
+  const mf = await mfRes.json();
+  assert.equal(mf.short_name, 'ebongiu');
+  assert.equal(mf.display, 'standalone');
+  assert.equal(mf.icons.length, 4);
+  for (const iconPath of [
+    '/apple-touch-icon.png',
+    '/icons/apple-touch-icon.png',
+    '/icons/icon-192.png',
+    '/icons/icon-512.png',
+    '/icons/icon-maskable-192.png',
+    '/icons/icon-maskable-512.png',
+  ]) {
+    const ic = await fetch(srv.base + iconPath);
+    assert.equal(ic.status, 200, `icon ${iconPath} must return 200`);
+    assert.equal(ic.headers.get('content-type'), 'image/png');
+  }
+
+  // 4. Service Worker sets Service-Worker-Allowed, injects build hash, and never caches /api/
+  const swRes = await fetch(srv.base + '/sw.js');
+  assert.equal(swRes.status, 200);
+  assert.equal(swRes.headers.get('service-worker-allowed'), '/');
+  assert.match(swRes.headers.get('cache-control') || '', /no-cache/);
+  const swCode = await swRes.text();
+  assert.ok(swCode.includes(ping.body.assetVersion), 'SW must embed current build version');
+  assert.equal(swCode.includes('__EBONGIU_SW_BUILD__'), false);
+  assert.ok(swCode.includes('/api/'), 'SW must skip /api/ requests');
+});
+
+test('24h same-day login persistence keeps session across restarts until VN midnight and revokes cleanly on logout', async t => {
+  const srv = await startTestServer(t);
+  const loginRes = await srv.request('/api/auth/login', 'POST', '', {
+    identifier: 'seller',
+    password: 'seller-test-password',
+    remember24h: true,
+  });
+  assert.equal(loginRes.status, 200);
+  assert.equal(loginRes.body.remember24h, true);
+  assert.ok(loginRes.body.sessionExpiresAt > Date.now());
+  assert.match(loginRes.body.sessionVnDay, /^\d{4}-\d{2}-\d{2}$/);
+  const tok = loginRes.body.token;
+
+  const meRes = await srv.request('/api/auth/me', 'GET', tok);
+  assert.equal(meRes.status, 200);
+  assert.equal(meRes.body.remember24h, true);
+  assert.equal(meRes.body.sessionVnDay, loginRes.body.sessionVnDay);
+
+  // Simulating midnight rollover immediately expires the 24h same-day session
+  srv.db.sessions[tok].vnDay = '2020-01-01';
+  srv.db.sessions[tok].expiresAt = Date.now() - 1000;
+  assert.equal((await srv.request('/api/auth/me', 'GET', tok)).status, 401);
+
+  // Fresh login + explicit logout revokes immediately
+  const fresh = await srv.request('/api/auth/login', 'POST', '', {
+    identifier: 'seller',
+    password: 'seller-test-password',
+    remember24h: true,
+  });
+  assert.equal((await srv.request('/api/auth/logout', 'POST', fresh.body.token)).status, 200);
+  assert.equal((await srv.request('/api/auth/me', 'GET', fresh.body.token)).status, 401);
+
+  // Client saveAuthToken persists to localStorage for same VN day and restores even when sessionStorage is empty (PWA restart)
+  const localMap = new Map();
+  const sessMap = new Map();
+  const ctx = vm.createContext({
+    localStorage: { getItem: k => localMap.get(k) ?? null, setItem: (k, v) => localMap.set(k, v), removeItem: k => localMap.delete(k) },
+    sessionStorage: { getItem: k => sessMap.get(k) ?? null, setItem: (k, v) => sessMap.set(k, v), removeItem: k => sessMap.delete(k) },
+    document: { getElementById: () => null, querySelectorAll: () => [] },
+    URLSearchParams, fetch: async () => { throw new Error('unused'); }, console: { ...console, error() {} }, setTimeout,
+  });
+  vm.runInContext(toolsSource.replace(/^export /m, '') + '\n' + clientSource.replace(/^import .*;\r?\n/gm, '').replace(/bootstrap\(\);\s*$/, ''), ctx);
+  ctx.saveAuthToken('tok-pwa-24h', { remember24h: true, expiresAt: Date.now() + 3600000, vnDay: ctx.getClientVnDayKey() });
+  sessMap.clear(); // Simulate closing & reopening iOS/Android PWA
+  assert.equal(ctx.readStoredAuthToken(), 'tok-pwa-24h');
+  ctx.clearSavedLocalSession();
+  sessMap.clear();
+  assert.equal(ctx.readStoredAuthToken(), '');
+});
+
+test('long-term hard-cap compaction rolls up excess settled orders and transactions without losing balances or weekly reports', async t => {
+  const nowIso = new Date().toISOString();
+  const srv = await startTestServer(t, undefined, {
+    seed(data) {
+      for (let i = 0; i < 650; i++) {
+        data.localOrders.push({
+          id: `settled-${i}`,
+          remoteOrderId: 5000 + i,
+          category: 'buff_tim',
+          categoryName: 'Buff Tim',
+          summary: `Buff #${i}`,
+          sellPrice: 10000,
+          costPrice: 7000,
+          markupAmount: 3000,
+          placedBy: { id: 'seller', name: 'Seller', role: 'ctv' },
+          status: 'completed',
+          isActive: false,
+          totalCnt: 100,
+          completedCnt: 100,
+          createdAt: nowIso,
+        });
+      }
+      data.localOrders.unshift({
+        id: 'active-keep',
+        remoteOrderId: 9999,
+        category: 'buff_tim',
+        categoryName: 'Buff Tim',
+        summary: 'Active order',
+        sellPrice: 15000,
+        costPrice: 10000,
+        markupAmount: 5000,
+        placedBy: { id: 'seller', name: 'Seller', role: 'ctv' },
+        status: 'assigned',
+        isActive: true,
+        totalCnt: 100,
+        completedCnt: 20,
+        createdAt: nowIso,
+      });
+    },
+  });
+
+  // Startup pruneExpiredData caps settled orders at 600 while preserving active order and exact financials!
+  assert.equal(srv.db.localOrders.length, 601, '600 capped settled + 1 active order');
+  assert.equal(srv.db.localOrders[0].id, 'active-keep');
+  assert.equal(srv.db.settings.archivedStats.ctvOrders, 50);
+  assert.equal(srv.db.settings.archivedStats.ctvRevenue, 50 * 10000);
+  assert.equal(srv.db.settings.archivedStats.ctvProfit, 50 * 3000);
+
+  const adminTok = (await srv.login('owner', 'owner-test-password')).body.token;
+  const ov = (await srv.request('/api/admin/overview', 'GET', adminTok)).body;
+  // 650 * 10,000 + 15,000 = 6,515,000 total revenue (zero loss after compaction!)
+  assert.equal(ov.stats.ctvRevenue, 6515000);
+  assert.equal(ov.stats.ctvProfit, 650 * 3000 + 5000);
+});

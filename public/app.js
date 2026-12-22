@@ -15,8 +15,71 @@ sessionStorage.removeItem('znplay_token');
 localStorage.removeItem('znplay_token');
 sessionStorage.removeItem('znplay_catalog_cache');
 
+const SAVED_SESSION_KEY = 'ebongiu_saved_session';
+const VN_TZ_OFFSET_MS = 7 * 60 * 60 * 1000;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
+function getClientVnDayKey(ts = Date.now()) {
+  return new Date(Number(ts) + VN_TZ_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function getClientEndOfVnDayTs(ts = Date.now()) {
+  const vnLocal = Number(ts) + VN_TZ_OFFSET_MS;
+  return (Math.floor(vnLocal / ONE_DAY_MS) + 1) * ONE_DAY_MS - VN_TZ_OFFSET_MS;
+}
+
+function clearSavedLocalSession() {
+  try { localStorage.removeItem(SAVED_SESSION_KEY); } catch {}
+  try { localStorage.removeItem('ebongiu_token'); } catch {}
+}
+
+function readStoredAuthToken() {
+  try {
+    const sessTok = sessionStorage.getItem('ebongiu_token');
+    if (sessTok) return String(sessTok);
+  } catch {}
+  try {
+    const raw = localStorage.getItem(SAVED_SESSION_KEY);
+    if (!raw) return '';
+    const parsed = JSON.parse(raw);
+    const tok = typeof parsed?.token === 'string' ? parsed.token.trim() : '';
+    const exp = Number(parsed?.expiresAt || 0);
+    const vnDay = String(parsed?.vnDay || '').trim();
+    const now = Date.now();
+    if (tok && Number.isFinite(exp) && now < exp && vnDay && vnDay === getClientVnDayKey(now)) {
+      try { sessionStorage.setItem('ebongiu_token', tok); } catch {}
+      return tok;
+    }
+    clearSavedLocalSession();
+  } catch {
+    clearSavedLocalSession();
+  }
+  return '';
+}
+
+function saveAuthToken(token, { remember24h = false, expiresAt = 0, vnDay = '' } = {}) {
+  const tok = String(token || '').trim();
+  if (!tok) return;
+  try { sessionStorage.setItem('ebongiu_token', tok); } catch {}
+  try { localStorage.removeItem('ebongiu_token'); } catch {}
+  if (remember24h) {
+    try {
+      if (typeof localStorage.setItem === 'function') {
+        const now = Date.now();
+        const expTs = Number.isFinite(Number(expiresAt)) && Number(expiresAt) > now
+          ? Number(expiresAt)
+          : getClientEndOfVnDayTs(now);
+        const dayKey = String(vnDay || '').trim() || getClientVnDayKey(now);
+        localStorage.setItem(SAVED_SESSION_KEY, JSON.stringify({ token: tok, expiresAt: expTs, vnDay: dayKey }));
+      }
+    } catch {}
+  } else {
+    try { localStorage.removeItem(SAVED_SESSION_KEY); } catch {}
+  }
+}
+
 const state = {
-  token: sessionStorage.getItem('ebongiu_token') || '',
+  token: readStoredAuthToken(),
   user: null,
   catalogData: null,
   lastFullPricingVersion: null,
@@ -283,6 +346,9 @@ function escapeHtml(str) {
 function showToast(message, duration = 4000) {
   const container = document.getElementById('toastContainer');
   if (!container) return;
+  while (container.children && container.children.length >= 4 && container.firstElementChild) {
+    container.firstElementChild.remove();
+  }
   const el = document.createElement('div');
   el.className = 'toast-item';
   el.innerHTML = `
@@ -669,7 +735,7 @@ function clearAuthState() {
   state.modalOrder.customer = null;
   state.modalOrder.fruitSearch = '';
   state.modalOrder.fruit_preview_admin = null;
-  localStorage.removeItem('ebongiu_token');
+  clearSavedLocalSession();
   sessionStorage.removeItem('ebongiu_token');
   sessionStorage.removeItem('ebongiu_catalog_cache');
   const container = document.getElementById('mainViewContainer');
@@ -717,6 +783,13 @@ async function initAuth() {
       const r = await apiFetch('/api/auth/me');
       if (r.success && r.user) {
         state.user = r.user;
+        if (r.remember24h) {
+          saveAuthToken(state.token, {
+            remember24h: true,
+            expiresAt: r.sessionExpiresAt,
+            vnDay: r.sessionVnDay,
+          });
+        }
         if (r.updateVersion !== undefined) {
           const remoteVer = Number(r.updateVersion || 0);
           if (r.user.role === 'admin') {
@@ -751,13 +824,17 @@ async function initAuth() {
   updateShellAuthUI();
 }
 
-async function loginWithCredentials(identifier, password) {
-  const r = await apiFetch('/api/auth/login', 'POST', { identifier, password });
+async function loginWithCredentials(identifier, password, remember24h = false) {
+  const r = await apiFetch('/api/auth/login', 'POST', { identifier, password, remember24h: Boolean(remember24h) });
   if (r.success && r.token) {
     clearAuthState();
     state.token = r.token;
     state.user = r.user;
-    sessionStorage.setItem('ebongiu_token', r.token);
+    saveAuthToken(r.token, {
+      remember24h: Boolean(r.remember24h),
+      expiresAt: r.sessionExpiresAt,
+      vnDay: r.sessionVnDay,
+    });
     const passwordInput = document.getElementById('gateLoginPw');
     if (passwordInput) passwordInput.value = '';
     if (r.updateVersion !== undefined) {
@@ -772,7 +849,7 @@ async function loginWithCredentials(identifier, password) {
         state.seenUpdateVersion = remoteVer;
       }
     }
-    showToast(`Chào mừng ${r.user.name}!`);
+    showToast(r.remember24h ? `Chào mừng ${r.user.name}! Đã lưu phiên đăng nhập trong hôm nay.` : `Chào mừng ${r.user.name}!`);
     updateShellAuthUI();
     await loadInitialAppData();
   }
@@ -1120,7 +1197,15 @@ function switchView(viewKey) {
   state.orderSearch = '';
   state.orderActiveFilter = 'all';
   state.orderProgressFilter = 'all';
-  if (viewKey === 'admin_monitor') {
+  if (viewKey !== 'admin_pricing' && state.pricingCatalog) {
+    state.pricingCatalog = null;
+  }
+  if (viewKey !== 'identity_tools' && state.identityTool?.lastResult) {
+    state.identityTool.lastResult = null;
+    state.identityTool.selectedSuid = null;
+    state.identityTool.selectedDetail = null;
+  }
+  if (viewKey === 'admin_monitor' || state.adminMonitor) {
     state.adminMonitor = null;
     state.adminMonitorCtvId = null;
     state.adminMonitorCtvDetail = null;
@@ -6061,12 +6146,26 @@ function bindAdminSystemEvents() {
 // GLOBAL EVENTS & BOOTSTRAP
 // ============================================================================
 function bindGlobalEvents() {
-  // Catalog auto-sync schedule: Admin every 1 min, CTV every 10 min (zero lag; pre-order modal ALWAYS live-syncs!).
+  // Lightweight idle-activity tracker so tabs left open for hours automatically throttle background polling
+  let lastUserActivityAt = Date.now();
+  const markUserActivity = () => {
+    const now = Date.now();
+    if (now - lastUserActivityAt >= 10000) lastUserActivityAt = now;
+  };
+  const isClientIdle = () => Date.now() - lastUserActivityAt > 5 * 60 * 1000;
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pointerdown', markUserActivity, { passive: true });
+    window.addEventListener('keydown', markUserActivity, { passive: true });
+    window.addEventListener('touchstart', markUserActivity, { passive: true });
+  }
+
+  // Catalog auto-sync schedule: Admin every 1 min, CTV every 10 min (idle slows further; pre-order modal ALWAYS live-syncs!).
   let lastClientCatalogSyncAt = Date.now();
   setInterval(async () => {
     if (!state.user || document.hidden) return;
     const isAdmin = state.user.role === 'admin';
-    const intervalMs = isAdmin ? 60 * 1000 : 10 * 60 * 1000;
+    const baseIntervalMs = isAdmin ? 60 * 1000 : 10 * 60 * 1000;
+    const intervalMs = isClientIdle() ? Math.max(baseIntervalMs, 5 * 60 * 1000) : baseIntervalMs;
     if (Date.now() - lastClientCatalogSyncAt < intervalMs) return;
     lastClientCatalogSyncAt = Date.now();
     try {
@@ -6077,9 +6176,13 @@ function bindGlobalEvents() {
     } catch {}
   }, 30000);
 
-  // Sync session, wallet balance, and live orders every 60s.
+  // Sync session, wallet balance, and live orders every 60s (throttles to 5 min when tab is idle > 5m).
+  let lastClientOrdersSyncAt = Date.now();
   setInterval(async () => {
     if (!state.user || document.hidden) return;
+    const minGap = isClientIdle() ? 5 * 60 * 1000 : 55 * 1000;
+    if (Date.now() - lastClientOrdersSyncAt < minGap) return;
+    lastClientOrdersSyncAt = Date.now();
     try {
       const result = await apiFetch('/api/auth/me');
       if (result.user) { state.user = result.user; updateShellAuthUI(); }
@@ -6093,12 +6196,18 @@ function bindGlobalEvents() {
     } catch {}
   }, 60000);
 
-  // Ultra-light maintenance & mandatory auto-F5 update check every 25s (applies to logged-in CTVs AND unlogged-in login screen!)
-  const checkCtvMaintenance = async () => {
-    if (state.user?.role === 'admin' || document.hidden) return;
+  // Ultra-light maintenance, build sync & mandatory auto-F5 update check (25s active / 60s idle)
+  let lastPingCheckAt = 0;
+  const checkCtvMaintenance = async (force = false) => {
+    if (document.hidden) return;
+    const now = Date.now();
+    if (!force && isClientIdle() && now - lastPingCheckAt < 60 * 1000) return;
+    lastPingCheckAt = now;
     try {
-      const p = await fetch('/api/ping', { headers: { Accept: 'application/json' } }).then(r => r.json()).catch(() => null);
+      const p = await fetch('/api/ping', { cache: 'no-cache', headers: { Accept: 'application/json' } }).then(r => r.json()).catch(() => null);
       if (!p) return;
+      if (syncBuildAndVersionFromPing(p, { allowAutoReload: true })) return;
+      if (state.user?.role === 'admin') return;
       const remoteVer = Number(p.updateVersion || 0);
       if (!state.token) {
         if (remoteVer > 0) {
@@ -6126,7 +6235,16 @@ function bindGlobalEvents() {
       }
     } catch {}
   };
-  setInterval(checkCtvMaintenance, 25000);
+  setInterval(() => checkCtvMaintenance(false), 25000);
+
+  // PWA install triggers (Login gate & Sidebar footer)
+  document.getElementById('btnGateInstallPwa')?.addEventListener('click', () => {
+    triggerPwaInstall();
+  });
+  document.getElementById('btnSidebarInstallPwa')?.addEventListener('click', () => {
+    setMobileMenuOpen(false);
+    triggerPwaInstall();
+  });
 
   // Reveal the 20-order contact notice smoothly as soon as user scrolls down on any order/settlement page
   const isOrderLimitedView = (v) => ORDER_VIEWS.includes(v) || v === 'order_history' || v === 'weekly_settlements';
@@ -6146,11 +6264,12 @@ function bindGlobalEvents() {
     }, { passive: true });
   }
 
-  // When returning to tab, refresh only if stale (> 1 min for Admin, > 10 min for CTV).
+  // When returning to tab, resume active polling immediately and refresh only if stale.
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', async () => {
       if (document.hidden) return;
-      if (state.user?.role !== 'admin') await checkCtvMaintenance();
+      lastUserActivityAt = Date.now();
+      await checkCtvMaintenance(true);
       if (!state.user || state.maintenanceLocked) return;
       const intervalMs = state.user.role === 'admin' ? 60 * 1000 : 10 * 60 * 1000;
       if (Date.now() - lastClientCatalogSyncAt < intervalMs) return;
@@ -6207,10 +6326,11 @@ function bindGlobalEvents() {
     submitButton.disabled = true;
     const id = document.getElementById('gateLoginId')?.value || '';
     const pw = document.getElementById('gateLoginPw')?.value || '';
+    const remember24h = Boolean(document.getElementById('gateRememberDay')?.checked);
     const errEl = document.getElementById('gateLoginError');
     try {
       if (errEl) errEl.style.display = 'none';
-      await loginWithCredentials(id, pw);
+      await loginWithCredentials(id, pw, remember24h);
     } catch (err) {
       if (errEl) {
         errEl.textContent = err.message;
@@ -6247,10 +6367,403 @@ function installClientProtection() {
   });
 }
 
+// ============================================================================
+// PWA INSTALL & AUTOMATIC WEB-APP VERSION SYNC (ANDROID, iOS, DESKTOP, IN-APP)
+// ============================================================================
+const PWA_UPDATED_TOAST_KEY = 'ebongiu_pwa_updated_toast';
+const pwaState = {
+  deferredPrompt: null,
+  swRegistration: null,
+  installed: false,
+  initialized: false,
+  lastSwUpdateCheckAt: 0,
+  lastPingSyncAt: 0,
+  runningAssetVersion: '',
+  pendingAssetVersion: '',
+  dismissedAssetVersion: '',
+};
+
+function readRunningBuildVersion() {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return '';
+  try {
+    return String(document.querySelector('meta[name="ebongiu-build"]')?.getAttribute?.('content') || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function notifySwClearShellCache() {
+  return new Promise((resolve) => {
+    try {
+      const controller = typeof navigator !== 'undefined' ? navigator.serviceWorker?.controller : null;
+      if (!controller) return resolve(false);
+      if (typeof MessageChannel !== 'undefined') {
+        const channel = new MessageChannel();
+        let settled = false;
+        const done = (ok) => {
+          if (settled) return;
+          settled = true;
+          resolve(ok);
+        };
+        channel.port1.onmessage = () => done(true);
+        setTimeout(() => done(false), 220);
+        controller.postMessage({ type: 'CLEAR_SHELL_CACHE' }, [channel.port2]);
+      } else {
+        controller.postMessage({ type: 'CLEAR_SHELL_CACHE' });
+        resolve(true);
+      }
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function clearSwShellCacheAndReload({ markPwaNotice = false } = {}) {
+  try {
+    sessionStorage.removeItem('ebongiu_catalog_cache');
+    if (markPwaNotice) sessionStorage.setItem(PWA_UPDATED_TOAST_KEY, '1');
+  } catch {}
+  const doReload = () => {
+    if (typeof window !== 'undefined' && window.location && typeof window.location.reload === 'function') {
+      window.location.reload();
+    }
+  };
+  const controller = typeof navigator !== 'undefined' ? navigator.serviceWorker?.controller : null;
+  if (!controller) {
+    doReload();
+    return;
+  }
+  pwaState.swRegistration?.update?.().catch?.(() => {});
+  notifySwClearShellCache().finally(doReload);
+}
+
+function showPwaUpdateAvailableBar() {
+  if (typeof document === 'undefined' || !document.body) return;
+  if (pwaState.dismissedAssetVersion && pwaState.dismissedAssetVersion === pwaState.pendingAssetVersion) return;
+  const existing = document.getElementById('ebongiuPwaUpdateBar');
+  if (existing) existing.remove();
+
+  const bar = document.createElement('div');
+  bar.id = 'ebongiuPwaUpdateBar';
+  bar.className = 'pwa-update-bar';
+  bar.setAttribute('role', 'status');
+
+  const textEl = document.createElement('span');
+  textEl.className = 'pwa-update-bar-text';
+  textEl.textContent = '✨ ebongiu có phiên bản mới';
+
+  const actions = document.createElement('span');
+  actions.className = 'pwa-update-bar-actions';
+
+  const applyBtn = document.createElement('button');
+  applyBtn.type = 'button';
+  applyBtn.className = 'pwa-update-apply-btn';
+  applyBtn.textContent = 'Cập nhật ngay';
+  applyBtn.addEventListener('click', () => {
+    applyBtn.disabled = true;
+    applyBtn.textContent = 'Đang tải...';
+    clearSwShellCacheAndReload({ markPwaNotice: true });
+  });
+
+  const dismissBtn = document.createElement('button');
+  dismissBtn.type = 'button';
+  dismissBtn.className = 'pwa-update-dismiss-btn';
+  dismissBtn.setAttribute('aria-label', 'Đóng thông báo cập nhật');
+  dismissBtn.textContent = '✕';
+  dismissBtn.addEventListener('click', () => {
+    pwaState.dismissedAssetVersion = pwaState.pendingAssetVersion;
+    bar.remove();
+  });
+
+  actions.appendChild(applyBtn);
+  actions.appendChild(dismissBtn);
+  bar.appendChild(textEl);
+  bar.appendChild(actions);
+  document.body.appendChild(bar);
+}
+
+function syncBuildAndVersionFromPing(pingData, { allowAutoReload = true } = {}) {
+  if (!pingData || typeof pingData !== 'object') return false;
+  const remoteBuild = String(pingData.assetVersion || '').trim();
+  if (!remoteBuild) return false;
+  if (!pwaState.runningAssetVersion) {
+    pwaState.runningAssetVersion = remoteBuild;
+    return false;
+  }
+  if (remoteBuild === pwaState.runningAssetVersion) return false;
+
+  pwaState.pendingAssetVersion = remoteBuild;
+  pwaState.swRegistration?.update?.().catch?.(() => {});
+
+  const isCtv = state.user?.role !== 'admin';
+  if (allowAutoReload && isCtv && !state.maintenanceLocked && !state.submittingOrder && !isUserTypingOrModalOpen()) {
+    clearSwShellCacheAndReload({ markPwaNotice: true });
+    return true;
+  }
+
+  showPwaUpdateAvailableBar();
+  return false;
+}
+
+async function checkForAppUpdate({ manual = false } = {}) {
+  const now = Date.now();
+  if (!manual && now - pwaState.lastPingSyncAt < 30 * 1000) return false;
+  pwaState.lastPingSyncAt = now;
+  try {
+    pwaState.swRegistration?.update?.().catch?.(() => {});
+    const fetchOpts = { cache: 'no-cache', headers: { Accept: 'application/json' } };
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      fetchOpts.signal = AbortSignal.timeout(8000);
+    }
+    const p = await fetch('/api/ping', fetchOpts).then(r => r.json()).catch(() => null);
+    if (!p) return false;
+    return syncBuildAndVersionFromPing(p, { allowAutoReload: !manual });
+  } catch {
+    return false;
+  }
+}
+
+function isPwaStandalone() {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.navigator?.standalone === true) return true;
+    if (typeof window.matchMedia === 'function') {
+      if (window.matchMedia('(display-mode: standalone)').matches) return true;
+      if (window.matchMedia('(display-mode: window-controls-overlay)').matches) return true;
+    }
+  } catch {}
+  return false;
+}
+
+function detectPwaPlatform() {
+  const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+  const platform = typeof navigator !== 'undefined' ? String(navigator.platform || '') : '';
+  const maxTouchPoints = typeof navigator !== 'undefined' ? Number(navigator.maxTouchPoints || 0) : 0;
+  const isIos = /iPhone|iPad|iPod/i.test(ua) || (platform === 'MacIntel' && maxTouchPoints > 1);
+  const isAndroid = /Android/i.test(ua);
+  const isMacSafari = !isIos && /Macintosh|Mac OS X/i.test(ua) && /Safari/i.test(ua) && !/Chrome|Chromium|Edg|Firefox|OPR/i.test(ua);
+  const isInApp = /Zalo|FBAN|FBAV|FB_IAB|Messenger|Instagram|TikTok|BytedanceWebview|Telegram|\bLine\//i.test(ua);
+  const isIosSafari = isIos && /Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS|OPiOS/i.test(ua) && !isInApp;
+  return { isIos, isAndroid, isMacSafari, isInApp, isIosSafari };
+}
+
+function syncPwaInstallUI() {
+  if (typeof document === 'undefined') return;
+  const standaloneNow = isPwaStandalone();
+  try {
+    document.documentElement?.classList?.toggle?.('pwa-standalone', standaloneNow);
+  } catch {}
+
+  const gateBtn = document.getElementById('btnGateInstallPwa');
+  const gateLabel = document.getElementById('gateInstallPwaLabel');
+  const sidebarFooter = document.getElementById('sidebarPwaFooter');
+  const sidebarTitle = document.getElementById('sidebarPwaTitle');
+  const sidebarSub = document.getElementById('sidebarPwaSub');
+
+  if (pwaState.installed || standaloneNow) {
+    if (gateBtn) gateBtn.style.display = 'none';
+    if (sidebarFooter) sidebarFooter.style.display = 'none';
+    return;
+  }
+
+  const info = detectPwaPlatform();
+  const hasNativePrompt = Boolean(pwaState.deferredPrompt);
+
+  let primaryText = 'Cài đặt ứng dụng ebongiu';
+  let shortTitle = 'Cài ứng dụng ebongiu';
+  let subText = hasNativePrompt ? 'Nhấn cài 1 chạm · Toàn màn hình' : 'Mở nhanh như app trên mọi thiết bị';
+  if (!hasNativePrompt && info.isInApp) {
+    subText = info.isIos ? 'Mở bằng Safari để cài app' : 'Mở bằng Chrome để cài app';
+  } else if (!hasNativePrompt && info.isIos) {
+    primaryText = 'Thêm ebongiu vào Màn hình chính';
+    shortTitle = 'Thêm vào Màn hình chính';
+    subText = 'Cài app trên iPhone/iPad (Safari)';
+  } else if (!hasNativePrompt && info.isMacSafari) {
+    primaryText = 'Thêm ebongiu vào Dock (macOS)';
+    shortTitle = 'Thêm vào Dock (Safari)';
+    subText = 'File → Thêm vào Dock';
+  }
+
+  if (gateLabel) gateLabel.textContent = primaryText;
+  if (sidebarTitle) sidebarTitle.textContent = shortTitle;
+  if (sidebarSub) sidebarSub.textContent = subText;
+  if (gateBtn) gateBtn.style.display = 'inline-flex';
+  if (sidebarFooter) sidebarFooter.style.display = 'block';
+}
+
+function openPwaInstallGuideModal() {
+  const overlay = document.getElementById('appModalOverlay');
+  const box = document.getElementById('appModalBox');
+  const title = document.getElementById('appModalTitle');
+  const body = document.getElementById('appModalBody');
+  if (!overlay || !box || !title || !body) return;
+
+  const info = detectPwaPlatform();
+  const iosShareIcon = '<span class="pwa-guide-inline-icon" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m8 7 4-4 4 4"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg></span>';
+  box.className = 'modal-box';
+  title.textContent = '📲 Cài đặt ứng dụng ebongiu';
+
+  let intro = 'Cài ebongiu về màn hình chính hoặc máy tính để mở nhanh toàn màn hình và thao tác mượt mà hơn:';
+  let steps = [
+    'Mở menu trình duyệt (biểu tượng <strong>⋮</strong> ở góc phải trên hoặc biểu tượng <strong>Cài đặt ứng dụng</strong> trên thanh địa chỉ).',
+    'Chọn <strong>Cài đặt ứng dụng</strong> (hoặc <strong>Thêm vào Màn hình chính</strong>).',
+    'Nhấn <strong>Cài đặt</strong> để hoàn tất. Biểu tượng <strong>ebongiu</strong> sẽ xuất hiện ngay trên thiết bị của bạn.',
+  ];
+
+  if (info.isInApp) {
+    intro = info.isIos
+      ? 'Bạn đang mở trong trình duyệt nội bộ (Zalo / Facebook / TikTok). Hãy chuyển sang Safari để cài app trên iPhone/iPad:'
+      : 'Bạn đang mở trong trình duyệt nội bộ (Zalo / Facebook / TikTok). Hãy chuyển sang Chrome để cài app:';
+    steps = info.isIos
+      ? [
+          'Nhấn nút <strong>⋯</strong> hoặc biểu tượng <strong>Mở bằng Safari</strong> ở góc màn hình.',
+          `Trong <strong>Safari</strong>, nhấn nút <strong>Chia sẻ (Share)</strong> ${iosShareIcon} ở thanh dưới cùng.`,
+          'Cuộn xuống chọn <strong>Thêm vào Màn hình chính</strong> rồi nhấn <strong>Thêm</strong>.',
+        ]
+      : [
+          'Nhấn nút <strong>⋮</strong> ở góc phải trên và chọn <strong>Mở bằng trình duyệt / Chrome</strong>.',
+          'Trong <strong>Chrome</strong>, nhấn nút <strong>Cài đặt ứng dụng ebongiu</strong> hoặc chọn <strong>Cài đặt ứng dụng</strong> trong menu.',
+          'Xác nhận <strong>Cài đặt</strong> để đưa ebongiu ra màn hình chính.',
+        ];
+  } else if (info.isIos) {
+    intro = info.isIosSafari
+      ? 'Thực hiện 3 bước nhanh trên Safari để cài ebongiu thành app trên iPhone/iPad:'
+      : 'Trên iPhone/iPad (iOS 16.4+), hãy mở bằng <strong>Safari</strong> (khuyên dùng) hoặc nhấn nút Chia sẻ để cài app:';
+    steps = [
+      `Nhấn nút <strong>Chia sẻ (Share)</strong> ${iosShareIcon} trên thanh công cụ trình duyệt.`,
+      'Cuộn xuống và chọn <strong>Thêm vào Màn hình chính (Add to Home Screen)</strong>.',
+      'Nhấn <strong>Thêm (Add)</strong> ở góc phải trên — biểu tượng ebongiu sẽ hiện trên màn hình chính và mở toàn màn hình.',
+    ];
+  } else if (info.isMacSafari) {
+    intro = 'Cài ebongiu thành ứng dụng riêng trên macOS Safari:';
+    steps = [
+      'Trên thanh menu Safari phía trên, chọn <strong>Tệp (File)</strong> → <strong>Thêm vào Dock (Add to Dock)</strong>.',
+      'Hoặc bấm nút <strong>Chia sẻ (Share)</strong> ở góc phải thanh địa chỉ rồi chọn <strong>Thêm vào Dock</strong>.',
+      'Nhấn <strong>Thêm</strong> để mở nhanh ebongiu ngay trên Dock.',
+    ];
+  }
+
+  body.innerHTML = `
+    <div style="font-size:13px;color:var(--color-moon-mist);line-height:1.5;">${intro}</div>
+    <div class="pwa-guide-steps">
+      ${steps.map((text, idx) => `
+        <div class="pwa-guide-step">
+          <span class="pwa-guide-num">${idx + 1}</span>
+          <div>${text}</div>
+        </div>
+      `).join('')}
+    </div>
+    <div style="font-size:12px;color:var(--color-fog-veil);line-height:1.45;">
+      Ứng dụng tự động cập nhật phiên bản và đồng bộ đơn hàng, số dư ví trực tiếp theo bản Web khi có Internet.
+    </div>
+    <div class="action-row align-end" style="padding-top:4px;">
+      <button type="button" class="btn-violet" id="btnClosePwaGuideModal">Đã hiểu</button>
+    </div>
+  `;
+  body.querySelector('#btnClosePwaGuideModal')?.addEventListener('click', () => {
+    overlay.style.display = 'none';
+  });
+  overlay.style.display = 'flex';
+}
+
+async function triggerPwaInstall() {
+  if (pwaState.installed || isPwaStandalone()) {
+    syncPwaInstallUI();
+    return;
+  }
+  const promptEvent = pwaState.deferredPrompt;
+  if (!promptEvent) {
+    openPwaInstallGuideModal();
+    return;
+  }
+  pwaState.deferredPrompt = null;
+  try {
+    await promptEvent.prompt();
+    const choice = await promptEvent.userChoice;
+    if (choice && choice.outcome === 'accepted') {
+      pwaState.installed = true;
+      showToast('Đang cài đặt ứng dụng ebongiu...');
+    }
+  } catch {
+    openPwaInstallGuideModal();
+  } finally {
+    syncPwaInstallUI();
+  }
+}
+
+function initPwaSupport() {
+  if (pwaState.initialized || typeof window === 'undefined' || typeof navigator === 'undefined') return;
+  pwaState.initialized = true;
+  pwaState.installed = isPwaStandalone();
+  pwaState.runningAssetVersion = readRunningBuildVersion();
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('beforeinstallprompt', (event) => {
+      event.preventDefault();
+      pwaState.deferredPrompt = event;
+      syncPwaInstallUI();
+    });
+    window.addEventListener('appinstalled', () => {
+      pwaState.installed = true;
+      pwaState.deferredPrompt = null;
+      syncPwaInstallUI();
+      showToast('Đã cài đặt ứng dụng ebongiu thành công!');
+    });
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) checkForAppUpdate({ manual: false });
+    });
+  }
+
+  try {
+    const standaloneMedia = typeof window.matchMedia === 'function' ? window.matchMedia('(display-mode: standalone)') : null;
+    standaloneMedia?.addEventListener?.('change', () => {
+      if (isPwaStandalone()) pwaState.installed = true;
+      syncPwaInstallUI();
+    });
+  } catch {}
+
+  syncPwaInstallUI();
+
+  if ('serviceWorker' in navigator && typeof navigator.serviceWorker.register === 'function') {
+    const isSecure = window.isSecureContext === true
+      || window.location?.protocol === 'https:'
+      || /^(localhost|127\.0\.0\.1)$/i.test(String(window.location?.hostname || ''));
+    if (!isSecure) return;
+
+    const registerSw = () => {
+      navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' })
+        .then((reg) => {
+          pwaState.swRegistration = reg;
+          pwaState.lastSwUpdateCheckAt = Date.now();
+        })
+        .catch(() => {});
+    };
+
+    if (typeof document !== 'undefined' && document.readyState === 'complete') {
+      registerSw();
+    } else if (typeof window.addEventListener === 'function') {
+      window.addEventListener('load', registerSw, { once: true });
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        const now = Date.now();
+        if (pwaState.swRegistration && now - pwaState.lastSwUpdateCheckAt >= 2 * 60 * 1000) {
+          pwaState.lastSwUpdateCheckAt = now;
+          pwaState.swRegistration.update().catch(() => {});
+        }
+        checkForAppUpdate({ manual: false });
+      });
+    }
+  }
+}
+
 async function checkForForcedUpdateOnBoot() {
   if (state.user?.role === 'admin') return false;
   try {
-    const p = await fetch('/api/ping', { headers: { Accept: 'application/json' } }).then(r => r.json()).catch(() => null);
+    const p = await fetch('/api/ping', { cache: 'no-cache', headers: { Accept: 'application/json' } }).then(r => r.json()).catch(() => null);
+    if (p) syncBuildAndVersionFromPing(p, { allowAutoReload: false });
     if (p && Number(p.updateVersion || 0) > 0) {
       return triggerForcedCtvReload(Number(p.updateVersion));
     }
@@ -6261,7 +6774,14 @@ async function checkForForcedUpdateOnBoot() {
 async function bootstrap() {
   const didAutoUpdate = cleanupForcedUpdateQueryParam();
   installClientProtection();
+  initPwaSupport();
   bindGlobalEvents();
+  try {
+    if (sessionStorage.getItem(PWA_UPDATED_TOAST_KEY) === '1') {
+      sessionStorage.removeItem(PWA_UPDATED_TOAST_KEY);
+      showToast('✨ ebongiu đã cập nhật lên phiên bản mới nhất!');
+    }
+  } catch {}
   await initAuth();
   if (didAutoUpdate && state.user?.role !== 'admin') {
     showToast('✨ Bông đã cập nhật phiên bản mới cho bạn');

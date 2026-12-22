@@ -105,8 +105,8 @@ Sao lưu dữ liệu riêng trước khi đổi thư mục lưu trữ hoặc tri
   tiền hoàn CTV bị giới hạn theo phần đã đối soát, có chống hoàn trùng.
 - Admin xem hoạt động, yêu cầu chờ xử lý và hoạt động gần nhất của CTV.
   Lưu tối đa 5.000 sự kiện gần nhất, hiển thị 200; nhật ký không ghi mật khẩu/token.
-- Phiên đăng nhập hết hạn sau 12 giờ; khóa hoặc đổi mật khẩu CTV sẽ thu hồi phiên.
-  Token trình duyệt được giữ trong sessionStorage của từng tab.
+- Phiên đăng nhập hỗ trợ tùy chọn lưu trong 24h (tự động hết hạn sang 00:00 ngày mới giờ VN) để mở lại Web hoặc ứng dụng PWA không phải đăng nhập lại trong ngày; khóa tài khoản, đăng xuất hoặc đổi mật khẩu sẽ thu hồi phiên ngay lập tức.
+- Hỗ trợ cài đặt ứng dụng PWA cho mọi thiết bị (iOS/iPadOS, Android, Windows/macOS) với Service Worker chế độ Network-First tự đồng bộ phiên bản mới theo bản Web, kết hợp cơ chế nén lịch sử cũ tự động (giữ nguyên số dư và báo cáo tuần) cùng giới hạn bộ nhớ để web chạy nhẹ và ổn định lâu dài.
 - Nhóm **Công cụ** có tìm khách hàng để đặt đơn bằng tên hoặc Role ID.
   Mục trích xuất tên/ID Game để phiên bản sau, chưa mở API hay thao tác thực tế.
 - Buff thời tiết hiện chỉ xem lịch sử, chưa mở tạo đơn mới.

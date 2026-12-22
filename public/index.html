@@ -3,9 +3,19 @@
 
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#b6386b" />
+  <meta name="application-name" content="ebongiu" />
+  <meta name="format-detection" content="telephone=no" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="ebongiu" />
   <title>ebongiu — Hệ Thống Chạy Đơn Play Together</title>
   <link rel="icon" type="image/jpeg" href="/kitty-shop.jpg" />
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" />
@@ -47,10 +57,23 @@
             autocomplete="current-password" />
         </div>
 
+        <label class="auth-remember-row" for="gateRememberDay">
+          <input type="checkbox" id="gateRememberDay" checked />
+          <span class="auth-remember-copy">
+            <strong>Lưu phiên đăng nhập trong 24h (trong hôm nay)</strong>
+            <small>Tự động hết hạn sang ngày mới (00:00 giờ VN)</small>
+          </span>
+        </label>
+
         <div id="gateLoginError" style="color:var(--color-ember-glow);font-size:12px;display:none;"></div>
 
         <button type="submit" class="btn-violet" id="btnGateSubmitLogin" style="width:100%;padding:11px;">
           Đăng nhập hệ thống →
+        </button>
+
+        <button type="button" class="btn-frost pwa-gate-install-btn" id="btnGateInstallPwa" style="display:none;">
+          <svg class="eb-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span id="gateInstallPwaLabel">Cài đặt ứng dụng ebongiu</span>
         </button>
 
       </form>
@@ -214,6 +237,17 @@
           </button>
         </div>
       </nav>
+      <div class="sidebar-pwa-footer" id="sidebarPwaFooter" style="display:none;">
+        <button type="button" class="sidebar-pwa-btn" id="btnSidebarInstallPwa">
+          <span class="sidebar-pwa-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          </span>
+          <span class="sidebar-pwa-copy">
+            <strong id="sidebarPwaTitle">Cài ứng dụng ebongiu</strong>
+            <small id="sidebarPwaSub">Mở nhanh toàn màn hình</small>
+          </span>
+        </button>
+      </div>
     </aside>
 
     <!-- MAIN CONTENT AREA -->

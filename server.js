@@ -18,6 +18,29 @@ const HOST = process.env.HOST || '0.0.0.0';
 // Reject sessions created by the former automatic / quick-login UI.
 const AUTH_VERSION = 2;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SESSION_REMEMBER_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+const VN_DAY_OFFSET_MS = 7 * 60 * 60 * 1000;
+const DAY_DURATION_MS = 24 * 60 * 60 * 1000;
+
+function getEndOfVnDayTimestamp(ts = Date.now()) {
+  const n = Number(ts);
+  if (!Number.isFinite(n)) return Date.now() + SESSION_TTL_MS;
+  const vnLocal = n + VN_DAY_OFFSET_MS;
+  const nextVnMidnightLocal = (Math.floor(vnLocal / DAY_DURATION_MS) + 1) * DAY_DURATION_MS;
+  return nextVnMidnightLocal - VN_DAY_OFFSET_MS;
+}
+
+function isSessionExpired(sessionData, now = Date.now()) {
+  if (!sessionData || typeof sessionData !== 'object') return true;
+  if (sessionData.authVersion !== AUTH_VERSION || !Number.isFinite(sessionData.createdAt)) return true;
+  if (sessionData.remember24h) {
+    if (now - sessionData.createdAt > SESSION_REMEMBER_MAX_TTL_MS) return true;
+    if (Number.isFinite(sessionData.expiresAt) && now >= sessionData.expiresAt) return true;
+    if (sessionData.vnDay && sessionData.vnDay !== getMonitorVnDayKey(now)) return true;
+    return false;
+  }
+  return now - sessionData.createdAt > SESSION_TTL_MS;
+}
 app.set('trust proxy', process.env.RENDER === 'true' ? 1 : false);
 
 // ============================================================================
@@ -32,7 +55,7 @@ app.use((req, res, next) => {
   res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' https: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' https: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -371,8 +394,7 @@ function hasValidSession(req) {
   if (!authHeader.startsWith('Bearer ')) return false;
   const token = authHeader.slice(7).trim();
   const sess = token && db?.sessions?.[token];
-  if (!sess || sess.authVersion !== AUTH_VERSION || !Number.isFinite(sess.createdAt)) return false;
-  return Date.now() - sess.createdAt <= SESSION_TTL_MS;
+  return !isSessionExpired(sess);
 }
 
 function createWindowCounter(maxEntries = 4096) {
@@ -413,6 +435,11 @@ function createWindowCounter(maxEntries = 4096) {
     },
     clear(key) {
       store.delete(key);
+    },
+    prune(now = Date.now()) {
+      for (const [k, v] of store) {
+        if (!v || now >= v.resetAt) store.delete(k);
+      }
     },
   };
 }
@@ -687,6 +714,22 @@ app.use('/api', (req, res, next) => {
 // Pre-bundled, minified & compressed static assets (zero source comments, zero raw JS exposure, instant ETag 304)
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const staticCache = new Map();
+let cachedAssetBuildVersion = '';
+
+function getAssetBuildVersion() {
+  if (cachedAssetBuildVersion) return cachedAssetBuildVersion;
+  try {
+    const hash = crypto.createHash('sha1');
+    for (const rel of ['index.html', 'app.js', 'styles.css', 'tools.js', 'track-order.js', 'manifest.webmanifest']) {
+      const p = path.join(PUBLIC_DIR, rel);
+      if (fs.existsSync(p)) hash.update(fs.readFileSync(p));
+    }
+    cachedAssetBuildVersion = hash.digest('hex').slice(0, 12);
+  } catch {
+    cachedAssetBuildVersion = 'v1';
+  }
+  return cachedAssetBuildVersion;
+}
 
 function packStaticBuffer(rawBuf, mime, { compress = true } = {}) {
   const hash = crypto.createHash('sha1').update(rawBuf).digest('hex').slice(0, 16);
@@ -699,10 +742,12 @@ function packStaticBuffer(rawBuf, mime, { compress = true } = {}) {
 }
 
 function minifyHtmlDocument(html, jsHash = '', cssHash = '') {
+  const buildVer = getAssetBuildVersion();
   const cssUrl = cssHash ? `/assets/ebongiu.bundle.css?v=${cssHash}` : '/assets/ebongiu.bundle.css';
   const jsUrl = jsHash ? `/assets/ebongiu.bundle.js?v=${jsHash}` : '/assets/ebongiu.bundle.js';
   return String(html)
     .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\/head>/i, `<meta name="ebongiu-build" content="${buildVer}" /></head>`)
     .replace(/href="\/styles\.css"/g, `href="${cssUrl}"`)
     .replace(/<script\s+type="module"\s+src="\/app\.js"><\/script>/g, `<script src="${jsUrl}" defer></script>`)
     .replace(/>\s+</g, '><')
@@ -757,11 +802,38 @@ function ensureProtectedAssets() {
       }
     }
 
+    const swJsPath = path.join(PUBLIC_DIR, 'sw.js');
+    if (fs.existsSync(swJsPath)) {
+      const swSrc = fs.readFileSync(swJsPath, 'utf8').replace(/__EBONGIU_SW_BUILD__/g, getAssetBuildVersion());
+      const swMin = esbuild.transformSync(swSrc, {
+        loader: 'js',
+        minify: true,
+        target: ['es2020'],
+        legalComments: 'none',
+      }).code;
+      if (swMin) {
+        staticCache.set('sw.js', packStaticBuffer(Buffer.from(swMin, 'utf8'), 'application/javascript; charset=utf-8'));
+      }
+    }
+
+    const manifestPath = path.join(PUBLIC_DIR, 'manifest.webmanifest');
+    if (fs.existsSync(manifestPath)) {
+      const manifestMin = JSON.stringify(JSON.parse(fs.readFileSync(manifestPath, 'utf8')));
+      staticCache.set('manifest.webmanifest', packStaticBuffer(Buffer.from(manifestMin, 'utf8'), 'application/manifest+json; charset=utf-8'));
+    }
+
     staticCache.set('index.html', packStaticBuffer(Buffer.from(htmlMin, 'utf8'), 'text/html; charset=utf-8'));
     staticCache.set('assets/ebongiu.bundle.js', jsPacked);
     staticCache.set('assets/ebongiu.bundle.css', cssPacked);
 
-    for (const [imgFile, mime] of [['kitty-shop.jpg', 'image/jpeg']]) {
+    for (const [imgFile, mime] of [
+      ['kitty-shop.jpg', 'image/jpeg'],
+      ['icons/apple-touch-icon.png', 'image/png'],
+      ['icons/icon-192.png', 'image/png'],
+      ['icons/icon-512.png', 'image/png'],
+      ['icons/icon-maskable-192.png', 'image/png'],
+      ['icons/icon-maskable-512.png', 'image/png'],
+    ]) {
       const imgPath = path.join(PUBLIC_DIR, imgFile);
       if (fs.existsSync(imgPath)) {
         staticCache.set(imgFile, packStaticBuffer(fs.readFileSync(imgPath), mime, { compress: false }));
@@ -778,11 +850,14 @@ function serveCachedStatic(req, res, cacheKey) {
   if (!asset) return false;
 
   const isHtml = cacheKey === 'index.html';
+  const isNoCachePwa = cacheKey === 'sw.js' || cacheKey === 'manifest.webmanifest';
   const isVersionedBundle = (cacheKey === 'assets/ebongiu.bundle.js' || cacheKey === 'assets/ebongiu.bundle.css');
   const forceFreshHtml = isHtml && Boolean(req.query?._u);
   let cacheControl = 'public, max-age=604800, immutable';
   if (forceFreshHtml) {
     cacheControl = 'no-store';
+  } else if (isNoCachePwa) {
+    cacheControl = 'no-cache';
   } else if (isHtml) {
     cacheControl = 'public, max-age=30, stale-while-revalidate=120';
   } else if (isVersionedBundle) {
@@ -791,6 +866,9 @@ function serveCachedStatic(req, res, cacheKey) {
 
   res.setHeader('Content-Type', asset.mime);
   res.setHeader('Cache-Control', cacheControl);
+  if (cacheKey === 'sw.js') {
+    res.setHeader('Service-Worker-Allowed', '/');
+  }
   res.setHeader('ETag', asset.etag);
   if (asset.gzip || asset.br) res.setHeader('Vary', 'Accept-Encoding');
 
@@ -844,8 +922,18 @@ app.use((req, res, next) => {
   if (req.path === '/') {
     if (serveCachedStatic(req, res, 'index.html')) return;
   }
-  if (cleanPath === 'assets/ebongiu.bundle.js' || cleanPath === 'assets/ebongiu.bundle.css' ||
-    cleanPath === 'assets/ebongiu.track.js' || cleanPath === 'kitty-shop.jpg') {
+  if (cleanPath === 'apple-touch-icon.png' || cleanPath === 'apple-touch-icon-precomposed.png') {
+    if (serveCachedStatic(req, res, 'icons/apple-touch-icon.png')) return;
+  }
+  if (
+    cleanPath === 'assets/ebongiu.bundle.js' ||
+    cleanPath === 'assets/ebongiu.bundle.css' ||
+    cleanPath === 'assets/ebongiu.track.js' ||
+    cleanPath === 'sw.js' ||
+    cleanPath === 'manifest.webmanifest' ||
+    cleanPath === 'kitty-shop.jpg' ||
+    /^icons\/(?:apple-touch-icon|icon-192|icon-512|icon-maskable-192|icon-maskable-512)\.png$/.test(cleanPath)
+  ) {
     if (serveCachedStatic(req, res, cleanPath)) return;
   }
   if ((HAS_ESBUILD && BLOCKED_RAW_PATHS.has(cleanPath)) || BLOCKED_EXTENSIONS.test(cleanPath)) {
@@ -857,7 +945,7 @@ app.use((req, res, next) => {
 app.use(express.static(PUBLIC_DIR, {
   dotfiles: 'deny',
   setHeaders(res, filePath) {
-    if (/\.(html|js|css)$/.test(filePath)) res.setHeader('Cache-Control', 'no-cache');
+    if (/\.(html|js|css|webmanifest)$/i.test(filePath)) res.setHeader('Cache-Control', 'no-cache');
     else if (/\.(jpg|jpeg|png|webp|svg|ico)$/i.test(filePath)) res.setHeader('Cache-Control', 'public, max-age=604800');
   },
 }));
@@ -1385,6 +1473,12 @@ const RETENTION_CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000;
 const INTENT_RESPONSE_TTL_MS = 2 * 60 * 60 * 1000;
 const SHORT_INTENT_RETENTION_MS = 24 * 60 * 60 * 1000;
 const MAX_AUDIT_LOG_ENTRIES = 300;
+const MAX_RETAINED_SETTLED_ORDERS = 600;
+const MAX_RETAINED_ORDER_TX = 1000;
+const MAX_RETAINED_WALLET_TX = 600;
+const MAX_RETAINED_SETTLED_INTENTS = 500;
+const MAX_ACTIVE_SESSIONS = 200;
+const MEMORY_PRESSURE_RSS_BYTES = 320 * 1024 * 1024;
 const MAX_VISIBLE_ORDERS = 20;
 const MAX_ORDER_PAGE_DEPTH = 2;
 const PRUNABLE_TX_TYPES = new Set(['order_debit', 'order_hold', 'order_release', 'order_refund']);
@@ -1602,17 +1696,22 @@ function getWalletTxRetentionCutoffMs(nowMs = Date.now()) {
   return nowMs - WALLET_TX_RETENTION_MS;
 }
 
-function isSettledOrderSafeToPrune(order, cutoffMs) {
-  const ts = Date.parse(order?.createdAt || '');
-  if (!Number.isFinite(ts) || ts >= cutoffMs) return false;
-  if (!['completed', 'cancelled'].includes(order.status)) return false;
+function isSettledOrderEligibleForCompaction(order) {
+  if (!['completed', 'cancelled'].includes(order?.status)) return false;
   if (order.weatherDeletePending || order.requiresReview || order.refundPending || order.cancelRequested) return false;
   if (order.status === 'cancelled' && Number(order.refundedAmount || 0) < Number(order.sellPrice || 0)) return false;
   return true;
 }
 
+function isSettledOrderSafeToPrune(order, cutoffMs) {
+  const ts = Date.parse(order?.createdAt || '');
+  if (!Number.isFinite(ts) || ts >= cutoffMs) return false;
+  return isSettledOrderEligibleForCompaction(order);
+}
+
 // Keep Admin & CTV accounts, wallet balances, cumulative archived totals, 12-week weekly rollups, settings, and active orders permanently;
-// auto-rollup & prune settled orders/order-tx/intents/audit logs > 15 days, and wallet top-up/deduct records > 30 days.
+// auto-rollup & prune settled orders/order-tx/intents/audit logs > 15 days (or above safe hard caps to prevent DB/RAM bloat),
+// and wallet top-up/deduct records > 30 days (or above safe hard cap).
 function pruneExpiredData(nowMs = Date.now()) {
   if (!db) return { changed: false, removedOrders: 0, removedTransactions: 0, removedIntents: 0, removedAudit: 0, removedSessions: 0 };
   const cutoffMs = getRetentionCutoffMs(nowMs);
@@ -1625,9 +1724,12 @@ function pruneExpiredData(nowMs = Date.now()) {
   const keptOrders = [];
   const protectedIds = new Set();
   let archivedUpdated = false;
+  let keptSettledOrderCount = 0;
 
   for (const order of db.localOrders || []) {
-    if (isSettledOrderSafeToPrune(order, cutoffMs)) {
+    const eligible = isSettledOrderEligibleForCompaction(order);
+    const exceedOrderCap = eligible && keptSettledOrderCount >= MAX_RETAINED_SETTLED_ORDERS;
+    if (isSettledOrderSafeToPrune(order, cutoffMs) || exceedOrderCap) {
       const { revenue, cost, profit } = netOrderAmounts(order);
       const counted = !isFullyRefundedCancellation(order);
       if (counted || revenue !== 0 || cost !== 0) {
@@ -1679,6 +1781,7 @@ function pruneExpiredData(nowMs = Date.now()) {
       }
       continue;
     }
+    if (eligible) keptSettledOrderCount += 1;
     keptOrders.push(order);
     if (order?.id) protectedIds.add(order.id);
     if (order?.intentId) protectedIds.add(order.intentId);
@@ -1687,21 +1790,25 @@ function pruneExpiredData(nowMs = Date.now()) {
 
   const keptIntents = [];
   let strippedIntentResponses = 0;
+  let keptSettledIntentCount = 0;
   for (const intent of db.orderIntents || []) {
     const ts = Date.parse(intent?.createdAt || '');
+    const isUnprotectedSettled =
+      !['processing', 'uncertain'].includes(intent.status) &&
+      !intent.requiresReview &&
+      !protectedIds.has(intent.id);
     const isShortLivedRejected =
       Number.isFinite(ts) &&
       ts < shortIntentCutoffMs &&
       ['rejected', 'confirmation_required'].includes(intent.status) &&
-      !intent.requiresReview &&
-      !protectedIds.has(intent.id);
+      isUnprotectedSettled;
     const oldSettled =
       Number.isFinite(ts) &&
       ts < cutoffMs &&
-      !['processing', 'uncertain'].includes(intent.status) &&
-      !intent.requiresReview &&
-      !protectedIds.has(intent.id);
-    if (isShortLivedRejected || oldSettled) continue;
+      isUnprotectedSettled;
+    const exceedIntentCap = isUnprotectedSettled && keptSettledIntentCount >= MAX_RETAINED_SETTLED_INTENTS;
+    if (isShortLivedRejected || oldSettled || exceedIntentCap) continue;
+    if (isUnprotectedSettled) keptSettledIntentCount += 1;
     if (intent.response && Number.isFinite(ts) && ts < intentResponseCutoffMs && intent.status === 'completed') {
       delete intent.response;
       strippedIntentResponses += 1;
@@ -1712,59 +1819,70 @@ function pruneExpiredData(nowMs = Date.now()) {
   const removedIntents = (db.orderIntents?.length || 0) - keptIntents.length;
 
   const keptTransactions = [];
+  let keptOrderTxCount = 0;
+  let keptWalletTxCount = 0;
   for (const tx of db.transactions || []) {
     const ts = Date.parse(tx?.createdAt || '');
-    const isOldOrderTx =
-      Number.isFinite(ts) &&
-      ts < cutoffMs &&
+    const isUnprotectedOrderTx =
       PRUNABLE_TX_TYPES.has(tx?.type) &&
       !protectedIds.has(tx.id) &&
       (!tx.intentId || !protectedIds.has(tx.intentId)) &&
       (!tx.orderId || !protectedIds.has(tx.orderId));
-    if (isOldOrderTx) {
-      const txWeek = getVnMondayWeekRange(null, ts);
-      const gWeek = ensureGlobalWeekBucket(txWeek);
-      gWeek.transactionCount += 1;
+    const isOldOrderTx = Number.isFinite(ts) && ts < cutoffMs && isUnprotectedOrderTx;
+    const exceedOrderTxCap = isUnprotectedOrderTx && keptOrderTxCount >= MAX_RETAINED_ORDER_TX;
+    if (isOldOrderTx || exceedOrderTxCap) {
+      const txWeek = Number.isFinite(ts) ? getVnMondayWeekRange(null, ts) : null;
+      if (txWeek) {
+        const gWeek = ensureGlobalWeekBucket(txWeek);
+        gWeek.transactionCount += 1;
+      }
       const txOwner = userMap.get(tx.userId);
       if (txOwner && txOwner.role === 'ctv') {
         const uArch = (txOwner.archivedStats ??= createUserArchivedStats());
         uArch.prunedOrderSpent = Number(uArch.prunedOrderSpent || 0) - Number(tx.amount || 0);
-        const uWeek = ensureUserWeekBucket(txOwner, txWeek);
-        uWeek.spent = Number(uWeek.spent || 0) - Number(tx.amount || 0);
-        uWeek.transactionCount += 1;
+        if (txWeek) {
+          const uWeek = ensureUserWeekBucket(txOwner, txWeek);
+          uWeek.spent = Number(uWeek.spent || 0) - Number(tx.amount || 0);
+          uWeek.transactionCount += 1;
+        }
       }
       archivedUpdated = true;
       continue;
     }
-    const isOldWalletTx =
-      Number.isFinite(ts) &&
-      ts < walletCutoffMs &&
-      WALLET_TX_TYPES.has(tx?.type);
-    if (isOldWalletTx) {
-      const txWeek = getVnMondayWeekRange(null, ts);
+    const isWalletTx = WALLET_TX_TYPES.has(tx?.type);
+    const isOldWalletTx = Number.isFinite(ts) && ts < walletCutoffMs && isWalletTx;
+    const exceedWalletTxCap = isWalletTx && keptWalletTxCount >= MAX_RETAINED_WALLET_TX;
+    if (isOldWalletTx || exceedWalletTxCap) {
+      const txWeek = Number.isFinite(ts) ? getVnMondayWeekRange(null, ts) : null;
       const amt = Number(tx.amount || 0);
       const topupAdd = tx.type === 'admin_topup' && amt > 0 ? amt : 0;
       const deductAdd = tx.type === 'admin_deduct' && amt < 0 ? Math.abs(amt) : 0;
       const gArch = (db.settings.archivedStats ??= createGlobalArchivedStats());
       gArch.totalTopup = Number(gArch.totalTopup || 0) + topupAdd;
       gArch.totalDeduct = Number(gArch.totalDeduct || 0) + deductAdd;
-      const gWeek = ensureGlobalWeekBucket(txWeek);
-      gWeek.totalTopup = Number(gWeek.totalTopup || 0) + topupAdd;
-      gWeek.totalDeduct = Number(gWeek.totalDeduct || 0) + deductAdd;
-      gWeek.transactionCount += 1;
+      if (txWeek) {
+        const gWeek = ensureGlobalWeekBucket(txWeek);
+        gWeek.totalTopup = Number(gWeek.totalTopup || 0) + topupAdd;
+        gWeek.totalDeduct = Number(gWeek.totalDeduct || 0) + deductAdd;
+        gWeek.transactionCount += 1;
+      }
       const txOwner = userMap.get(tx.userId);
       if (txOwner && txOwner.role === 'ctv') {
         const uArch = (txOwner.archivedStats ??= createUserArchivedStats());
         uArch.totalTopup = Number(uArch.totalTopup || 0) + topupAdd;
         uArch.totalDeduct = Number(uArch.totalDeduct || 0) + deductAdd;
-        const uWeek = ensureUserWeekBucket(txOwner, txWeek);
-        uWeek.topup = Number(uWeek.topup || 0) + topupAdd;
-        uWeek.deduct = Number(uWeek.deduct || 0) + deductAdd;
-        uWeek.transactionCount += 1;
+        if (txWeek) {
+          const uWeek = ensureUserWeekBucket(txOwner, txWeek);
+          uWeek.topup = Number(uWeek.topup || 0) + topupAdd;
+          uWeek.deduct = Number(uWeek.deduct || 0) + deductAdd;
+          uWeek.transactionCount += 1;
+        }
       }
       archivedUpdated = true;
       continue;
     }
+    if (PRUNABLE_TX_TYPES.has(tx?.type)) keptOrderTxCount += 1;
+    else if (isWalletTx) keptWalletTxCount += 1;
     keptTransactions.push(tx);
   }
   const removedTransactions = (db.transactions?.length || 0) - keptTransactions.length;
@@ -1782,8 +1900,18 @@ function pruneExpiredData(nowMs = Date.now()) {
   const removedAudit = (db.auditLog?.length || 0) - keptAudit.length;
 
   let removedSessions = 0;
+  const liveSessions = [];
   for (const [tok, sess] of Object.entries(db.sessions || {})) {
-    if (!sess || !Number.isFinite(sess.createdAt) || nowMs - Number(sess.createdAt) > SESSION_TTL_MS) {
+    if (isSessionExpired(sess, nowMs)) {
+      delete db.sessions[tok];
+      removedSessions += 1;
+    } else {
+      liveSessions.push([tok, Number(sess.createdAt)]);
+    }
+  }
+  if (liveSessions.length > MAX_ACTIVE_SESSIONS) {
+    liveSessions.sort((a, b) => a[1] - b[1]);
+    for (const [tok] of liveSessions.slice(0, liveSessions.length - MAX_ACTIVE_SESSIONS)) {
       delete db.sessions[tok];
       removedSessions += 1;
     }
@@ -1977,6 +2105,42 @@ function pruneMonitorRuntimeMaps(now = Date.now()) {
   }
   for (const [k, v] of orderTrackLimits) {
     if (!v || now >= v.resetAt) orderTrackLimits.delete(k);
+  }
+  for (const [k, until] of assetProxyMissCache) {
+    if (now >= until) assetProxyMissCache.delete(k);
+  }
+  for (const counter of [
+    globalIpLimiter, authUserLimiter, unauthStaticIpLimiter, pingIpLimiter,
+    abuseStrikeCounter, loginIpLimiter, loginAccountFailures, loginAuditThrottle,
+    assetMissIpLimiter, refreshUserLimiter, manualOrderRefreshWindow, settlementUserLimiter,
+  ]) {
+    counter.prune(now);
+  }
+  // Evict stale idle order & catalog response caches so long-running uptime keeps RAM flat
+  if (orderCache?.streams instanceof Map) {
+    for (const [idx, stream] of orderCache.streams) {
+      if (stream && !stream.pending && now - (stream.at || 0) > 10 * 60 * 1000) {
+        orderCache.streams.delete(idx);
+      }
+    }
+  }
+  if (orderCache?.result && !orderCache.pending && now - (orderCache.fetchedAt || 0) > 10 * 60 * 1000) {
+    orderCache.result = null;
+  }
+  if (catalogResponseCache.size > 0 && now - (catalogCache.timestamp || 0) > 15 * 60 * 1000) {
+    catalogResponseCache.clear();
+  }
+  // RAM pressure circuit breaker (keeps Render Free 512MB container comfortably below OOM)
+  const rssBytes = typeof process.memoryUsage === 'function' ? process.memoryUsage().rss : 0;
+  if (rssBytes > MEMORY_PRESSURE_RSS_BYTES) {
+    assetProxyCache.clear();
+    assetProxyBytes = 0;
+    assetProxyMissCache.clear();
+    catalogResponseCache.clear();
+    orderCache = {};
+    orderTrackCache.clear();
+    lookupPages.clear();
+    searchResults.clear();
   }
 }
 
@@ -2911,9 +3075,9 @@ function limitInteractive(req, res, next) {
 function rememberCustomer(userId, customer) {
   const key = `${userId}:${customer.customerId}`;
   chosenCustomers.set(key, { customer, until: Date.now() + 30 * 60000 });
-  if (chosenCustomers.size > 10000) {
+  if (chosenCustomers.size > 1000) {
     for (const [id, entry] of chosenCustomers) if (entry.until < Date.now()) chosenCustomers.delete(id);
-    if (chosenCustomers.size > 10000) chosenCustomers.delete(chosenCustomers.keys().next().value);
+    if (chosenCustomers.size > 1000) chosenCustomers.delete(chosenCustomers.keys().next().value);
   }
   return customer;
 }
@@ -3807,17 +3971,20 @@ function requestProfileDetailByWebSocket(suid, timeoutMs = 3500) {
 // ============================================================================
 // AUTH & STRICT WALLET ENFORCEMENT MIDDLEWARE
 // ============================================================================
-function getAuthUser(req) {
+function getAuthSession(req) {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
   if (!token || !db.sessions[token]) return null;
   const sessionData = db.sessions[token];
-  if (sessionData.authVersion !== AUTH_VERSION || !Number.isFinite(sessionData.createdAt) ||
-    Date.now() - sessionData.createdAt > SESSION_TTL_MS) return null;
+  if (isSessionExpired(sessionData)) return null;
   const userId = sessionData.userId;
   const user = db.users.find((u) => u.id === userId);
   if (!user || user.isLocked) return null;
-  return user;
+  return { token, sessionData, user };
+}
+
+function getAuthUser(req) {
+  return getAuthSession(req)?.user || null;
 }
 
 const MAINTENANCE_MESSAGE = 'Hệ thống ebongiu đang bảo trì';
@@ -4030,6 +4197,7 @@ app.get('/api/ping', (req, res) => {
     maintenance: isMaintenanceActive(),
     pricingVersion: settingsVersion,
     updateVersion: Number(db?.settings?.clientUpdateVersion || 0),
+    assetVersion: getAssetBuildVersion(),
     ts: Date.now(),
   });
 });
@@ -4182,28 +4350,48 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
   }
 
   const token = crypto.randomBytes(32).toString('hex');
+  const nowMs = Date.now();
+  const remember24h = Boolean(req.body?.remember24h);
   for (const [oldToken, session] of Object.entries(db.sessions)) {
-    if (Date.now() - Number(session.createdAt || 0) > SESSION_TTL_MS) delete db.sessions[oldToken];
+    if (isSessionExpired(session, nowMs)) delete db.sessions[oldToken];
   }
   const ownSessions = Object.entries(db.sessions).filter(([, session]) => session.userId === user.id).sort((a, b) => a[1].createdAt - b[1].createdAt);
   while (ownSessions.length >= 5) delete db.sessions[ownSessions.shift()[0]];
-  db.sessions[token] = { userId: user.id, createdAt: Date.now(), authVersion: AUTH_VERSION };
-  user.lastSeenAt = new Date().toISOString();
+  const sessionRecord = remember24h
+    ? {
+        userId: user.id,
+        createdAt: nowMs,
+        authVersion: AUTH_VERSION,
+        remember24h: true,
+        vnDay: getMonitorVnDayKey(nowMs),
+        expiresAt: getEndOfVnDayTimestamp(nowMs),
+      }
+    : {
+        userId: user.id,
+        createdAt: nowMs,
+        authVersion: AUTH_VERSION,
+      };
+  db.sessions[token] = sessionRecord;
+  user.lastSeenAt = new Date(nowMs).toISOString();
   req.user = user;
-  req.auditDetails = { username: user.username };
+  req.auditDetails = { username: user.username, remember24h };
   req.needsSave = true;
 
   res.json({
     success: true,
     message: 'Đăng nhập thành công',
     token,
+    remember24h,
+    sessionExpiresAt: sessionRecord.expiresAt || (nowMs + SESSION_TTL_MS),
+    sessionVnDay: sessionRecord.vnDay || getMonitorVnDayKey(nowMs),
     updateVersion: Number(db?.settings?.clientUpdateVersion || 0),
     user: { ...sanitizeUser(user), pendingReviewCount: getPendingReviewSummary(user.id).pendingReviewCount },
   });
 }));
 
 app.get('/api/auth/me', (req, res) => {
-  const user = getAuthUser(req);
+  const auth = getAuthSession(req);
+  const user = auth?.user || null;
   if (!user) {
     return res.status(401).json({ success: false, message: 'Chưa đăng nhập' });
   }
@@ -4229,9 +4417,13 @@ app.get('/api/auth/me', (req, res) => {
   touchUserLastSeen(user);
   req.clientInfo = classifyClientInfo(req);
   if (user.role === 'ctv') trackCtvClientPresence(user, req.clientInfo, req);
+  const sess = auth.sessionData;
   res.json({
     success: true,
     maintenance: isMaintenanceActive(),
+    remember24h: Boolean(sess?.remember24h),
+    sessionExpiresAt: Number.isFinite(sess?.expiresAt) ? sess.expiresAt : (Number(sess?.createdAt || Date.now()) + SESSION_TTL_MS),
+    sessionVnDay: sess?.vnDay || getMonitorVnDayKey(Date.now()),
     updateVersion: Number(db?.settings?.clientUpdateVersion || 0),
     user: { ...sanitizeUser(user), pendingReviewCount: getPendingReviewSummary(user.id).pendingReviewCount },
   });
@@ -5088,10 +5280,10 @@ app.post('/api/customer/search-ingame', requireAuth, limitInteractive, async (re
       PhotoID: Number(p.PhotoID) || 0, FriendStatusType: Number(p.FriendStatusType) || 0,
       Online_Status: String(p.Online_Status || ''), LastLogin: String(p.LastLogin || ''),
     }));
-    if (searchResults.size > 1000) {
+    if (searchResults.size > 250) {
       const now = Date.now();
       for (const [k, v] of searchResults) if (v.until <= now) searchResults.delete(k);
-      if (searchResults.size > 1000) searchResults.delete(searchResults.keys().next().value);
+      if (searchResults.size > 250) searchResults.delete(searchResults.keys().next().value);
     }
     searchResults.set(req.user.id, { profiles, until: Date.now() + 10 * 60000 });
     req.auditDetails = { nickname: nickname.trim(), resultCount: profiles.length };
@@ -7930,8 +8122,7 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
   const nowSessionMs = Date.now();
   for (const sess of Object.values(db.sessions || {})) {
     const uid = typeof sess === 'string' ? sess : sess?.userId;
-    const valid = sess && sess.authVersion === AUTH_VERSION && Number.isFinite(sess.createdAt) && (nowSessionMs - Number(sess.createdAt) <= SESSION_TTL_MS);
-    if (uid && valid) {
+    if (uid && !isSessionExpired(sess, nowSessionMs)) {
       activeSessionsByCtv.set(uid, (activeSessionsByCtv.get(uid) || 0) + 1);
     }
   }
