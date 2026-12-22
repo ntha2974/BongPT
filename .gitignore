@@ -11,6 +11,8 @@ coverage/
 .DS_Store
 Thumbs.db
 .local-tools/
+tracking/dist/
+.wrangler/
 release/
 *-backup-*.json
 .vscode/settings.json

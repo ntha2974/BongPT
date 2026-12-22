@@ -1,0 +1,12 @@
+{
+  "name": "ebongiu-track",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": { "directory": "./dist" },
+  "observability": { "enabled": false },
+  "ratelimits": [
+    { "name": "TRACK_LIMIT", "namespace_id": "437602", "simple": { "limit": 45, "period": 60 } }
+  ]
+}

@@ -2785,14 +2785,20 @@ test('all CTV and Admin order pages cap displayed orders at 20 and reveal contac
     assert.equal(catFiltered.length, 20);
 
     const catHtml = context.renderOrderCategoryPageHtml('buff_tim');
-    assert.match(catHtml, /Nếu bạn muốn theo dõi thêm đơn khác, vui lòng liên hệ Admin/);
+    assert.match(catHtml, /Nếu bạn muốn theo dõi thêm đơn khác, vui lòng .*ấn vào đây/);
+    assert.match(catHtml, /https:\/\/zalo\.me\/84911872908/);
+    assert.match(catHtml, /id="btnManualReloadOrders"/);
+    assert.match(catHtml, /Tải dữ liệu mới/);
     assert.doesNotMatch(catHtml, /Xem thêm đơn/);
 
     const histRowsHtml = context.renderOrderHistoryTbodyHtml();
     assert.equal((histRowsHtml.match(/<tr>/g) || []).length, 20);
 
     const histHtml = context.renderOrderHistoryHtml();
-    assert.match(histHtml, /Nếu bạn muốn theo dõi thêm đơn khác, vui lòng liên hệ Admin/);
+    assert.match(histHtml, /Nếu bạn muốn theo dõi thêm đơn khác, vui lòng .*ấn vào đây/);
+    assert.match(histHtml, /https:\/\/zalo\.me\/84911872908/);
+    assert.match(histHtml, /id="btnManualReloadOrders"/);
+    assert.match(histHtml, /Tải dữ liệu mới/);
 
     assert.equal(state.hasScrolledOrderList, false);
     context.revealOrderLimitNotice();
@@ -3386,4 +3392,141 @@ test('upgraded admin monitor tracks per-CTV daily activity, top-up history, wall
   assert.match(rendered, /Lịch sử nạp ví/);
   assert.doesNotMatch(rendered, /<img|<script/);
   assert.match(rendered, /&lt;script&gt;xss\(\)&lt;\/script&gt;/);
+});
+
+test('order tracking generates HMAC Cloudflare/local links for 5 categories, isolates production, and serves sanitized local dev tracking', async t => {
+  const mkUpstream = () => async (url) => {
+    const u = new URL(url);
+    if (u.pathname === '/api/buff-tim-orders') {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          success: true,
+          data: {
+            data: [{
+              id: 501, status: 'assigned', is_active: true, total_cnt: 1000, completed_cnt: 350, sending_cnt: 5,
+              failed_cnt: 9, total_price: 20000, created_at: '2026-12-20T09:00:00+07:00',
+              customer: { id: 1, nickname: 'BeBong', suid: 'SECRET-SUID-501', role_id: 'SECRET-ROLE-501' },
+              game_profile: { nickname: 'BeBong', region: 'vn1', achievement_level: 25, user_likes: 4321 },
+            }],
+            total: 1,
+          },
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true, data: { data: [], total: 0 } }) };
+  };
+
+  // 1. Local dev mode: emits /track/order/<token>, verifies HMAC, strips secrets
+  const localSrv = await startTestServer(t, mkUpstream(), {
+    seed(data) {
+      data.localOrders.push(
+        { id: 'lo-tim', remoteOrderId: 501, category: 'buff_tim', categoryName: 'Buff Tim', summary: 'Buff 1.000 Tim', sellPrice: 25000, costPrice: 20000, placedBy: { id: 'seller', name: 'Seller', role: 'ctv' }, status: 'assigned', isActive: true, totalCnt: 1000, completedCnt: 350, createdAt: '2026-12-20T09:00:00Z' },
+        { id: 'lo-fruit', remoteOrderId: 601, category: 'fruit_coin', categoryName: 'Xu nông trại', summary: 'Gói Xu', sellPrice: 25000, costPrice: 20000, placedBy: { id: 'seller', name: 'Seller', role: 'ctv' }, status: 'assigned', isActive: true, totalCnt: 100, completedCnt: 0, createdAt: '2026-12-20T08:00:00Z' },
+      );
+    },
+  });
+  const sellerTok = (await localSrv.login('seller', 'seller-test-password')).body.token;
+  const ordRes = await localSrv.request('/api/orders?category=buff_tim&paged=1&depth=2', 'GET', sellerTok);
+  assert.equal(ordRes.status, 200);
+  const trackUrl = ordRes.body.orders[0].customerTrackUrl;
+  assert.match(trackUrl, /^\/track\/order\/bt_501_[A-Za-z0-9_-]{32}$/);
+
+  const fruitRes = await localSrv.request('/api/orders?category=fruit_all&paged=1&depth=2', 'GET', sellerTok);
+  assert.equal(fruitRes.body.orders[0].customerTrackUrl, undefined);
+
+  const tok = trackUrl.split('/').pop();
+  assert.equal((await localSrv.request('/api/public/order-track/bt_501_' + 'x'.repeat(32))).status, 404);
+  const pubRes = await localSrv.request('/api/public/order-track/' + tok);
+  assert.equal(pubRes.status, 200);
+  assert.equal(pubRes.body.order.completedCnt, 350);
+  assert.equal(pubRes.body.order.customer.nickname, 'BeBong');
+  const rawPub = JSON.stringify(pubRes.body).toLowerCase();
+  for (const s of ['secret-suid', 'secret-role', '20000', '25000', 'failed_cnt', 'hoannguyen']) {
+    assert.equal(rawPub.includes(s), false, `local order-track leaked ${s}`);
+  }
+
+  // Client table renders tracking link button for CTV on trackable categories and history
+  const { context, state } = createClient();
+  state.user = { id: 'seller', name: 'Seller', role: 'ctv', balance: 50000 };
+  state.catalogData = { systemStatus: { buff_tim: true, fruit_coin: true }, catalog: { buff_tim: [] } };
+  state.orders = ordRes.body.orders;
+  const timPageHtml = context.renderOrderCategoryPageHtml('buff_tim');
+  assert.match(timPageHtml, /data-copy-order-track="\/track\/order\/bt_501_/);
+  assert.match(timPageHtml, /Tạo \/ Copy link/);
+  const histHtml = context.renderOrderHistoryHtml();
+  assert.match(histHtml, /data-copy-order-track="\/track\/order\/bt_501_/);
+
+  // 2. Production mode with TRACK_ORIGIN: emits Cloudflare Worker /o/#<token> and blocks Render public tracking routes
+  const prodSrv = await startTestServer(t, mkUpstream(), {
+    env: { RENDER: 'true', RENDER_EXTERNAL_HOSTNAME: 'bongpt-a9sh.onrender.com' },
+    seed(data) {
+      data.localOrders.push({
+        id: 'lo-tim-p', remoteOrderId: 501, category: 'buff_tim', categoryName: 'Buff Tim', summary: 'Buff 1.000 Tim',
+        sellPrice: 25000, costPrice: 20000, placedBy: { id: 'seller', name: 'Seller', role: 'ctv' },
+        status: 'assigned', isActive: true, totalCnt: 1000, completedCnt: 350, createdAt: '2026-12-20T09:00:00Z',
+      });
+    },
+  });
+  const prodSeller = (await prodSrv.login('seller', 'seller-test-password')).body.token;
+  const prodOrd = await prodSrv.request('/api/orders?category=buff_tim&paged=1&depth=2', 'GET', prodSeller);
+  assert.match(prodOrd.body.orders[0].customerTrackUrl, /^https:\/\/ebongiu-track\.ebongiu-pt\.workers\.dev\/o\/#bt_501_[A-Za-z0-9_-]{32}$/);
+  assert.equal((await prodSrv.request('/api/public/order-track/' + tok)).status, 404);
+  const trackPageResp = await fetch(`${prodSrv.base}/track/order/${tok}`);
+  assert.equal(trackPageResp.status, 404);
+});
+
+test('manual "Tải dữ liệu mới" syncs live HoanNguyen progress at depth=2, blocks rapid spam with 429, and strictly isolates CTV orders', async t => {
+  let upstreamCalls = 0;
+  let remoteCompleted = 100;
+  const server = await startTestServer(t, async (url) => {
+    const u = new URL(url);
+    if (u.pathname === '/api/buff-tim-orders') {
+      upstreamCalls += 1;
+      const isActiveGroup = u.searchParams.get('status_group') === 'active';
+      const rows = isActiveGroup ? [
+        { id: 701, status: 'assigned', is_active: true, total_cnt: 500, completed_cnt: remoteCompleted, customer: { nickname: 'KhachCTV1', suid: '111' } },
+        { id: 702, status: 'assigned', is_active: true, total_cnt: 500, completed_cnt: 450, customer: { nickname: 'KhachCTV2', suid: '222' } },
+        { id: 703, status: 'assigned', is_active: true, total_cnt: 500, completed_cnt: 200, customer: { nickname: 'KhachAdmin', suid: '333' } },
+      ] : [];
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { data: rows, total: rows.length, last_page: 1 } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true, data: { data: [], total: 0, last_page: 1 } }) };
+  }, {
+    seed(data) {
+      data.users.push({ id: 'seller2', username: 'seller2', password: 'seller2-test-password', role: 'ctv', name: 'Seller Two', balance: 50000 });
+      data.localOrders.push(
+        { id: 'o1', remoteOrderId: 701, category: 'buff_tim', categoryName: 'Buff Tim', summary: 'Buff 500 Tim', sellPrice: 12000, costPrice: 10000, placedBy: { id: 'seller', name: 'Seller', role: 'ctv' }, status: 'assigned', isActive: true, totalCnt: 500, completedCnt: 100, createdAt: '2026-12-20T10:00:00Z' },
+        { id: 'o2', remoteOrderId: 702, category: 'buff_tim', categoryName: 'Buff Tim', summary: 'Buff 500 Tim', sellPrice: 12000, costPrice: 10000, placedBy: { id: 'seller2', name: 'Seller Two', role: 'ctv' }, status: 'assigned', isActive: true, totalCnt: 500, completedCnt: 50, createdAt: '2026-12-20T10:05:00Z' },
+      );
+    },
+  });
+
+  const ctv1 = (await server.login('seller', 'seller-test-password')).body.token;
+  const ctv2 = (await server.login('seller2', 'seller2-test-password')).body.token;
+
+  // Initial load at depth=2: CTV1 sees ONLY order #701 (never #702 of CTV2 or #703 of Admin!)
+  const first = await server.request('/api/orders?category=buff_tim&paged=1&depth=2', 'GET', ctv1);
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.orders.map(o => o.remoteOrderId), [701]);
+  assert.equal(first.body.orders[0].completedCnt, 100);
+
+  const ctv2Res = await server.request('/api/orders?category=buff_tim&paged=1&depth=2', 'GET', ctv2);
+  assert.deepEqual(ctv2Res.body.orders.map(o => o.remoteOrderId), [702]);
+
+  // Upstream progress advances; clicking "Tải dữ liệu mới" (refresh=1&manual=1) at depth=2 MUST fetch fresh progress!
+  remoteCompleted = 320;
+  const manual1 = await server.request('/api/orders?category=buff_tim&paged=1&depth=2&refresh=1&manual=1', 'GET', ctv1);
+  assert.equal(manual1.status, 200);
+  assert.equal(manual1.body.orders[0].completedCnt, 320);
+  assert.equal(manual1.body.cooldownSec, 15);
+  assert.ok(manual1.body.syncedAt);
+
+  // Immediate spam retry of manual=1 MUST be rejected with 429 REFRESH_COOLDOWN and 0 extra upstream calls!
+  const callsBeforeSpam = upstreamCalls;
+  const spam = await server.request('/api/orders?category=buff_tim&paged=1&depth=2&refresh=1&manual=1', 'GET', ctv1);
+  assert.equal(spam.status, 429);
+  assert.equal(spam.body.code, 'REFRESH_COOLDOWN');
+  assert.ok(spam.body.retryAfterSec >= 1);
+  assert.equal(upstreamCalls, callsBeforeSpam, 'Blocked manual refresh spam must make 0 upstream calls');
 });

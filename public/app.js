@@ -24,6 +24,9 @@ const state = {
   ordersWarning: '',
   loadingCatalog: false,
   loadingOrders: false,
+  lastOrdersSyncAt: null,
+  ordersManualCooldownUntil: 0,
+  ordersManualRefreshing: false,
   lastOrdersSig: '',
   lastCatalogSig: '',
   remoteSummaries: {},
@@ -118,7 +121,80 @@ const VIEW_TITLES = {
 };
 
 const MAX_VISIBLE_ORDERS = 20;
-const ORDER_LIMIT_CONTACT_TEXT = 'Nếu bạn muốn theo dõi thêm đơn khác, vui lòng liên hệ Admin';
+const ORDER_LIMIT_CONTACT_TEXT = 'Nếu bạn muốn theo dõi thêm đơn khác, vui lòng ấn vào đây';
+const ADMIN_ZALO_URL = 'https://zalo.me/84911872908';
+const TRACKABLE_ORDER_CATEGORIES = new Set(['buff_tim', 'buff_sao', 'buff_fan', 'guestbook', 'buff_luot_xem']);
+const ZALO_ICON_SVG = '<svg class="zalo-icon-svg" width="22" height="22" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#0068FF"/><text x="14" y="18.2" text-anchor="middle" fill="#FFFFFF" font-family="Arial,sans-serif" font-weight="800" font-size="9.5" letter-spacing="-0.2">Zalo</text></svg>';
+
+function renderOrderLimitNoticeHtml() {
+  return `
+    <div class="order-limit-notice ${state.hasScrolledOrderList ? 'is-visible' : ''}" id="orderLimitNotice" role="note">
+      <span class="order-limit-notice-content">
+        <span class="order-limit-notice-text">📌 Nếu bạn muốn theo dõi thêm đơn khác, vui lòng <a href="${ADMIN_ZALO_URL}" target="_blank" rel="noopener noreferrer" class="order-limit-zalo-text-link">ấn vào đây</a></span>
+        <a href="${ADMIN_ZALO_URL}" target="_blank" rel="noopener noreferrer" class="order-limit-zalo-icon-link" title="Mở Zalo Admin (0911 872 908)" aria-label="Mở Zalo liên hệ Admin">${ZALO_ICON_SVG}</a>
+      </span>
+    </div>
+  `;
+}
+
+function getOrdersManualCooldownLeftSec() {
+  return Math.max(0, Math.ceil((Number(state.ordersManualCooldownUntil || 0) - Date.now()) / 1000));
+}
+
+function formatSyncTimeVi(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+let manualCooldownTimer = null;
+function syncManualReloadButtonUI() {
+  if (typeof document === 'undefined') return;
+  const left = getOrdersManualCooldownLeftSec();
+  const busy = Boolean(state.ordersManualRefreshing);
+  const btn = document.getElementById('btnManualReloadOrders');
+  if (btn) {
+    btn.disabled = busy || left > 0;
+    btn.textContent = busy
+      ? '⏳ Đang tải...'
+      : left > 0
+      ? `⏳ Chờ ${left}s...`
+      : '↻ Tải dữ liệu mới';
+  }
+  const topBtn = document.getElementById('btnRefreshCatPage');
+  if (topBtn) {
+    topBtn.disabled = busy || left > 0;
+    topBtn.textContent = busy
+      ? '↻ Đang tải...'
+      : left > 0
+      ? `↻ Chờ ${left}s...`
+      : '↻ Làm mới dữ liệu';
+  }
+}
+
+function startOrdersManualCooldown(seconds) {
+  const sec = Math.max(1, Math.round(Number(seconds) || (state.user?.role === 'admin' ? 5 : 15)));
+  const target = Date.now() + sec * 1000;
+  if (target > state.ordersManualCooldownUntil) {
+    state.ordersManualCooldownUntil = target;
+  }
+  syncManualReloadButtonUI();
+  if (manualCooldownTimer && typeof clearTimeout === 'function') {
+    clearTimeout(manualCooldownTimer);
+    manualCooldownTimer = null;
+  }
+  const tick = () => {
+    manualCooldownTimer = null;
+    syncManualReloadButtonUI();
+    if (getOrdersManualCooldownLeftSec() > 0 && state.user && typeof setTimeout === 'function') {
+      manualCooldownTimer = setTimeout(tick, 1000);
+    }
+  };
+  if (typeof setTimeout === 'function') {
+    manualCooldownTimer = setTimeout(tick, 1000);
+  }
+}
 
 const ORDER_VIEWS = [
   'farm_gift',
@@ -282,7 +358,11 @@ async function apiFetch(url, method = 'GET', body = null, timeoutMs = 0) {
   }
   if (!data || typeof data !== 'object') throw new Error('Máy chủ chưa trả về dữ liệu. Vui lòng thử lại.');
   if (!res.ok && !data.needs_confirmation) {
-    throw Object.assign(new Error(data.message || `Lỗi kết nối (${res.status})`), { code: data.code, status: res.status });
+    throw Object.assign(new Error(data.message || `Lỗi kết nối (${res.status})`), {
+      code: data.code,
+      status: res.status,
+      retryAfterSec: data.retryAfterSec,
+    });
   }
   if (data.pageInfo) data.listUrl = data.nextPath || url;
   return data;
@@ -560,6 +640,13 @@ function clearAuthState() {
   state.orderProgressFilter = 'all';
   state.loadingCatalog = false;
   state.loadingOrders = false;
+  state.lastOrdersSyncAt = null;
+  state.ordersManualCooldownUntil = 0;
+  state.ordersManualRefreshing = false;
+  if (manualCooldownTimer && typeof clearTimeout === 'function') {
+    clearTimeout(manualCooldownTimer);
+    manualCooldownTimer = null;
+  }
   state.lastOrdersSig = '';
   state.lastCatalogSig = '';
   state.lastScopeSyncAt = {};
@@ -895,7 +982,7 @@ async function loadCatalog(forceRefresh = false, scope = '', timeoutMs = 6500, o
 // LOAD ORDERS & ADMIN OVERVIEW
 // ============================================================================
 let orderRequestVersion = 0;
-async function loadOrders(forceRefresh = false, timeoutMs = 6500, _options = {}) {
+async function loadOrders(forceRefresh = false, timeoutMs = 6500, options = {}) {
   if (!state.user) return false;
   const requestToken = state.token;
   const view = state.currentView;
@@ -906,6 +993,7 @@ async function loadOrders(forceRefresh = false, timeoutMs = 6500, _options = {})
   const category = view === 'fruit_coin' ? 'fruit_all' : ORDER_VIEWS.includes(view) ? view : 'all';
   const qs = new URLSearchParams({ category, paged: '1', depth: String(targetDepth) });
   if (forceRefresh) qs.set('refresh', '1');
+  if (forceRefresh && options?.manual) qs.set('manual', '1');
   if (view !== 'dashboard' && state.orderSearch.trim()) qs.set('q', state.orderSearch.trim());
   if (ORDER_VIEWS.includes(view)) { qs.set('active', state.orderActiveFilter); qs.set('progress', state.orderProgressFilter); }
   state.loadingOrders = true;
@@ -915,8 +1003,9 @@ async function loadOrders(forceRefresh = false, timeoutMs = 6500, _options = {})
       state.ordersMore = false;
       state.ordersCapped = Boolean(r.cappedAtLimit);
       state.orderStats = r.orderStats || null;
+      if (r.syncedAt) state.lastOrdersSyncAt = r.syncedAt;
       const nextOrders = (r.orders || []).slice(0, MAX_VISIBLE_ORDERS);
-      const sig = `${nextOrders.length}:${nextOrders.map(o => `${o.id}:${o.status}:${o.isActive}:${o.completedCnt}:${o.sendingCnt}:${o.failedCnt}:${o.cancelRequested ? 1 : 0}:${o.weatherDeleteAt || ''}`).join('|')}`;
+      const sig = `${nextOrders.length}:${nextOrders.map(o => `${o.id}:${o.status}:${o.isActive}:${o.completedCnt}:${o.sendingCnt}:${o.failedCnt}:${o.cancelRequested ? 1 : 0}:${o.weatherDeleteAt || ''}:${o.customerTrackUrl || ''}`).join('|')}`;
       const changed = sig !== state.lastOrdersSig;
       state.lastOrdersSig = sig;
       state.orders = nextOrders;
@@ -925,14 +1014,52 @@ async function loadOrders(forceRefresh = false, timeoutMs = 6500, _options = {})
       const activeCount = state.orderStats?.active_orders ?? state.orders.filter((o) => o.status !== 'completed' && o.isActive).length;
       const badge = document.getElementById('sidebarActiveOrdersCount');
       if (badge) { badge.hidden = category !== 'all'; badge.textContent = String(activeCount) + (state.orderStats?.partial ? '+' : ''); }
-      return changed;
+      return options?.returnMeta ? { ok: true, changed, partial: Boolean(r.partial), cooldownSec: r.cooldownSec, syncedAt: r.syncedAt } : changed;
     }
   } catch (err) {
+    if (options?.throwOnError) throw err;
     if (state.token === requestToken && version === orderRequestVersion) state.ordersWarning = 'Chưa cập nhật được danh sách đơn.';
   } finally {
     if (state.token === requestToken && version === orderRequestVersion) state.loadingOrders = false;
   }
-  return false;
+  return options?.returnMeta ? { ok: false, changed: false } : false;
+}
+
+async function handleManualOrdersReload(catKey = null) {
+  if (!state.user || state.ordersManualRefreshing) return;
+  const left = getOrdersManualCooldownLeftSec();
+  if (left > 0) {
+    showToast(`Vui lòng đợi ${left} giây trước khi bấm Tải dữ liệu mới.`);
+    syncManualReloadButtonUI();
+    return;
+  }
+  state.ordersManualRefreshing = true;
+  syncManualReloadButtonUI();
+  try {
+    const res = await loadOrders(true, 8500, { manual: true, returnMeta: true, throwOnError: true });
+    const cdSec = Number(res?.cooldownSec) || (state.user?.role === 'admin' ? 5 : 15);
+    startOrdersManualCooldown(cdSec);
+    if (res?.partial) {
+      showToast('Đã đồng bộ một phần dữ liệu đơn từ hệ thống nguồn.');
+    } else {
+      showToast('Đã tải dữ liệu đơn hàng mới nhất!');
+    }
+    if (!catKey || state.currentView === catKey) {
+      renderCurrentView();
+      syncManualReloadButtonUI();
+    }
+  } catch (err) {
+    if (err?.status === 429 || err?.code === 'REFRESH_COOLDOWN') {
+      startOrdersManualCooldown(Number(err?.retryAfterSec) || (state.user?.role === 'admin' ? 5 : 15));
+      showToast(err.message || 'Vui lòng đợi ít giây trước khi tải dữ liệu mới.');
+    } else {
+      startOrdersManualCooldown(5);
+      showToast(err?.message || 'Chưa tải được dữ liệu mới. Vui lòng thử lại sau ít giây.');
+    }
+  } finally {
+    state.ordersManualRefreshing = false;
+    syncManualReloadButtonUI();
+  }
 }
 
 let adminOverviewVersion = 0;
@@ -1405,10 +1532,14 @@ function renderOrderCategoryPageHtml(catKey) {
     }
 
     <div class="glass-panel">
-      <div class="panel-title-row">
-        <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+      <div class="panel-title-row" style="flex-wrap:wrap;gap:10px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <span class="panel-title-text">Quản lý đơn hàng</span>
           <span class="tool-note">(Hiển thị tối đa ${MAX_VISIBLE_ORDERS} đơn gần nhất)</span>
+          <button type="button" class="btn-frost btn-reload-orders" id="btnManualReloadOrders" ${state.ordersManualRefreshing || getOrdersManualCooldownLeftSec() > 0 ? 'disabled' : ''} title="Cập nhật dữ liệu đơn mới nhất từ nguồn (chống spam)">
+            ${state.ordersManualRefreshing ? '⏳ Đang tải...' : getOrdersManualCooldownLeftSec() > 0 ? `⏳ Chờ ${getOrdersManualCooldownLeftSec()}s...` : '↻ Tải dữ liệu mới'}
+          </button>
+          ${state.lastOrdersSyncAt ? `<span class="tool-note" style="font-size:11px;">Cập nhật: ${escapeHtml(formatSyncTimeVi(state.lastOrdersSyncAt))}</span>` : ''}
         </div>
         <button type="button" class="btn-violet" id="btnOpenAddOrderModal">
           + Thêm Đơn Hàng
@@ -1459,7 +1590,13 @@ function renderOrderCategoryPageHtml(catKey) {
               <th>TRẠNG THÁI</th>
               <th>BẬT/TẮT</th>
               <th>TẠO LÚC</th>
-              ${catKey === 'weather_buff' ? '<th>LINK</th>' : state.user?.role === 'admin' ? '<th>THAO TÁC</th>' : ''}
+              ${catKey === 'weather_buff'
+                ? '<th>LINK</th>'
+                : TRACKABLE_ORDER_CATEGORIES.has(catKey)
+                  ? `<th>${state.user?.role === 'admin' ? 'LINK / THAO TÁC' : 'LINK THEO DÕI'}</th>`
+                  : state.user?.role === 'admin'
+                    ? '<th>THAO TÁC</th>'
+                    : ''}
             </tr>
           </thead>
           <tbody id="catOrdersTbody">
@@ -1467,9 +1604,7 @@ function renderOrderCategoryPageHtml(catKey) {
           </tbody>
         </table>
       </div>
-      <div class="order-limit-notice ${state.hasScrolledOrderList ? 'is-visible' : ''}" id="orderLimitNotice" role="note">
-        <span>📌 ${escapeHtml(ORDER_LIMIT_CONTACT_TEXT)}</span>
-      </div>
+      ${renderOrderLimitNoticeHtml()}
     </div>
   `;
 }
@@ -1522,7 +1657,8 @@ function getFilteredCatOrders(catKey) {
 
 function renderCatOrdersTbodyHtml(catKey) {
   const filteredOrders = getFilteredCatOrders(catKey);
-  const colSpan = catKey === 'weather_buff' ? 8 : state.user?.role === 'admin' ? 9 : 8;
+  const hasActionCol = catKey === 'weather_buff' || TRACKABLE_ORDER_CATEGORIES.has(catKey) || state.user?.role === 'admin';
+  const colSpan = catKey === 'weather_buff' ? 8 : hasActionCol ? 9 : 8;
   if (filteredOrders.length === 0) {
     return `
       <tr>
@@ -1615,8 +1751,18 @@ function renderOrderTableRowHtml(o, isHistoryView = false) {
     : `<span class="badge-tag">${escapeHtml(o.summary)}</span>`;
 
   const wbTrackUrl = isWeather ? String(o.weather?.trackUrl || '') : '';
-  const showWeatherLinkCell = isWeather && (!isHistoryView || isAdmin);
-  const lastCellHtml = showWeatherLinkCell
+  const isTrackableOrder = !isWeather && TRACKABLE_ORDER_CATEGORIES.has(o.category);
+  const orderTrackUrl = isTrackableOrder && o.remoteOrderId && o.status !== 'cancelled'
+    ? String(o.customerTrackUrl || '')
+    : '';
+  const orderTrackBtnsHtml = orderTrackUrl
+    ? `<div class="order-track-btn-group">
+        <button type="button" class="btn-violet table-act-btn order-track-copy-btn" data-copy-order-track="${escapeHtml(orderTrackUrl)}" title="Tạo & sao chép link theo dõi gửi khách">🔗 Tạo / Copy link</button>
+        <a href="${escapeHtml(orderTrackUrl)}" target="_blank" rel="noopener noreferrer" class="btn-frost table-act-btn order-track-open-btn" title="Mở trang theo dõi tiến độ đơn">↗ Mở</a>
+      </div>`
+    : '';
+  const showLastCell = isWeather || isHistoryView || isAdmin || isTrackableOrder;
+  const lastCellHtml = isWeather
     ? `
       <td>
         <div style="display:flex;flex-direction:column;gap:5px;min-width:128px;">
@@ -1651,14 +1797,18 @@ function renderOrderTableRowHtml(o, isHistoryView = false) {
         </div>
       </td>
     `
-    : isAdmin
+    : showLastCell
     ? `
       <td>
-        ${
-          o.remoteOrderId && o.status !== 'cancelled'
-            ? `<button type="button" class="btn-frost" style="padding:4px 10px;font-size:11px;color:#ab334a;" data-delete-order="${escapeHtml(o.remoteOrderId)}" data-order-cat="${escapeHtml(o.category)}">Hủy tại nguồn</button>`
-            : '—'
-        }
+        <div class="${orderTrackBtnsHtml && isAdmin ? 'order-action-stack' : 'order-row-actions'}">
+          ${orderTrackBtnsHtml}
+          ${
+            isAdmin && o.remoteOrderId && o.status !== 'cancelled'
+              ? `<div><button type="button" class="btn-frost table-act-btn" style="color:#ab334a;" data-delete-order="${escapeHtml(o.remoteOrderId)}" data-order-cat="${escapeHtml(o.category)}">Hủy tại nguồn</button></div>`
+              : ''
+          }
+          ${!orderTrackBtnsHtml && !(isAdmin && o.remoteOrderId && o.status !== 'cancelled') ? '—' : ''}
+        </div>
       </td>
     `
     : '';
@@ -1700,17 +1850,41 @@ function renderOrderTableRowHtml(o, isHistoryView = false) {
 let catFilterTimer = null;
 function bindOrderCategoryPageEvents(catKey) {
   document.getElementById('btnRefreshCatPage')?.addEventListener('click', async () => {
-    const btn = document.getElementById('btnRefreshCatPage');
-    if (btn?.disabled) return;
-    if (btn) { btn.disabled = true; btn.textContent = '↻ Đang tải...'; }
+    if (state.ordersManualRefreshing) return;
+    const left = getOrdersManualCooldownLeftSec();
+    if (left > 0) {
+      showToast(`Vui lòng đợi ${left} giây trước khi làm mới dữ liệu.`);
+      syncManualReloadButtonUI();
+      return;
+    }
+    state.ordersManualRefreshing = true;
+    syncManualReloadButtonUI();
     showToast('Đang đồng bộ dữ liệu mới nhất...');
     try {
       const scope = catalogSummaryScope();
-      await Promise.all([loadCatalog(true, scope, 6500), loadOrders(true, 6500)]);
+      const [, ordRes] = await Promise.all([
+        loadCatalog(true, scope, 6500),
+        loadOrders(true, 8500, { manual: true, returnMeta: true, throwOnError: true }),
+      ]);
+      const cdSec = Number(ordRes?.cooldownSec) || (state.user?.role === 'admin' ? 5 : 15);
+      startOrdersManualCooldown(cdSec);
+    } catch (err) {
+      if (err?.status === 429 || err?.code === 'REFRESH_COOLDOWN') {
+        startOrdersManualCooldown(Number(err?.retryAfterSec) || (state.user?.role === 'admin' ? 5 : 15));
+        showToast(err.message || 'Vui lòng đợi ít giây trước khi làm mới dữ liệu.');
+      } else {
+        startOrdersManualCooldown(5);
+        showToast(err?.message || 'Chưa đồng bộ được dữ liệu mới nhất.');
+      }
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '↻ Làm mới dữ liệu'; }
+      state.ordersManualRefreshing = false;
       renderCurrentView();
+      syncManualReloadButtonUI();
     }
+  });
+
+  document.getElementById('btnManualReloadOrders')?.addEventListener('click', () => {
+    handleManualOrdersReload(catKey);
   });
 
   document.getElementById('btnOpenAddOrderModal')?.addEventListener('click', () => {
@@ -1829,6 +2003,38 @@ function bindOrderRowActionButtons() {
       } catch (err) {
         showToast(err.message || 'Không copy được link.');
         btn.textContent = origLabel;
+        btn.disabled = false;
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-copy-order-track]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const rawUrl = String(btn.dataset.copyOrderTrack || '').trim();
+      if (!rawUrl || btn.disabled) return;
+      const baseOrigin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://localhost';
+      const fullUrl = rawUrl.startsWith('http') ? rawUrl : new URL(rawUrl, baseOrigin).href;
+      const origText = btn.textContent;
+      btn.disabled = true;
+      try {
+        const copied = await copyTextToClipboard(fullUrl);
+        if (copied) {
+          showToast('Đã sao chép link theo dõi đơn gửi khách!');
+          btn.textContent = '✓ Đã copy';
+          setTimeout(() => {
+            if (btn.isConnected) {
+              btn.textContent = origText;
+              btn.disabled = false;
+            }
+          }, 1600);
+        } else {
+          window.prompt('Sao chép link theo dõi đơn:', fullUrl);
+          btn.textContent = origText;
+          btn.disabled = false;
+        }
+      } catch {
+        window.prompt('Sao chép link theo dõi đơn:', fullUrl);
+        btn.textContent = origText;
         btn.disabled = false;
       }
     });
@@ -2927,22 +3133,42 @@ async function submitModalOrder(confirmDuplicate = false) {
         updateShellAuthUI();
       }
       const wbUrl = isWeather ? r.order?.weather?.trackUrl : '';
-      if (isWeather && wbUrl) {
+      const customerTrackUrl = !isWeather ? String(r.order?.customerTrackUrl || '') : '';
+      if ((isWeather && wbUrl) || customerTrackUrl) {
+        const baseOrigin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://localhost';
+        const fullTrackUrl = customerTrackUrl
+          ? (customerTrackUrl.startsWith('http') ? customerTrackUrl : new URL(customerTrackUrl, baseOrigin).href)
+          : '';
         const title = document.getElementById('appModalTitle');
         const body = document.getElementById('appModalBody');
-        if (title) title.textContent = `✓ Đã tạo đơn Buff Thời Tiết #${r.order?.remoteOrderId || ''}`;
+        if (title) {
+          title.textContent = isWeather
+            ? `✓ Đã tạo đơn Buff Thời Tiết #${r.order?.remoteOrderId || ''}`
+            : `✓ Đã tạo đơn ${r.order?.categoryName || ''} #${r.order?.remoteOrderId || ''}`;
+        }
         if (body) {
           body.innerHTML = `
             <div style="display:flex;flex-direction:column;gap:12px;">
               <div style="font-size:13px;color:var(--color-moon-mist);line-height:1.6;">
-                Đơn gói <strong>${formatNum(r.order?.totalCnt || 0)} lần</strong> đã tạo thành công! Gửi link theo dõi bên dưới cho khách tự chọn nhân vật & thời tiết, hoặc chỉnh trực tiếp trên bảng đơn:
+                ${isWeather
+                  ? `Đơn gói <strong>${formatNum(r.order?.totalCnt || 0)} lần</strong> đã tạo thành công! Gửi link theo dõi bên dưới cho khách tự chọn nhân vật &amp; thời tiết, hoặc chỉnh trực tiếp trên bảng đơn:`
+                  : `Đã tạo đơn <strong>${escapeHtml(r.order?.summary || '')}</strong> cho nhân vật <strong>${escapeHtml(r.order?.customer?.nickname || '—')}</strong>. Gửi link theo dõi bên dưới cho khách (chỉ cập nhật khi khách bấm Tải lại dữ liệu):`}
               </div>
+              ${wbUrl ? `
               <div style="display:flex;gap:8px;align-items:center;">
                 <input type="text" class="input-box" id="createdWbLinkInput" readonly value="${escapeHtml(wbUrl)}" />
                 <button type="button" class="btn-violet" id="btnCopyCreatedWbLink" style="white-space:nowrap;">📋 Copy link</button>
               </div>
+              ` : ''}
+              ${fullTrackUrl ? `
+              <div style="display:flex;gap:8px;align-items:center;">
+                <input type="text" class="input-box" id="createdOrderTrackInput" readonly value="${escapeHtml(fullTrackUrl)}" />
+                <button type="button" class="btn-violet" id="btnCopyCreatedOrderTrack" style="white-space:nowrap;">🔗 Copy link</button>
+              </div>
+              ` : ''}
               <div class="action-row align-end">
-                <a href="${escapeHtml(wbUrl)}" target="_blank" rel="noopener noreferrer" class="btn-frost" style="text-decoration:none;">↗ Mở link</a>
+                ${wbUrl ? `<a href="${escapeHtml(wbUrl)}" target="_blank" rel="noopener noreferrer" class="btn-frost" style="text-decoration:none;">↗ Mở link</a>` : ''}
+                ${fullTrackUrl ? `<a href="${escapeHtml(fullTrackUrl)}" target="_blank" rel="noopener noreferrer" class="btn-frost" style="text-decoration:none;">↗ Mở link theo dõi</a>` : ''}
                 <button type="button" class="btn-violet" id="btnDoneCreatedWb">Xong</button>
               </div>
             </div>
@@ -2951,6 +3177,13 @@ async function submitModalOrder(confirmDuplicate = false) {
             const ok = await copyTextToClipboard(wbUrl);
             if (ok) {
               showToast('Đã copy link theo dõi thời tiết!');
+              ev.currentTarget.textContent = '✓ Đã copy';
+            }
+          });
+          body.querySelector('#btnCopyCreatedOrderTrack')?.addEventListener('click', async (ev) => {
+            const ok = await copyTextToClipboard(fullTrackUrl);
+            if (ok) {
+              showToast('Đã sao chép link theo dõi đơn gửi khách!');
               ev.currentTarget.textContent = '✓ Đã copy';
             }
           });
@@ -3875,9 +4108,7 @@ async function renderWeeklySettlementsView(container, zeroBannerHtml, previous =
             </tbody>
           </table>
         </div>
-        <div class="order-limit-notice ${state.hasScrolledOrderList ? 'is-visible' : ''}" id="orderLimitNotice" role="note">
-          <span>📌 ${escapeHtml(ORDER_LIMIT_CONTACT_TEXT)}</span>
-        </div>
+        ${renderOrderLimitNoticeHtml()}
       </div>
     `;
     if (state.hasScrolledOrderList || (typeof window !== 'undefined' && Number(window.scrollY || 0) > 16)) {
@@ -3901,10 +4132,14 @@ function renderOrderHistoryHtml() {
   return `
     ${state.ordersWarning ? `<p class="tool-warning" role="status">${escapeHtml(state.ordersWarning)}</p>` : ''}
     <div class="glass-panel">
-      <div class="panel-title-row">
-        <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+      <div class="panel-title-row" style="flex-wrap:wrap;gap:10px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <span class="panel-title-text">📄 Lịch sử đơn hàng gần nhất</span>
           <span class="tool-note">(Hiển thị tối đa ${MAX_VISIBLE_ORDERS} đơn gần nhất)</span>
+          <button type="button" class="btn-frost btn-reload-orders" id="btnManualReloadOrders" ${state.ordersManualRefreshing || getOrdersManualCooldownLeftSec() > 0 ? 'disabled' : ''} title="Cập nhật dữ liệu đơn mới nhất từ nguồn (chống spam)">
+            ${state.ordersManualRefreshing ? '⏳ Đang tải...' : getOrdersManualCooldownLeftSec() > 0 ? `⏳ Chờ ${getOrdersManualCooldownLeftSec()}s...` : '↻ Tải dữ liệu mới'}
+          </button>
+          ${state.lastOrdersSyncAt ? `<span class="tool-note" style="font-size:11px;">Cập nhật: ${escapeHtml(formatSyncTimeVi(state.lastOrdersSyncAt))}</span>` : ''}
         </div>
         <input type="text" id="histSearchInput" class="input-box" style="max-width:280px;" placeholder="🔍 Tìm tên khách, mã đơn, SUID..." value="${escapeHtml(state.orderSearch)}" />
       </div>
@@ -3920,7 +4155,7 @@ function renderOrderHistoryHtml() {
               <th>TRẠNG THÁI</th>
               <th>BẬT/TẮT</th>
               <th>TẠO LÚC</th>
-              ${state.user?.role === 'admin' ? '<th>THAO TÁC</th>' : ''}
+              <th>${state.user?.role === 'admin' ? 'LINK / THAO TÁC' : 'LINK THEO DÕI'}</th>
             </tr>
           </thead>
           <tbody id="histOrdersTbody">
@@ -3928,9 +4163,7 @@ function renderOrderHistoryHtml() {
           </tbody>
         </table>
       </div>
-      <div class="order-limit-notice ${state.hasScrolledOrderList ? 'is-visible' : ''}" id="orderLimitNotice" role="note">
-        <span>📌 ${escapeHtml(ORDER_LIMIT_CONTACT_TEXT)}</span>
-      </div>
+      ${renderOrderLimitNoticeHtml()}
     </div>
   `;
 }
@@ -3945,7 +4178,7 @@ function renderOrderHistoryTbodyHtml() {
       String(o.remoteOrderId || o.id).toLowerCase().includes(q)
     );
   }).slice(0, MAX_VISIBLE_ORDERS);
-  const colSpan = state.user?.role === 'admin' ? 9 : 8;
+  const colSpan = 9;
   if (list.length === 0) {
     return `<tr><td colspan="${colSpan}" style="text-align:center;padding:28px;color:var(--color-fog-veil);">${state.loadingOrders ? '<span class="loading-inline"><span class="loading-dot"></span>Đang đồng bộ lịch sử đơn...</span>' : 'Không có dữ liệu'}</td></tr>`;
   }
@@ -3979,6 +4212,9 @@ async function refreshOrderFilter(view, inputId) {
 }
 let histFilterTimer = null;
 function bindOrderHistoryEvents() {
+  document.getElementById('btnManualReloadOrders')?.addEventListener('click', () => {
+    handleManualOrdersReload('order_history');
+  });
   const input = document.getElementById('histSearchInput');
   input?.addEventListener('input', (e) => {
     state.orderSearch = e.target.value;

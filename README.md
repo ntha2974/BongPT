@@ -37,6 +37,8 @@ hiện có bằng chức năng trong giao diện admin.
 | `HOANNGUYEN_PASSWORD` | Mật khẩu đăng nhập nguồn chính |
 | `DATA_DIR` | Thư mục lưu dữ liệu, mặc định `data` cạnh `server.js` |
 | `DATABASE_URL` | Chuỗi kết nối PostgreSQL riêng tư. Khi có giá trị, ứng dụng đọc và ghi vào PostgreSQL |
+| `TRACK_ORIGIN` | Origin HTTPS của Cloudflare Worker theo dõi đơn (vd `https://ebongiu-track.<subdomain>.workers.dev`). Render chỉ ký link HMAC, không tải lưu lượng trang theo dõi |
+| `TRACK_SIGN_KEY` | Khóa bí mật tùy chọn (>=32 ký tự) chia sẻ giữa Render và Cloudflare Worker (mặc định tự dẫn xuất từ tài khoản nguồn) |
 | `PORT` | Cổng HTTP, mặc định `3000`; Render tự cung cấp |
 | `HOST` | Địa chỉ lắng nghe, mặc định `0.0.0.0` |
 

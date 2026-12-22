@@ -428,7 +428,14 @@ const loginAccountFailures = createWindowCounter(4096);
 const loginAuditThrottle = createWindowCounter(4096);
 const assetMissIpLimiter = createWindowCounter(4096);
 const refreshUserLimiter = createWindowCounter(2048);
+const manualOrderRefreshWindow = createWindowCounter(2048);
+const manualOrderRefreshAt = new Map();
 const settlementUserLimiter = createWindowCounter(2048);
+const ORDER_MANUAL_REFRESH_COOLDOWN_CTV_MS = 15000;
+const ORDER_MANUAL_REFRESH_COOLDOWN_ADMIN_MS = 5000;
+const ORDER_MANUAL_REFRESH_WINDOW_MS = 5 * 60 * 1000;
+const ORDER_MANUAL_REFRESH_LIMIT_CTV = 6;
+const ORDER_MANUAL_REFRESH_LIMIT_ADMIN = 20;
 
 // Global unauthenticated bandwidth circuit breaker (stops TB-scale static DDoS
 // amplification while leaving logged-in Admin/CTV traffic and /api/health untouched).
@@ -733,6 +740,23 @@ function ensureProtectedAssets() {
     const htmlRaw = fs.readFileSync(htmlPath, 'utf8');
     const htmlMin = minifyHtmlDocument(htmlRaw, jsPacked.hash, cssPacked.hash);
 
+    const trackJsPath = path.join(PUBLIC_DIR, 'track-order.js');
+    if (fs.existsSync(trackJsPath)) {
+      const trackJsOut = esbuild.buildSync({
+        entryPoints: [trackJsPath],
+        bundle: true,
+        minify: true,
+        format: 'iife',
+        target: ['es2020'],
+        legalComments: 'none',
+        sourcemap: false,
+        write: false,
+      }).outputFiles?.[0]?.contents;
+      if (trackJsOut) {
+        staticCache.set('assets/ebongiu.track.js', packStaticBuffer(Buffer.from(trackJsOut), 'application/javascript; charset=utf-8'));
+      }
+    }
+
     staticCache.set('index.html', packStaticBuffer(Buffer.from(htmlMin, 'utf8'), 'text/html; charset=utf-8'));
     staticCache.set('assets/ebongiu.bundle.js', jsPacked);
     staticCache.set('assets/ebongiu.bundle.css', cssPacked);
@@ -808,7 +832,7 @@ function serveCachedStatic(req, res, cacheKey) {
   return true;
 }
 
-const BLOCKED_RAW_PATHS = new Set(['app.js', 'tools.js', 'styles.css', 'index.html']);
+const BLOCKED_RAW_PATHS = new Set(['app.js', 'tools.js', 'track-order.js', 'styles.css', 'index.html']);
 const BLOCKED_EXTENSIONS = /\.(?:js|mjs|cjs|css|json|map|env|sql|log|bak|md|yml|yaml|ts|tsx|jsx|php|sh|ps1)$/i;
 app.use((req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return next();
@@ -821,7 +845,7 @@ app.use((req, res, next) => {
     if (serveCachedStatic(req, res, 'index.html')) return;
   }
   if (cleanPath === 'assets/ebongiu.bundle.js' || cleanPath === 'assets/ebongiu.bundle.css' ||
-    cleanPath === 'kitty-shop.jpg') {
+    cleanPath === 'assets/ebongiu.track.js' || cleanPath === 'kitty-shop.jpg') {
     if (serveCachedStatic(req, res, cleanPath)) return;
   }
   if ((HAS_ESBUILD && BLOCKED_RAW_PATHS.has(cleanPath)) || BLOCKED_EXTENSIONS.test(cleanPath)) {
@@ -1945,6 +1969,15 @@ function pruneMonitorRuntimeMaps(now = Date.now()) {
   for (const [k, v] of searchResults) {
     if (v.until <= now) searchResults.delete(k);
   }
+  for (const [k, ts] of manualOrderRefreshAt) {
+    if (now - ts > ORDER_MANUAL_REFRESH_WINDOW_MS) manualOrderRefreshAt.delete(k);
+  }
+  for (const [k, v] of orderTrackCache) {
+    if (!v || v.until <= now) orderTrackCache.delete(k);
+  }
+  for (const [k, v] of orderTrackLimits) {
+    if (!v || now >= v.resetAt) orderTrackLimits.delete(k);
+  }
 }
 
 function countFreshTimestamps(map, key, now, windowMs) {
@@ -2980,14 +3013,16 @@ function formatWeatherOrderSummary(weatherMeta, fallbackSummary = '') {
 }
 
 function publicOrder(order, isAdmin) {
-  if (isAdmin) return order;
+  const custUrl = order?.status !== 'cancelled' ? resolveCustomerTrackUrl(order) : null;
+  const trackFields = custUrl ? { customerTrackUrl: custUrl } : {};
+  if (isAdmin) return { ...order, ...trackFields };
   const safe = {};
   for (const key of ['id', 'remoteOrderId', 'category', 'categoryName', 'summary', 'customer', 'sellPrice', 'status',
     'isActive', 'totalCnt', 'sendingCnt', 'completedCnt', 'failedCnt', 'createdAt', 'cancelRequested', 'refundedAmount', 'refundPending', 'requiresReview']) safe[key] = order[key];
   if (order.category === 'weather_buff' && order.weather) {
     safe.weather = order.weather;
   }
-  return { ...safe, note: order.requiresReview ? 'Đang được admin đối soát.' : null };
+  return { ...safe, ...trackFields, note: order.requiresReview ? 'Đang được admin đối soát.' : null };
 }
 
 function releaseIntent(intent, reason) {
@@ -5225,6 +5260,591 @@ app.get('/api/customer/saved/:id', requireAuth, requireAdmin, async (req, res) =
 });
 
 // ============================================================================
+// ORDER TRACKING HELPERS (CLOUDFLARE DIRECT — TIM, SAO, FAN, BÀI VIẾT, LƯỢT XEM)
+// Render only generates deterministic HMAC URLs (zero Render tracking traffic).
+// ============================================================================
+const orderTrackLimits = new Map();
+const orderTrackCache = new Map();
+const orderTrackPending = new Map();
+
+const ORDER_TRACK_CATEGORIES = {
+  buff_tim: {
+    code: 'bt',
+    label: 'Buff Tim',
+    kicker: 'THEO DÕI ĐƠN BUFF TIM',
+    unit: 'tim',
+    runStepTitle: 'Đang gửi tim',
+    apiPath: '/api/buff-tim-orders',
+    hasStatusGroup: true,
+    primaryStat: 'likes',
+  },
+  buff_sao: {
+    code: 'bs',
+    label: 'Buff Sao',
+    kicker: 'THEO DÕI ĐƠN BUFF SAO',
+    unit: 'sao',
+    runStepTitle: 'Đang buff sao nhà',
+    apiPath: '/api/buff-sao-orders',
+    hasStatusGroup: true,
+    primaryStat: 'homeLikes',
+  },
+  buff_fan: {
+    code: 'bf',
+    label: 'Tăng Fan',
+    kicker: 'THEO DÕI ĐƠN TĂNG FAN',
+    unit: 'Fan',
+    runStepTitle: 'Đang tăng Fan',
+    apiPath: '/api/buff-fan-orders',
+    hasStatusGroup: true,
+    primaryStat: 'followers',
+  },
+  guestbook: {
+    code: 'gb',
+    label: 'Bài viết',
+    kicker: 'THEO DÕI ĐƠN BÀI VIẾT',
+    unit: 'bài viết',
+    runStepTitle: 'Đang kí tường lưu bút',
+    apiPath: '/api/guestbook-orders',
+    hasStatusGroup: false,
+    primaryStat: null,
+  },
+  buff_luot_xem: {
+    code: 'bx',
+    label: 'Lượt xem hồ sơ',
+    kicker: 'THEO DÕI ĐƠN LƯỢT XEM',
+    unit: 'lượt xem',
+    runStepTitle: 'Đang tăng lượt xem hồ sơ',
+    apiPath: '/api/buff-luot-xem-orders',
+    hasStatusGroup: true,
+    primaryStat: 'profileVisits',
+  },
+};
+const ORDER_TRACK_BY_CODE = Object.fromEntries(
+  Object.entries(ORDER_TRACK_CATEGORIES).map(([cat, cfg]) => [cfg.code, { category: cat, ...cfg }])
+);
+
+function checkBoundedBucket(map, key, limit, windowMs, maxSize = 1500) {
+  const now = Date.now();
+  let bucket = map.get(key);
+  if (!bucket || now >= bucket.resetAt) {
+    if (map.size >= maxSize) {
+      let checked = 0;
+      for (const [k, v] of map) {
+        if (!v || now >= v.resetAt || map.size >= maxSize) map.delete(k);
+        checked += 1;
+        if (map.size < maxSize || checked >= 12) break;
+      }
+    }
+    bucket = { count: 0, resetAt: now + windowMs };
+  }
+  bucket.count += 1;
+  map.set(key, bucket);
+  return {
+    allowed: bucket.count <= limit,
+    retrySec: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)),
+  };
+}
+
+function trackingUrl(token) {
+  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(token)) return null;
+  const backendHost = String(process.env.RENDER_EXTERNAL_HOSTNAME || '').trim().toLowerCase();
+  const paired = crypto.createHash('sha256').update(backendHost).digest('hex') === '017d3de163205913a24eec634a3aad9df9434e824c4fd8c03e029aa2b9b8a697';
+  const rawOrigin = String(process.env.TRACK_ORIGIN || '').trim().replace(/\/+$/, '');
+  const origin = rawOrigin || (paired ? 'https://ebongiu-track.ebongiu-pt.workers.dev' : '');
+  if (origin) {
+    try {
+      const url = new URL(origin);
+      if (url.protocol === 'https:' && url.hostname.toLowerCase() !== backendHost && !url.username && !url.password && url.href === url.origin + '/') {
+        return url.origin + '/o/#' + token;
+      }
+    } catch {}
+    return null;
+  }
+  if (process.env.RENDER || process.env.NODE_ENV === 'production') return null;
+  return '/track/order/' + token;
+}
+
+function getOrderTrackSigningKey() {
+  const explicit = String(process.env.TRACK_SIGN_KEY || '').trim();
+  if (explicit.length >= 32) {
+    return crypto.createHash('sha256').update(explicit, 'utf8').digest();
+  }
+  const email = String(db.settings?.hoanNguyen?.email || '').trim().toLowerCase();
+  const pass = String(db.settings?.hoanNguyen?.password || '');
+  if (email && pass) {
+    return crypto.createHmac('sha256', 'ebongiu-order-track-v1')
+      .update(email + '\0' + pass, 'utf8')
+      .digest();
+  }
+  return null;
+}
+
+function orderTrackSignature(category, id) {
+  const key = getOrderTrackSigningKey();
+  if (!key) return null;
+  return crypto.createHmac('sha256', key)
+    .update('order:' + category + ':' + id, 'utf8')
+    .digest('base64url')
+    .slice(0, 32);
+}
+
+function orderCustomerUrl(category, id) {
+  const cfg = ORDER_TRACK_CATEGORIES[category];
+  if (!cfg || !/^[1-9]\d{0,15}$/.test(String(id))) return null;
+  const sig = orderTrackSignature(category, id);
+  if (!sig) return null;
+  return trackingUrl(cfg.code + '_' + id + '_' + sig);
+}
+
+function resolveCustomerTrackUrl(order) {
+  if (!order || !order.remoteOrderId) return null;
+  if (Object.hasOwn(ORDER_TRACK_CATEGORIES, order.category)) return orderCustomerUrl(order.category, order.remoteOrderId);
+  return null;
+}
+
+function toOptionalNonNegInt(val) {
+  if (val === undefined || val === null || val === '') return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined;
+}
+
+function sanitizePublicPhotoUrl(raw) {
+  const normalized = sanitizeImageUrl(raw);
+  if (!normalized) return null;
+  try {
+    const u = new URL(normalized);
+    const host = u.hostname.toLowerCase();
+    if (u.username || u.password) return null;
+    if (/hoannguyen/i.test(normalized)) return null;
+    if (/^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host)) return null;
+    return normalized.slice(0, 500);
+  } catch {
+    return null;
+  }
+}
+
+function sanitizePublicOrderNote(rawNote) {
+  let s = sanitizeUpstreamText(String(rawNote || '').trim());
+  s = s.replace(/https?:\/\/\S+/gi, '').replace(/\b[a-z0-9-]+\.(?:com|vn|net|org|dev|io|us)\b/gi, '').trim().slice(0, 180);
+  if (!s || /hoannguyen/i.test(s)) return null;
+  return s;
+}
+
+function translateOrderWaitNotice(rawKey, category) {
+  const s = String(rawKey || '').trim();
+  if (!s) return null;
+  const low = s.toLowerCase();
+  if (/daily\s+home\s+like\s+receive\s+limit/.test(low)) {
+    return 'Đã chạm giới hạn nhận sao nhà trong ngày. Hệ thống sẽ tự động chạy tiếp lúc 07:00 sáng.';
+  }
+  if (/daily\s+like\s+receive\s+limit/.test(low)) {
+    return 'Đã chạm giới hạn nhận tim trong ngày. Hệ thống sẽ tự động chạy tiếp lúc 07:00 sáng.';
+  }
+  if (/daily.*limit/.test(low)) {
+    const unit = ORDER_TRACK_CATEGORIES[category]?.unit || 'lượt';
+    return `Đã chạm giới hạn nhận ${unit} trong ngày. Hệ thống sẽ tự động chạy tiếp sau khi reset (07:00 sáng).`;
+  }
+  if (/player\s+not\s+found/.test(low)) {
+    return 'Chưa tìm thấy nhân vật trong game. Vui lòng kiểm tra lại tài khoản hoặc liên hệ hỗ trợ.';
+  }
+  if (/home\s+party|party/.test(low)) {
+    return 'Cần mở tiệc tại nhà ở đúng phố để hệ thống tiếp tục buff sao.';
+  }
+  if (/offline|not\s+online/.test(low)) {
+    return 'Nhân vật đang ngoại tuyến — hệ thống sẽ tự động thử lại khi đủ điều kiện.';
+  }
+  const cleaned = sanitizePublicOrderNote(s);
+  if (cleaned && /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(cleaned)) {
+    return cleaned;
+  }
+  return 'Đơn đang tạm chờ điều kiện phù hợp trong game để tiếp tục chạy.';
+}
+
+function extractPublicOrderCustomer(row, localOrder = null) {
+  const rawCust = row?.customer && typeof row.customer === 'object' ? row.customer : null;
+  const rawProfile = row?.game_profile && typeof row.game_profile === 'object' ? row.game_profile : null;
+  const nickname = String(
+    rawProfile?.nickname || rawCust?.nickname || localOrder?.customer?.nickname || 'Khách hàng'
+  ).trim().slice(0, 100);
+  const avatarUrl = sanitizePublicPhotoUrl(rawProfile?.photo_url ?? rawCust?.photo_url ?? null);
+  const level = toOptionalNonNegInt(rawProfile?.achievement_level ?? rawCust?.achievement_level);
+  const regionName = resolveRegionName(rawProfile?.region, rawProfile?.region_name);
+  const likes = toOptionalNonNegInt(rawProfile?.user_likes);
+  const homeLikes = toOptionalNonNegInt(rawProfile?.home_likes);
+  const visits = toOptionalNonNegInt(rawProfile?.total_home_visit_count);
+  const followers = toOptionalNonNegInt(rawProfile?.follower_count);
+  const profileVisits = toOptionalNonNegInt(rawProfile?.total_profile_visit_count);
+  const todayProfileVisits = toOptionalNonNegInt(rawProfile?.today_profile_visit_count);
+  const stats = (likes !== undefined || homeLikes !== undefined || visits !== undefined || followers !== undefined || profileVisits !== undefined)
+    ? {
+        ...(likes !== undefined && { likes }),
+        ...(homeLikes !== undefined && { homeLikes }),
+        ...(visits !== undefined && { visits }),
+        ...(followers !== undefined && { followers }),
+        ...(profileVisits !== undefined && { profileVisits }),
+        ...(todayProfileVisits !== undefined && { todayProfileVisits }),
+      }
+    : null;
+  return {
+    nickname,
+    ...(avatarUrl && { avatarUrl }),
+    ...(level !== undefined && { level }),
+    ...(regionName && { regionName }),
+    ...(stats && { stats }),
+  };
+}
+
+function buildPublicOrderTrackView(category, row, localOrder = null) {
+  const cfg = ORDER_TRACK_CATEGORIES[category];
+  if (!cfg || !row) return null;
+  const rawStatus = String(row.status || localOrder?.status || 'pending').trim().toLowerCase();
+  const totalCnt = Math.max(0, Number(row.total_cnt ?? localOrder?.totalCnt ?? 0));
+  const rawCompleted = Math.max(0, Number(row.completed_cnt ?? localOrder?.completedCnt ?? 0));
+  const completedCnt = totalCnt > 0 ? Math.min(totalCnt, rawCompleted) : rawCompleted;
+  const sendingCnt = Math.max(0, Number(row.sending_cnt ?? localOrder?.sendingCnt ?? 0));
+  const remainingCnt = Math.max(0, totalCnt - completedCnt);
+  const isCompleted = rawStatus === 'completed' || rawStatus === 'done' || rawStatus === 'finished';
+  const isCancelled = rawStatus === 'cancelled' || rawStatus === 'canceled';
+  const isFailed = rawStatus === 'failed' || rawStatus === 'error';
+  const isTerminal = isCompleted || isCancelled || isFailed;
+  const isActive = isTerminal ? false : Boolean(row.is_active ?? localOrder?.isActive ?? true);
+  const pct = isCompleted ? 100 : (totalCnt > 0 ? Math.min(100, Math.round((completedCnt / totalCnt) * 100)) : 0);
+
+  const waitingInQueue = Boolean(row.waiting_for_order_id);
+  const waitNotice = isTerminal ? null : translateOrderWaitNotice(row.latest_wait_error_key, category);
+  const presence = category === 'buff_tim' ? sanitizePublicOrderNote(row.customer_presence) : null;
+  const presenceOnline = category === 'buff_tim' && typeof row.customer_presence_online === 'boolean' ? row.customer_presence_online : null;
+  const homePartyOpen = category === 'buff_sao' && typeof row.home_party_open === 'boolean' ? row.home_party_open : null;
+  const homePartyPresence = category === 'buff_sao' ? sanitizePublicOrderNote(row.home_party_presence) : null;
+  const homePartyNote = category === 'buff_sao' && !isTerminal ? sanitizePublicOrderNote(row.home_party_note) : null;
+  const awaitingVerify = category === 'buff_sao' && !isTerminal && Boolean(row.awaiting_like_verify);
+  const guestbookMessage = category === 'guestbook' ? sanitizePublicOrderNote(row.guest_book_message || '') : null;
+
+  let statusText = 'Chờ xử lý';
+  let statusHint = '';
+  if (isCompleted) {
+    statusText = 'Hoàn thành';
+    statusHint = `Đơn đã hoàn thành đủ ${totalCnt.toLocaleString('vi-VN')} ${cfg.unit}.`;
+  } else if (isCancelled) {
+    statusText = 'Đã hủy';
+    statusHint = 'Đơn đã được hủy và dừng xử lý.';
+  } else if (isFailed) {
+    statusText = 'Lỗi đơn';
+    statusHint = 'Đơn gặp sự cố trong quá trình xử lý. Vui lòng liên hệ hỗ trợ.';
+  } else if (!isActive) {
+    statusText = 'Tạm dừng';
+    statusHint = 'Đơn đang tạm dừng (giữ nguyên toàn bộ tiến độ đã chạy).';
+  } else if (waitNotice) {
+    statusText = 'Tạm chờ giới hạn';
+    statusHint = waitNotice;
+  } else if (waitingInQueue) {
+    statusText = 'Đang xếp hàng';
+    statusHint = 'Đang chờ đơn trước cùng nhân vật hoàn tất để tự động chạy tiếp.';
+  } else if (rawStatus === 'assigned' || rawStatus === 'running' || rawStatus === 'processing' || rawStatus === 'sending' || completedCnt > 0 || sendingCnt > 0) {
+    statusText = 'Đang chạy';
+    if (category === 'buff_sao' && homePartyOpen === false && homePartyNote) {
+      statusHint = `Đang chờ tiệc tại nhà: ${homePartyNote}.`;
+    } else if (awaitingVerify) {
+      statusHint = 'Đang xác minh lượt sao vừa buff cho nhân vật.';
+    } else if (remainingCnt === 0 && totalCnt > 0) {
+      statusHint = `Đã đủ ${totalCnt.toLocaleString('vi-VN')} ${cfg.unit} — hệ thống đang đối soát & chốt hoàn thành đơn.`;
+    } else if (sendingCnt > 0) {
+      statusHint = `Hệ thống đang đẩy tiến độ (+${sendingCnt.toLocaleString('vi-VN')} ${cfg.unit} đang gửi).`;
+    } else {
+      statusHint = `Hệ thống đang xử lý đơn — còn lại ${remainingCnt.toLocaleString('vi-VN')} ${cfg.unit}.`;
+    }
+  } else {
+    statusText = 'Đang tiếp nhận';
+    statusHint = 'Đơn đã vào hàng đợi và sẽ tự động bắt đầu ngay khi đến lượt.';
+  }
+
+  const createdAt = row.created_at || localOrder?.createdAt || null;
+  const updatedAt = row.updated_at || null;
+  const lastAssignedAt = row.last_assigned_at || localOrder?.lastAssignedAt || null;
+  const completedAt = row.completed_at || (isCompleted ? updatedAt : null);
+
+  const startedRunning = isCompleted || completedCnt > 0 || sendingCnt > 0 || rawStatus === 'assigned' || rawStatus === 'running' || rawStatus === 'processing';
+  const queueStepState = isCompleted
+    ? 'done'
+    : (isCancelled || isFailed)
+      ? (startedRunning ? 'done' : 'error')
+      : (!isActive && !startedRunning)
+        ? 'paused'
+        : (startedRunning && !waitingInQueue)
+          ? 'done'
+          : 'active';
+
+  const queueStepDesc = waitingInQueue
+    ? 'Đang xếp hàng chờ đơn trước cùng nhân vật hoàn tất'
+    : (category === 'buff_sao' && homePartyOpen === false && completedCnt === 0 && !isTerminal)
+      ? 'Cần mở tiệc tại nhà đúng khu vực để bắt đầu nhận sao'
+      : queueStepState === 'done'
+        ? 'Đã xác nhận nhân vật & kết nối luồng chạy'
+        : queueStepState === 'paused'
+          ? 'Đơn tạm dừng trước khi vào luồng chạy'
+          : queueStepState === 'error'
+            ? 'Đã dừng trước khi bắt đầu xử lý'
+            : 'Đang xác nhận nhân vật & sắp xếp lượt xử lý';
+
+  const runStepState = isCompleted
+    ? 'done'
+    : (isCancelled || isFailed)
+      ? 'error'
+      : (!isActive || Boolean(waitNotice))
+        ? 'paused'
+        : (startedRunning && !waitingInQueue)
+          ? 'active'
+          : 'pending';
+
+  const runStepDesc = isCompleted
+    ? `Đã hoàn tất đủ ${totalCnt.toLocaleString('vi-VN')} ${cfg.unit}`
+    : (isCancelled || isFailed)
+      ? `Dừng ở ${completedCnt.toLocaleString('vi-VN')}/${totalCnt.toLocaleString('vi-VN')} ${cfg.unit}`
+      : !isActive
+        ? `Tạm dừng ở ${completedCnt.toLocaleString('vi-VN')}/${totalCnt.toLocaleString('vi-VN')} ${cfg.unit}`
+        : waitNotice
+          ? `Đã chạy ${completedCnt.toLocaleString('vi-VN')}/${totalCnt.toLocaleString('vi-VN')} ${cfg.unit} · Tạm chờ mở lại`
+          : runStepState === 'active'
+            ? `Đã đạt ${completedCnt.toLocaleString('vi-VN')}/${totalCnt.toLocaleString('vi-VN')} ${cfg.unit}${sendingCnt > 0 ? ` · Đang gửi +${sendingCnt.toLocaleString('vi-VN')}` : ''}`
+            : `Chuẩn bị chạy ${totalCnt.toLocaleString('vi-VN')} ${cfg.unit}`;
+
+  const finishStepState = isCompleted ? 'done' : (isCancelled || isFailed) ? 'error' : 'pending';
+  const finishStepTitle = isCancelled ? 'Đơn đã hủy' : isFailed ? 'Đơn gặp lỗi' : 'Hoàn thành đơn';
+  const finishStepDesc = isCompleted
+    ? `Đã hoàn thành 100% gói ${totalCnt.toLocaleString('vi-VN')} ${cfg.unit}`
+    : isCancelled
+      ? 'Đơn đã được hủy theo yêu cầu'
+      : isFailed
+        ? 'Vui lòng liên hệ hỗ trợ để kiểm tra đơn'
+        : remainingCnt === 0 && totalCnt > 0
+          ? 'Đã đạt 100% số lượng — đang chốt hoàn thành đơn'
+          : `Còn lại ${remainingCnt.toLocaleString('vi-VN')} ${cfg.unit} để hoàn tất`;
+
+  const workflow = [
+    { key: 'received', title: 'Tiếp nhận đơn', desc: `Đã tạo gói ${totalCnt.toLocaleString('vi-VN')} ${cfg.unit}`, state: 'done', time: createdAt },
+    { key: 'queued', title: 'Xếp hàng & kết nối', desc: queueStepDesc, state: queueStepState, time: null },
+    { key: 'running', title: cfg.runStepTitle, desc: runStepDesc, state: runStepState, time: lastAssignedAt || (startedRunning ? updatedAt : null) },
+    { key: 'completed', title: finishStepTitle, desc: finishStepDesc, state: finishStepState, time: isTerminal ? (completedAt || updatedAt) : null },
+  ];
+
+  const summaryByCat = {
+    buff_tim: `Buff ${totalCnt.toLocaleString('vi-VN')} Tim`,
+    buff_sao: `Buff ${totalCnt.toLocaleString('vi-VN')} Sao`,
+    buff_fan: `Tăng ${totalCnt.toLocaleString('vi-VN')} Fan`,
+    guestbook: `Kí tường ${totalCnt.toLocaleString('vi-VN')} bài viết`,
+    buff_luot_xem: `Tăng ${totalCnt.toLocaleString('vi-VN')} Lượt xem`,
+  };
+  const customer = extractPublicOrderCustomer(row, localOrder);
+  const details = {};
+  if (presence) details.presence = presence;
+  if (presenceOnline !== null) details.presenceOnline = presenceOnline;
+  if (homePartyOpen !== null) details.homePartyOpen = homePartyOpen;
+  if (homePartyPresence) details.homePartyPresence = homePartyPresence;
+  if (homePartyNote) details.homePartyNote = homePartyNote;
+  if (awaitingVerify) details.awaitingVerify = true;
+  if (guestbookMessage) details.guestbookMessage = guestbookMessage;
+  if (waitingInQueue) details.waitingInQueue = true;
+  if (waitNotice) details.waitNotice = waitNotice;
+
+  return {
+    trackKind: 'order',
+    category,
+    categoryName: cfg.label,
+    kicker: cfg.kicker,
+    primaryStat: cfg.primaryStat,
+    remoteOrderId: Number(row.id),
+    summary: summaryByCat[category] || cfg.label,
+    customerNickname: customer.nickname,
+    customer,
+    status: rawStatus,
+    statusText,
+    statusHint,
+    isActive,
+    isTerminal,
+    totalCnt,
+    completedCnt,
+    sendingCnt,
+    remainingCnt,
+    pct,
+    createdAt,
+    updatedAt,
+    lastAssignedAt,
+    completedAt,
+    details,
+    workflow,
+    progress: {
+      unit: cfg.unit,
+      syncedAt: new Date().toISOString(),
+    },
+  };
+}
+
+async function findSourceTrackedOrder(category, id) {
+  const cfg = ORDER_TRACK_CATEGORIES[category];
+  if (!cfg) return null;
+  const searchOne = async (group) => {
+    const qs = group
+      ? `?status_group=${encodeURIComponent(group)}&search=${encodeURIComponent(id)}&per_page=100`
+      : `?search=${encodeURIComponent(id)}&per_page=100`;
+    const list = await hnApiCall(`${cfg.apiPath}${qs}`, 'GET', null, true, 12000);
+    if (list?.success !== true || !Array.isArray(list.data?.data)) {
+      throw new Error('Chưa đọc được trạng thái đơn từ nguồn.');
+    }
+    return list.data.data.find(o => o && String(o.id) === String(id)) || null;
+  };
+  if (cfg.hasStatusGroup) {
+    const activeHit = await searchOne('active');
+    if (activeHit) return activeHit;
+    const completedHit = await searchOne('completed');
+    if (completedHit) return completedHit;
+  } else {
+    const hit = await searchOne(null);
+    if (hit) return hit;
+  }
+  try {
+    const direct = await hnApiCall(`${cfg.apiPath}/${encodeURIComponent(id)}`, 'GET', null, true, 10000);
+    if (direct?.success && direct.data && String(direct.data.id) === String(id)) {
+      const { tasks: _ignoredTasks, ...row } = direct.data;
+      return row;
+    }
+  } catch (err) {
+    if (err?.status && err.status !== 404) throw err;
+  }
+  return null;
+}
+
+async function readTrackedOrderProgress(category, id) {
+  const lo = db.localOrders.find(o => o.category === category && String(o.remoteOrderId) === String(id)) || null;
+  const row = await findSourceTrackedOrder(category, id);
+  if (row) {
+    if (lo && lo.status !== 'cancelled') {
+      lo.status = row.status || lo.status;
+      if (row.is_active !== undefined) lo.isActive = Boolean(row.is_active);
+      if (row.total_cnt != null) lo.totalCnt = Number(row.total_cnt);
+      if (row.completed_cnt != null) lo.completedCnt = Number(row.completed_cnt);
+      if (row.sending_cnt != null) lo.sendingCnt = Number(row.sending_cnt);
+      if (row.last_assigned_at) lo.lastAssignedAt = row.last_assigned_at;
+    }
+    return buildPublicOrderTrackView(category, row, lo);
+  }
+  if (lo && lo.status === 'cancelled') {
+    return buildPublicOrderTrackView(category, {
+      id: Number(lo.remoteOrderId),
+      status: 'cancelled',
+      is_active: false,
+      total_cnt: lo.totalCnt || 0,
+      completed_cnt: lo.completedCnt || 0,
+      sending_cnt: 0,
+      created_at: lo.createdAt,
+      customer: lo.customer,
+    }, lo);
+  }
+  return null;
+}
+
+function verifyOrderTrackToken(req, res) {
+  res.set('Referrer-Policy', 'no-referrer');
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Robots-Tag', 'noindex, nofollow');
+  const match = /^(bt|bs|bf|gb|bx)_([1-9]\d{0,15})_([A-Za-z0-9_-]{32})$/.exec(String(req.params.token || ''));
+  if (!match) {
+    res.status(404).json({ success: false, message: 'Không tìm thấy đơn theo dõi.' });
+    return null;
+  }
+  const cfg = ORDER_TRACK_BY_CODE[match[1]];
+  if (!cfg) {
+    res.status(404).json({ success: false, message: 'Không tìm thấy đơn theo dõi.' });
+    return null;
+  }
+  const expected = orderTrackSignature(cfg.category, match[2]);
+  if (!expected || !crypto.timingSafeEqual(Buffer.from(match[3]), Buffer.from(expected))) {
+    res.status(404).json({ success: false, message: 'Không tìm thấy đơn theo dõi.' });
+    return null;
+  }
+  return { category: cfg.category, code: cfg.code, id: match[2] };
+}
+
+app.get('/track/order/:token', (req, res) => {
+  if (process.env.RENDER || process.env.NODE_ENV === 'production') {
+    return res.status(404).type('text/plain; charset=utf-8').send('Liên kết theo dõi không khả dụng trên tên miền này.');
+  }
+  const tok = String(req.params.token || '');
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(tok)) return res.status(404).type('text/plain; charset=utf-8').send('Liên kết theo dõi không hợp lệ.');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  const sharedUrl = trackingUrl(tok);
+  if (sharedUrl?.startsWith('https://')) return res.redirect(302, sharedUrl);
+  res.sendFile(path.join(__dirname, 'tracking/page.html'));
+});
+app.use('/track', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  res.status(404).type('text/plain; charset=utf-8').send('Liên kết theo dõi không khả dụng.');
+});
+
+app.get('/api/public/order-track/:token', asyncRoute(async (req, res) => {
+  // In production/Render, Cloudflare Worker serves /api/public/order-track/* directly from HoanNguyen (0 Render load).
+  if (process.env.RENDER || process.env.NODE_ENV === 'production') {
+    return res.status(404).json({ success: false, message: 'Không tìm thấy đơn theo dõi.' });
+  }
+  const verified = verifyOrderTrackToken(req, res);
+  if (!verified) return;
+  const { category, id } = verified;
+  const cacheKey = `${category}:${id}`;
+  const missing = () => res.status(404).json({ success: false, message: 'Không tìm thấy đơn theo dõi hoặc đơn đã bị xóa.' });
+  const ip = getClientIp(req);
+  const ipLimit = checkBoundedBucket(orderTrackLimits, `ip:${ip}`, 30, 60000, 1500);
+  if (!ipLimit.allowed) {
+    return res.set('Retry-After', String(ipLimit.retrySec)).status(429).json({
+      success: false,
+      message: 'Bạn tải dữ liệu quá nhanh. Vui lòng đợi ít giây rồi thử lại.',
+    });
+  }
+  const ordLimit = checkBoundedBucket(orderTrackLimits, `ord:${cacheKey}`, 40, 60000, 1500);
+  if (!ordLimit.allowed) {
+    return res.set('Retry-After', String(ordLimit.retrySec)).status(429).json({
+      success: false,
+      message: 'Đơn này đang được kiểm tra quá nhiều lần. Vui lòng đợi một phút rồi tải lại.',
+    });
+  }
+  const now = Date.now();
+  const wantRefresh = req.query.refresh === '1';
+  const entry = orderTrackCache.get(cacheKey);
+  if (entry) {
+    const isTerminalCached = Boolean(entry.order?.isTerminal);
+    const refreshDedupeMs = isTerminalCached ? 30000 : 4000;
+    const canReuse = wantRefresh ? (now - (entry.fetchedAt || 0) < refreshDedupeMs) : (now < entry.until);
+    if (canReuse) {
+      return entry.order ? res.json({ success: true, cached: true, order: entry.order }) : missing();
+    }
+  }
+  let pending = orderTrackPending.get(cacheKey);
+  if (!pending) {
+    pending = readTrackedOrderProgress(category, id).then(order => {
+      if (orderTrackCache.size >= 500) orderTrackCache.delete(orderTrackCache.keys().next().value);
+      const t = Date.now();
+      const ttlMs = order?.isTerminal ? 300000 : 8000;
+      orderTrackCache.set(cacheKey, { order, fetchedAt: t, until: t + ttlMs });
+      return order;
+    }).finally(() => orderTrackPending.delete(cacheKey));
+    orderTrackPending.set(cacheKey, pending);
+  }
+  try {
+    const order = await pending;
+    return order ? res.json({ success: true, cached: false, order }) : missing();
+  } catch {
+    if (entry?.order) {
+      return res.status(503).json({
+        success: false,
+        message: 'Chưa cập nhật được tiến độ mới nhất từ hệ thống. Vui lòng bấm "Tải lại dữ liệu" sau ít giây.',
+      });
+    }
+    return res.status(503).json({ success: false, message: 'Chưa tải được tiến độ đơn. Vui lòng tải lại sau.' });
+  }
+}));
+
+// ============================================================================
 // IDENTITY EXTRACTION TOOL: LIVE GAME CLIENTS, NAME <-> ROLE ID / SUID
 // ============================================================================
 app.get('/api/tools/game-clients', requireAuth, async (req, res) => {
@@ -6090,7 +6710,7 @@ const orderPathGroups = ['active', 'completed', 'active', 'completed', 'active',
 
 // Keep only source pages actually requested (hard-capped at 20 items / depth 2).
 // For CTV, skip upstream calls for categories where all owned localOrders are already settled.
-async function readOrderWindow(category, isAdmin, userId, depth, refresh, progress = 'all') {
+async function readOrderWindow(category, isAdmin, userId, depth, refresh, progress = 'all', manual = false) {
   const visible = isAdmin ? null : new Set(db.localOrders
     .filter(o => o.placedBy?.id === userId && o.status !== 'completed' && o.status !== 'cancelled')
     .map(o => String(o.category || '').startsWith('fruit_') ? 'fruit_all' : o.category));
@@ -6109,8 +6729,8 @@ async function readOrderWindow(category, isAdmin, userId, depth, refresh, progre
 
     let stream = streams.get(index);
     const now = Date.now();
-    const allowRefresh = refresh && (isAdmin || !stream || now - stream.at > 2500);
-    const needsReset = !stream || (depth === 1 && (allowRefresh || now - stream.at > ORDER_FRESH_MS));
+    const allowRefresh = refresh && (isAdmin || manual || !stream || now - stream.at > 2500);
+    const needsReset = !stream || allowRefresh || ((depth === 1 || stream.page >= streamDepth) && now - stream.at > ORDER_FRESH_MS);
 
     if (needsReset) {
       if (stream?.pending) {
@@ -6191,6 +6811,10 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     const isAdmin = user.role === 'admin';
     const categoryFilter = req.query.category || 'all';
     const wantRefresh = req.query.refresh === '1';
+    const wantManual = wantRefresh && req.query.manual === '1';
+    const now = Date.now();
+    const manualCooldownMs = isAdmin ? ORDER_MANUAL_REFRESH_COOLDOWN_ADMIN_MS : ORDER_MANUAL_REFRESH_COOLDOWN_CTV_MS;
+    const manualCooldownSec = Math.ceil(manualCooldownMs / 1000);
     if (!isAdmin) {
       const viewKey = categoryFilter && categoryFilter !== 'all' ? categoryFilter : 'order_history';
       const catLabel = CATEGORY_METADATA[viewKey]?.menuLabel || 'lịch sử đơn hàng';
@@ -6202,16 +6826,54 @@ app.get('/api/orders', requireAuth, async (req, res) => {
         { refresh: wantRefresh }
       );
     }
+    if (wantManual) {
+      const lastManualAt = manualOrderRefreshAt.get(user.id) || 0;
+      const elapsed = now - lastManualAt;
+      if (elapsed < manualCooldownMs) {
+        const retryAfterSec = Math.max(1, Math.ceil((manualCooldownMs - elapsed) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSec));
+        return res.status(429).json({
+          success: false,
+          code: 'REFRESH_COOLDOWN',
+          retryAfterSec,
+          message: `Vui lòng đợi ${retryAfterSec} giây trước khi bấm Tải dữ liệu mới để chống spam.`,
+        });
+      }
+      const mLimit = manualOrderRefreshWindow.hit(
+        user.id,
+        ORDER_MANUAL_REFRESH_WINDOW_MS,
+        isAdmin ? ORDER_MANUAL_REFRESH_LIMIT_ADMIN : ORDER_MANUAL_REFRESH_LIMIT_CTV
+      );
+      if (!mLimit.allowed) {
+        res.setHeader('Retry-After', String(mLimit.retryAfterSec));
+        return res.status(429).json({
+          success: false,
+          code: 'REFRESH_COOLDOWN',
+          retryAfterSec: mLimit.retryAfterSec,
+          message: `Bạn đã bấm Tải dữ liệu mới quá nhiều lần. Vui lòng đợi ${mLimit.retryAfterSec} giây rồi thử lại.`,
+        });
+      }
+      if (!manualOrderRefreshAt.has(user.id) && manualOrderRefreshAt.size >= 2048) {
+        manualOrderRefreshAt.delete(manualOrderRefreshAt.keys().next().value);
+      }
+      manualOrderRefreshAt.set(user.id, now);
+    }
     if (wantRefresh && !isAdmin) {
-      const rLimit = refreshUserLimiter.hit(`ord:${user.id}`, 60000, 25);
+      const rLimit = refreshUserLimiter.hit(`ord:${user.id}`, 60000, 15);
       if (!rLimit.allowed) {
         return sendRateLimited(res, rLimit.retryAfterSec, 'Bạn đang làm mới đơn hàng quá nhanh. Vui lòng đợi ít giây.');
       }
     }
-    const force = wantRefresh && (isAdmin || !orderCache.result || Date.now() - (orderCache.fetchedAt || 0) > 2500);
+    const force = wantRefresh && (isAdmin || wantManual || !orderCache.result || now - (orderCache.fetchedAt || 0) > 2500);
 
     if (!isAdmin && !db.localOrders.some(order => order.placedBy?.id === user.id)) {
-      return res.json({ success: true, orders: [], partial: false });
+      return res.json({
+        success: true,
+        orders: [],
+        partial: false,
+        syncedAt: new Date().toISOString(),
+        cooldownSec: manualCooldownSec,
+      });
     }
     const paged = req.query.paged === '1';
     const depth = Math.max(1, Math.min(MAX_ORDER_PAGE_DEPTH, Math.floor(Number(req.query.depth) || 1)));
@@ -6220,7 +6882,7 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     const remote = !hasUnsettledCtvOrder
       ? { pages: orderPaths.map(() => null), partial: false, more: false }
       : paged
-        ? await readOrderWindow(categoryFilter, isAdmin, user.id, depth, wantRefresh, progressFilter)
+        ? await readOrderWindow(categoryFilter, isAdmin, user.id, depth, wantRefresh, progressFilter, wantManual)
         : await loadRemoteOrders(force);
 
     // Fetch live active & completed orders from HoanNguyen across all endpoints
@@ -6346,6 +7008,7 @@ app.get('/api/orders', requireAuth, async (req, res) => {
                 ? lo.note
                 : null,
         weather: lo.category === 'weather_buff' ? lo.weather || null : undefined,
+        customerTrackUrl: resolveCustomerTrackUrl(lo) || undefined,
         weatherDeleteAt: !isAdmin ? weatherDeleteAvailableAt(lo) : undefined,
         cancelRequested: !!lo.cancelRequested,
         requiresReview: !!lo.requiresReview,
@@ -6428,6 +7091,7 @@ app.get('/api/orders', requireAuth, async (req, res) => {
           lastAssignedAt: rem.last_assigned_at || null,
           note: rem.price_adjustment_note || rem.note || null,
           weather: cat === 'weather_buff' ? weatherMeta : undefined,
+          customerTrackUrl: resolveCustomerTrackUrl({ category: cat, remoteOrderId: rem.id }) || undefined,
           createdAt: rem.created_at || new Date().toISOString(),
           source: 'hoannguyen_sync',
         });
@@ -6507,6 +7171,8 @@ app.get('/api/orders', requireAuth, async (req, res) => {
       maxVisibleOrders: MAX_VISIBLE_ORDERS,
       orderStats,
       partial: remote.partial,
+      syncedAt: new Date().toISOString(),
+      cooldownSec: manualCooldownSec,
       remoteSummaries: isAdmin
         ? {
           fruit_coin: fruitActiveRes?.summary || fruitActiveRes?.data?.summary || null,
@@ -6573,6 +7239,7 @@ app.put('/api/orders/:category/:remoteId/toggle-active', requireAuth, financialG
     }
     const r = await hnApiCall(`${meta.apiOrderPath}/${encodeURIComponent(remoteId)}/toggle-active`, 'PUT');
     orderCache = {};
+    if (category !== 'weather_buff') orderTrackCache.delete(`${category}:${String(remoteId).trim()}`);
     if (lo && r?.data) {
       lo.isActive = r.data.is_active ?? !lo.isActive;
       if (r.data.status) lo.status = r.data.status;
@@ -6912,6 +7579,7 @@ app.delete('/api/orders/:category/:remoteId', requireAuth, financialGuard, limit
       }
     }
     orderCache = {};
+    if (category !== 'weather_buff') orderTrackCache.delete(`${category}:${String(remoteId).trim()}`);
 
     let refundedAmount = 0;
     let ownerName = '';
