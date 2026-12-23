@@ -40,6 +40,16 @@ const ORDER_TRACK_CATEGORIES = {
     hasStatusGroup: true,
     primaryStat: 'followers',
   },
+  bc: {
+    category: 'buff_buoc_chan',
+    label: 'Tăng Bước Chân',
+    kicker: 'THEO DÕI ĐƠN BƯỚC CHÂN',
+    unit: 'bước chân',
+    runStepTitle: 'Đang tăng bước chân',
+    apiPath: '/api/buff-buoc-chan-orders',
+    hasStatusGroup: true,
+    primaryStat: 'visits',
+  },
   gb: {
     category: 'guestbook',
     label: 'Bài viết',
@@ -250,14 +260,17 @@ function buildPublicOrderView(cfg, row, blockedHost) {
   const isActive = isTerminal ? false : Boolean(row.is_active ?? true);
   const pct = isCompleted ? 100 : (totalCnt > 0 ? Math.min(100, Math.round((completedCnt / totalCnt) * 100)) : 0);
 
-  const waitingInQueue = Boolean(row.waiting_for_order_id);
+  const waitingInQueue = Boolean(row.waiting_for_order_id || row.waiting_for_turn);
   const waitNotice = isTerminal ? null : translateWaitNotice(row.latest_wait_error_key, cfg, blockedHost);
   const presence = category === 'buff_tim' ? sanitizePublicNote(row.customer_presence, blockedHost) : null;
   const presenceOnline = category === 'buff_tim' && typeof row.customer_presence_online === 'boolean' ? row.customer_presence_online : null;
   const homePartyOpen = category === 'buff_sao' && typeof row.home_party_open === 'boolean' ? row.home_party_open : null;
   const homePartyPresence = category === 'buff_sao' ? sanitizePublicNote(row.home_party_presence, blockedHost) : null;
   const homePartyNote = category === 'buff_sao' && !isTerminal ? sanitizePublicNote(row.home_party_note, blockedHost) : null;
-  const awaitingVerify = category === 'buff_sao' && !isTerminal && Boolean(row.awaiting_like_verify);
+  const awaitingVerify = !isTerminal && (
+    (category === 'buff_sao' && Boolean(row.awaiting_like_verify)) ||
+    (category === 'buff_buoc_chan' && Boolean(row.awaiting_visit_verify))
+  );
   const guestbookMessage = category === 'guestbook' ? sanitizePublicNote(row.guest_book_message || '', blockedHost) : null;
 
   let statusText = 'Chờ xử lý';
@@ -285,7 +298,9 @@ function buildPublicOrderView(cfg, row, blockedHost) {
     if (category === 'buff_sao' && homePartyOpen === false && homePartyNote) {
       statusHint = `Đang chờ tiệc tại nhà: ${homePartyNote}.`;
     } else if (awaitingVerify) {
-      statusHint = 'Đang xác minh lượt sao vừa buff cho nhân vật.';
+      statusHint = category === 'buff_buoc_chan'
+        ? 'Đang đối chiếu số bước chân vừa tăng cho nhân vật.'
+        : 'Đang xác minh lượt sao vừa buff cho nhân vật.';
     } else if (remainingCnt === 0 && totalCnt > 0) {
       statusHint = `Đã đủ ${fmtNumVi(totalCnt)} ${cfg.unit} — hệ thống đang đối soát & chốt hoàn thành đơn.`;
     } else if (sendingCnt > 0) {
@@ -402,6 +417,7 @@ function buildPublicOrderView(cfg, row, blockedHost) {
     buff_tim: `Buff ${fmtNumVi(totalCnt)} Tim`,
     buff_sao: `Buff ${fmtNumVi(totalCnt)} Sao`,
     buff_fan: `Tăng ${fmtNumVi(totalCnt)} Fan`,
+    buff_buoc_chan: `Tăng ${fmtNumVi(totalCnt)} Bước chân`,
     guestbook: `Kí tường ${fmtNumVi(totalCnt)} bài viết`,
     buff_luot_xem: `Tăng ${fmtNumVi(totalCnt)} Lượt xem`,
   };
@@ -594,8 +610,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    // Direct Read-Only Order Tracking (Tim, Sao, Fan, Bài viết, Lượt xem) -> Direct to upstream, ZERO Render load!
-    const order = /^\/api\/public\/order-track\/(bt|bs|bf|gb|bx)_([1-9]\d{0,15})_([A-Za-z0-9_-]{32})$/.exec(url.pathname);
+    // Direct Read-Only Order Tracking (Tim, Sao, Fan, Bước chân, Bài viết, Lượt xem) -> Direct to upstream, ZERO Render load!
+    const order = /^\/api\/public\/order-track\/(bt|bs|bf|bc|gb|bx)_([1-9]\d{0,15})_([A-Za-z0-9_-]{32})$/.exec(url.pathname);
     if (!order || request.method !== 'GET') return errorResp(404, 'Không tìm thấy trang.');
 
     const limit = await env.TRACK_LIMIT.limit({ key: request.headers.get('CF-Connecting-IP') || 'unknown' });

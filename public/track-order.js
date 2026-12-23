@@ -65,6 +65,7 @@
     heart: '<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>',
     star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
     fan: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/>',
+    footprints: '<path d="M4 16v-2.38C4 11.5 2.97 10.5 3 8c.03-2.72 1.49-6 4.5-6C9.37 2 10 3.8 10 5.5c0 3.11-2 5.66-2 8.68V16a2 2 0 1 1-4 0Z"/><path d="M20 20v-2.38c0-2.12 1.03-3.12 1-5.62-.03-2.72-1.49-6-4.5-6C14.63 6 14 7.8 14 9.5c0 3.11 2 5.66 2 8.68V20a2 2 0 1 0 4 0Z"/><path d="M16 17h4"/><path d="M4 13h4"/>',
     message: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/>',
     eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
     alert: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
@@ -73,6 +74,7 @@
     buff_tim: { icon: 'heart', accent: '#d6336c', badge: 'Buff Tim' },
     buff_sao: { icon: 'star', accent: '#b7791f', badge: 'Buff Sao' },
     buff_fan: { icon: 'fan', accent: '#28754e', badge: 'Tăng Fan' },
+    buff_buoc_chan: { icon: 'footprints', accent: '#9333ea', badge: 'Tăng Bước Chân' },
     guestbook: { icon: 'message', accent: '#2b6cb0', badge: 'Bài viết' },
     buff_luot_xem: { icon: 'eye', accent: '#7c3aed', badge: 'Lượt xem hồ sơ' },
   };
@@ -154,8 +156,9 @@
       }
       if (cust.stats.profileVisits !== undefined) {
         statsItems.push(`<span class="wt-stat-chip ${prim === 'profileVisits' ? 'is-primary' : ''}">${iconSvg(ICONS.eye, 12)}<span>${fmtNum(cust.stats.profileVisits)}</span></span>`);
-      } else if (cust.stats.visits !== undefined) {
-        statsItems.push(`<span class="wt-stat-chip">${iconSvg(ICONS.eye, 12)}<span>${fmtNum(cust.stats.visits)}</span></span>`);
+      }
+      if (cust.stats.visits !== undefined && (prim === 'visits' || cust.stats.profileVisits === undefined)) {
+        statsItems.push(`<span class="wt-stat-chip ${prim === 'visits' ? 'is-primary' : ''}">${iconSvg(ICONS.footprints, 12)}<span>${fmtNum(cust.stats.visits)}</span></span>`);
       }
     }
 

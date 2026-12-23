@@ -67,6 +67,18 @@ test('tracking Worker fetches order-track directly from upstream (zero Render lo
           : [];
         return Response.json({ success: true, data: { data: list, total: list.length } });
       }
+      if (u.pathname === '/api/buff-buoc-chan-orders') {
+        const list = u.searchParams.get('status_group') === 'active'
+          ? [{
+              id: 509, status: 'assigned', is_active: true, total_cnt: 5000, completed_cnt: 1200, sending_cnt: 8,
+              awaiting_visit_verify: true, waiting_for_turn: false, total_price: 100000,
+              created_at: '2026-12-23T14:00:00+07:00',
+              customer: { id: 15, nickname: 'KhachBuoc', suid: 'LEAK-SUID-BC' },
+              game_profile: { nickname: 'KhachBuoc', region: 'vn1', achievement_level: 19, total_home_visit_count: 3420 },
+            }]
+          : [];
+        return Response.json({ success: true, data: { data: list, total: list.length } });
+      }
       if (u.pathname === '/api/guestbook-orders') {
         return Response.json({
           success: true,
@@ -98,6 +110,7 @@ test('tracking Worker fetches order-track directly from upstream (zero Render lo
   // 2. Tampered sig, wrong category code, or non-GET mutations are strictly 404 (0 upstream calls)
   const timToken = signOrderToken('bt', 'buff_tim', '22400', env.HN_EMAIL, env.HN_PASSWORD);
   const gbToken = signOrderToken('gb', 'guestbook', '265', env.HN_EMAIL, env.HN_PASSWORD);
+  const bcToken = signOrderToken('bc', 'buff_buoc_chan', '509', env.HN_EMAIL, env.HN_PASSWORD);
   assert.equal((await send('/api/public/order-track/bt_22400_' + 'z'.repeat(32))).status, 404);
   assert.equal((await send('/api/public/order-track/bs_22400_' + timToken.split('_')[2])).status, 404);
   assert.equal((await send('/api/public/order-track/zz_22400_' + 'z'.repeat(32))).status, 404);
@@ -138,6 +151,19 @@ test('tracking Worker fetches order-track directly from upstream (zero Render lo
   assert.equal(gbBody.order.isTerminal, true);
   assert.equal(gbBody.order.details.guestbookMessage, 'Chúc vui vẻ!');
   assert.equal(tokenEpoch, 2);
+  assert.equal(backendCalls.length, 0);
+
+  // 5b. Valid Tăng Bước Chân (bc_) fetches directly from /api/buff-buoc-chan-orders with primaryStat=visits & awaitingVerify
+  const bcRes = await send('/api/public/order-track/' + bcToken);
+  assert.equal(bcRes.status, 200);
+  const bcBody = await bcRes.json();
+  assert.equal(bcBody.order.category, 'buff_buoc_chan');
+  assert.equal(bcBody.order.primaryStat, 'visits');
+  assert.equal(bcBody.order.completedCnt, 1200);
+  assert.equal(bcBody.order.details.awaitingVerify, true);
+  assert.match(bcBody.order.statusHint, /đối chiếu số bước chân/i);
+  assert.equal(bcBody.order.customer.stats.visits, 3420);
+  assert.equal(JSON.stringify(bcBody).toLowerCase().includes('leak-suid-bc'), false);
   assert.equal(backendCalls.length, 0);
 
   // 6. Rate limit blocks requests before hitting upstream

@@ -1263,6 +1263,7 @@ const DEFAULT_DB = {
       buff_tim: 5000,
       buff_luot_xem: 5000,
       buff_fan: 5000,
+      buff_buoc_chan: 5000,
       buff_sao: 5000,
       guestbook: 5000,
       farm_gift: 5000,
@@ -1276,6 +1277,7 @@ const DEFAULT_DB = {
       buff_tim: 'fixed',
       buff_luot_xem: 'fixed',
       buff_fan: 'fixed',
+      buff_buoc_chan: 'fixed',
       buff_sao: 'fixed',
       guestbook: 'fixed',
       farm_gift: 'fixed',
@@ -1289,6 +1291,7 @@ const DEFAULT_DB = {
       buff_tim: 0,
       buff_luot_xem: 0,
       buff_fan: 0,
+      buff_buoc_chan: 0,
       buff_sao: 0,
       guestbook: 0,
       farm_gift: 0,
@@ -3290,6 +3293,15 @@ const CATEGORY_METADATA = {
     settingKey: 'is_send_bufffanorder',
     rateKey: 'buff_fan_order',
   },
+  buff_buoc_chan: {
+    key: 'buff_buoc_chan',
+    name: 'Đơn Tăng Bước Chân',
+    menuLabel: 'Tăng Bước Chân',
+    unit: 'bước chân',
+    apiOrderPath: '/api/buff-buoc-chan-orders',
+    settingKey: 'is_send_buffbuocchanorder',
+    rateKey: 'buff_buoc_chan_order',
+  },
   buff_sao: {
     key: 'buff_sao',
     name: 'Đơn Buff Sao',
@@ -4457,7 +4469,7 @@ let catalogCache = {
 const catalogResponseCache = new Map();
 
 const SETTINGS_KEYS_PATH =
-  '/api/settings?keys=is_send_task,is_send_fruitorder,is_send_fruitorder_coin,is_send_fruitorder_fruit,is_send_farmgiftorder,is_send_mailgiftorder,is_send_guestbookorder,is_send_bufftimorder,is_send_buffluotxemorder,is_send_bufffanorder,is_send_buffsaoorder,is_send_weatherbufforder,min_coin_per_fruit,max_coin_for_fruit_order,max_fruits_per_customer_per_day,is_buff_sao_custom_quantity,is_buff_tim_custom_quantity';
+  '/api/settings?keys=is_send_task,is_send_fruitorder,is_send_fruitorder_coin,is_send_fruitorder_fruit,is_send_farmgiftorder,is_send_mailgiftorder,is_send_guestbookorder,is_send_bufftimorder,is_send_buffluotxemorder,is_send_bufffanorder,is_send_buffbuocchanorder,is_send_buffsaoorder,is_send_weatherbufforder,min_coin_per_fruit,max_coin_for_fruit_order,max_fruits_per_customer_per_day,is_buff_sao_custom_quantity,is_buff_tim_custom_quantity';
 
 function resolveSettingFlag(hnSettings, key, fallbackKey = null) {
   if (hnSettings && Object.prototype.hasOwnProperty.call(hnSettings, key) && hnSettings[key] !== undefined) {
@@ -4483,6 +4495,7 @@ function computeSystemStatus(hnSettings) {
     buff_tim: isSendTask && enabled(hnSettings?.is_send_bufftimorder),
     buff_luot_xem: isSendTask && enabled(hnSettings?.is_send_buffluotxemorder),
     buff_fan: isSendTask && enabled(hnSettings?.is_send_bufffanorder),
+    buff_buoc_chan: isSendTask && enabled(hnSettings?.is_send_buffbuocchanorder),
     buff_sao: isSendTask && enabled(hnSettings?.is_send_buffsaoorder),
     weather_buff: isSendTask && weatherAllowed,
     fruit_coin: fruitCoinActive,
@@ -4500,6 +4513,7 @@ const VALID_CATALOG_SCOPES = new Set([
   'buff_tim',
   'buff_luot_xem',
   'buff_fan',
+  'buff_buoc_chan',
   'buff_sao',
   'guestbook',
   'farm_gift',
@@ -4520,6 +4534,7 @@ function ensureRawCatalogShell() {
       buffTimPackages: [],
       buffLuotXemPackages: [],
       buffFanPackages: [],
+      buffBuocChanPackages: [],
       buffSaoPackages: [],
       guestbookPackages: [],
       farmGifts: [],
@@ -4575,6 +4590,9 @@ async function fetchScopedCatalogFromHoanNguyen(scope, { force = true, maxAgeMs 
     if (scope === 'buff_fan') {
       reqs.buffFan = hnApiCall('/api/buff-fan-price-packages?active=1', 'GET', null, true, timeoutMs).catch(error => ({ upstreamError: error }));
     }
+    if (scope === 'buff_buoc_chan') {
+      reqs.buffBuocChan = hnApiCall('/api/buff-buoc-chan-price-packages?active=1', 'GET', null, true, timeoutMs).catch(error => ({ upstreamError: error }));
+    }
     if (scope === 'buff_sao') {
       reqs.buffSao = hnApiCall('/api/buff-sao-price-packages?active=1', 'GET', null, true, timeoutMs).catch(error => ({ upstreamError: error }));
     }
@@ -4613,6 +4631,7 @@ async function fetchScopedCatalogFromHoanNguyen(scope, { force = true, maxAgeMs 
     if (results.buffTim) raw.buffTimPackages = Array.isArray(results.buffTim.data) ? results.buffTim.data : [];
     if (results.buffLuotXem) raw.buffLuotXemPackages = Array.isArray(results.buffLuotXem.data) ? results.buffLuotXem.data : [];
     if (results.buffFan) raw.buffFanPackages = Array.isArray(results.buffFan.data) ? results.buffFan.data : [];
+    if (results.buffBuocChan) raw.buffBuocChanPackages = Array.isArray(results.buffBuocChan.data) ? results.buffBuocChan.data : [];
     if (results.buffSao) raw.buffSaoPackages = Array.isArray(results.buffSao.data) ? results.buffSao.data : [];
     if (results.guestbook) raw.guestbookPackages = Array.isArray(results.guestbook.data) ? results.guestbook.data : [];
     if (results.farmGifts) raw.farmGifts = Array.isArray(results.farmGifts.data) ? results.farmGifts.data : [];
@@ -4674,6 +4693,7 @@ async function buildRawCatalogFromHoanNguyen(force = false, opts = {}) {
     buffTimRes,
     buffLuotXemRes,
     buffFanRes,
+    buffBuocChanRes,
     buffSaoRes,
     guestbookRes,
     farmGiftsRes,
@@ -4690,6 +4710,7 @@ async function buildRawCatalogFromHoanNguyen(force = false, opts = {}) {
     hnApiCall('/api/buff-tim-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
     hnApiCall('/api/buff-luot-xem-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
     hnApiCall('/api/buff-fan-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
+    hnApiCall('/api/buff-buoc-chan-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
     hnApiCall('/api/buff-sao-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
     hnApiCall('/api/guestbook-price-packages?active=1', 'GET', null, true, timeoutMs).catch(() => ({ data: [] })),
     // IMPORTANT: Only fetch active=1 gifts for seller order creation, matching HoanNguyen exactly!
@@ -4718,6 +4739,7 @@ async function buildRawCatalogFromHoanNguyen(force = false, opts = {}) {
     buffTimPackages: Array.isArray(buffTimRes?.data) ? buffTimRes.data : [],
     buffLuotXemPackages: Array.isArray(buffLuotXemRes?.data) ? buffLuotXemRes.data : [],
     buffFanPackages: Array.isArray(buffFanRes?.data) ? buffFanRes.data : [],
+    buffBuocChanPackages: Array.isArray(buffBuocChanRes?.data) ? buffBuocChanRes.data : [],
     buffSaoPackages: Array.isArray(buffSaoRes?.data) ? buffSaoRes.data : [],
     guestbookPackages: Array.isArray(guestbookRes?.data) ? guestbookRes.data : [],
     farmGifts: Array.isArray(farmGiftsRes?.data) ? farmGiftsRes.data : [],
@@ -5056,6 +5078,12 @@ app.get('/api/catalog', requireAuth, async (req, res) => {
         .sort((a, b) => Number(a.quantity || 0) - Number(b.quantity || 0))
         .map(pkg => buildPublicPackage(pkg, 'buff_fan', isAdmin, 0, productPrices));
     }
+    if (want('buff_buoc_chan')) {
+      catalog.buff_buoc_chan = raw.buffBuocChanPackages
+        .filter(pkg => enabled(pkg.is_active))
+        .sort((a, b) => Number(a.quantity || 0) - Number(b.quantity || 0))
+        .map(pkg => buildPublicPackage(pkg, 'buff_buoc_chan', isAdmin, 0, productPrices));
+    }
     if (want('buff_sao')) {
       catalog.buff_sao = raw.buffSaoPackages.map((pkg) => buildPublicPackage(pkg, 'buff_sao', isAdmin, 0, productPrices));
     }
@@ -5149,7 +5177,7 @@ app.get('/api/catalog', requireAuth, async (req, res) => {
       if (isAdmin && req.query.pricingTab === 'packages') {
         const packages = [];
         const counts = {};
-        for (const key of ['fruit_coin', 'buff_tim', 'buff_luot_xem', 'buff_fan', 'buff_sao', 'guestbook', 'weather_buff', 'farm_gift', 'mail_gift']) {
+        for (const key of ['fruit_coin', 'buff_tim', 'buff_luot_xem', 'buff_fan', 'buff_buoc_chan', 'buff_sao', 'guestbook', 'weather_buff', 'farm_gift', 'mail_gift']) {
           const rows = catalog[key] || [];
           const grouped = key === 'farm_gift' || key === 'mail_gift';
           let count = 0;
@@ -5490,6 +5518,16 @@ const ORDER_TRACK_CATEGORIES = {
     hasStatusGroup: true,
     primaryStat: 'followers',
   },
+  buff_buoc_chan: {
+    code: 'bc',
+    label: 'Tăng Bước Chân',
+    kicker: 'THEO DÕI ĐƠN BƯỚC CHÂN',
+    unit: 'bước chân',
+    runStepTitle: 'Đang tăng bước chân',
+    apiPath: '/api/buff-buoc-chan-orders',
+    hasStatusGroup: true,
+    primaryStat: 'visits',
+  },
   guestbook: {
     code: 'gb',
     label: 'Bài viết',
@@ -5702,14 +5740,17 @@ function buildPublicOrderTrackView(category, row, localOrder = null) {
   const isActive = isTerminal ? false : Boolean(row.is_active ?? localOrder?.isActive ?? true);
   const pct = isCompleted ? 100 : (totalCnt > 0 ? Math.min(100, Math.round((completedCnt / totalCnt) * 100)) : 0);
 
-  const waitingInQueue = Boolean(row.waiting_for_order_id);
+  const waitingInQueue = Boolean(row.waiting_for_order_id || row.waiting_for_turn);
   const waitNotice = isTerminal ? null : translateOrderWaitNotice(row.latest_wait_error_key, category);
   const presence = category === 'buff_tim' ? sanitizePublicOrderNote(row.customer_presence) : null;
   const presenceOnline = category === 'buff_tim' && typeof row.customer_presence_online === 'boolean' ? row.customer_presence_online : null;
   const homePartyOpen = category === 'buff_sao' && typeof row.home_party_open === 'boolean' ? row.home_party_open : null;
   const homePartyPresence = category === 'buff_sao' ? sanitizePublicOrderNote(row.home_party_presence) : null;
   const homePartyNote = category === 'buff_sao' && !isTerminal ? sanitizePublicOrderNote(row.home_party_note) : null;
-  const awaitingVerify = category === 'buff_sao' && !isTerminal && Boolean(row.awaiting_like_verify);
+  const awaitingVerify = !isTerminal && (
+    (category === 'buff_sao' && Boolean(row.awaiting_like_verify)) ||
+    (category === 'buff_buoc_chan' && Boolean(row.awaiting_visit_verify))
+  );
   const guestbookMessage = category === 'guestbook' ? sanitizePublicOrderNote(row.guest_book_message || '') : null;
 
   let statusText = 'Chờ xử lý';
@@ -5737,7 +5778,9 @@ function buildPublicOrderTrackView(category, row, localOrder = null) {
     if (category === 'buff_sao' && homePartyOpen === false && homePartyNote) {
       statusHint = `Đang chờ tiệc tại nhà: ${homePartyNote}.`;
     } else if (awaitingVerify) {
-      statusHint = 'Đang xác minh lượt sao vừa buff cho nhân vật.';
+      statusHint = category === 'buff_buoc_chan'
+        ? 'Đang đối chiếu số bước chân vừa tăng cho nhân vật.'
+        : 'Đang xác minh lượt sao vừa buff cho nhân vật.';
     } else if (remainingCnt === 0 && totalCnt > 0) {
       statusHint = `Đã đủ ${totalCnt.toLocaleString('vi-VN')} ${cfg.unit} — hệ thống đang đối soát & chốt hoàn thành đơn.`;
     } else if (sendingCnt > 0) {
@@ -5823,6 +5866,7 @@ function buildPublicOrderTrackView(category, row, localOrder = null) {
     buff_tim: `Buff ${totalCnt.toLocaleString('vi-VN')} Tim`,
     buff_sao: `Buff ${totalCnt.toLocaleString('vi-VN')} Sao`,
     buff_fan: `Tăng ${totalCnt.toLocaleString('vi-VN')} Fan`,
+    buff_buoc_chan: `Tăng ${totalCnt.toLocaleString('vi-VN')} Bước chân`,
     guestbook: `Kí tường ${totalCnt.toLocaleString('vi-VN')} bài viết`,
     buff_luot_xem: `Tăng ${totalCnt.toLocaleString('vi-VN')} Lượt xem`,
   };
@@ -5938,7 +5982,7 @@ function verifyOrderTrackToken(req, res) {
   res.set('Referrer-Policy', 'no-referrer');
   res.set('Cache-Control', 'no-store');
   res.set('X-Robots-Tag', 'noindex, nofollow');
-  const match = /^(bt|bs|bf|gb|bx)_([1-9]\d{0,15})_([A-Za-z0-9_-]{32})$/.exec(String(req.params.token || ''));
+  const match = /^(bt|bs|bf|bc|gb|bx)_([1-9]\d{0,15})_([A-Za-z0-9_-]{32})$/.exec(String(req.params.token || ''));
   if (!match) {
     res.status(404).json({ success: false, message: 'Không tìm thấy đơn theo dõi.' });
     return null;
@@ -6545,6 +6589,32 @@ app.post('/api/orders/place', requireAuth, financialGuard, limitInteractive, asy
           : {}),
         confirm_duplicate_customer: !!confirm_duplicate_customer,
       };
+    } else if (category === 'buff_buoc_chan') {
+      apiPath = CATEGORY_METADATA[category].apiOrderPath;
+      const pkg = rawCatalog.buffBuocChanPackages.find(p => Number(p.id) === Number(price_package_id));
+      if (!pkg || !enabled(pkg.is_active) || !validMoney(Number(pkg.total_price), false) ||
+        !Number.isSafeInteger(Number(pkg.quantity)) || Number(pkg.quantity) <= 0) {
+        return res.status(400).json({ success: false, message: 'Gói Tăng Bước Chân không hợp lệ.' });
+      }
+      const priced = resolvePackageOrderPricing(category, pkg, 0, user.productPrices, expect_sale !== false, expect_package_sale_id);
+      if (priced.requestedSaleMissing) {
+        return res.status(409).json({ success: false, code: 'PRICE_CHANGED', message: 'Gói Sale đã hết slot hoặc vừa thay đổi giá. Vui lòng chọn lại gói khác!' });
+      }
+      const { calc, isOnSale: useSale, saleId } = priced;
+      costPrice = calc.costEffective;
+      sellPrice = calc.sellEffective;
+      selectedPackageQuantity = Number(pkg.quantity);
+      orderSummary = `Gói ${selectedPackageQuantity.toLocaleString('vi-VN')} Bước chân${useSale ? ' (Sale)' : ''}`;
+      hnPayload = {
+        customer_id: Number(customer_id),
+        game_profile_id: game_profile_id ? Number(game_profile_id) : undefined,
+        price_package_id: Number(pkg.id),
+        is_active: true,
+        ...(useSale || Object.hasOwn(pkg, 'is_on_sale')
+          ? { expect_sale: !!useSale, expect_package_sale_id: useSale ? saleId : null }
+          : {}),
+        confirm_duplicate_customer: !!confirm_duplicate_customer,
+      };
     } else if (category === 'buff_sao') {
       apiPath = '/api/buff-sao-orders';
       const pkg = rawCatalog.buffSaoPackages.find((p) => Number(p.id) === Number(price_package_id));
@@ -6862,6 +6932,8 @@ const orderPaths = [
   '/api/buff-luot-xem-orders?page=1&per_page=10&status_group=completed',
   '/api/buff-fan-orders?page=1&per_page=20&status_group=active&include_summary=1',
   '/api/buff-fan-orders?page=1&per_page=10&status_group=completed',
+  '/api/buff-buoc-chan-orders?page=1&per_page=20&status_group=active&include_summary=1',
+  '/api/buff-buoc-chan-orders?page=1&per_page=10&status_group=completed',
 ];
 
 const ORDER_FRESH_MS = 25000;
@@ -6897,8 +6969,8 @@ async function fetchRemoteOrderPages(cache) {
   return cache.result;
 }
 
-const orderCategories = ['fruit_all', 'fruit_all', 'buff_tim', 'buff_tim', 'buff_sao', 'buff_sao', 'guestbook', 'farm_gift', 'mail_gift', 'weather_buff', 'weather_buff', 'buff_luot_xem', 'buff_luot_xem', 'buff_fan', 'buff_fan'];
-const orderPathGroups = ['active', 'completed', 'active', 'completed', 'active', 'completed', 'both', 'both', 'both', 'active', 'completed', 'active', 'completed', 'active', 'completed'];
+const orderCategories = ['fruit_all', 'fruit_all', 'buff_tim', 'buff_tim', 'buff_sao', 'buff_sao', 'guestbook', 'farm_gift', 'mail_gift', 'weather_buff', 'weather_buff', 'buff_luot_xem', 'buff_luot_xem', 'buff_fan', 'buff_fan', 'buff_buoc_chan', 'buff_buoc_chan'];
+const orderPathGroups = ['active', 'completed', 'active', 'completed', 'active', 'completed', 'both', 'both', 'both', 'active', 'completed', 'active', 'completed', 'active', 'completed', 'active', 'completed'];
 
 // Keep only source pages actually requested (hard-capped at 20 items / depth 2).
 // For CTV, skip upstream calls for categories where all owned localOrders are already settled.
@@ -7094,6 +7166,8 @@ app.get('/api/orders', requireAuth, async (req, res) => {
       viewsCompRes,
       fanActiveRes,
       fanCompRes,
+      buocChanActiveRes,
+      buocChanCompRes,
     ] = remote.pages;
 
     const remoteMap = new Map();
@@ -7121,6 +7195,8 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     collectRemote(viewsCompRes, 'buff_luot_xem');
     collectRemote(fanActiveRes, 'buff_fan');
     collectRemote(fanCompRes, 'buff_fan');
+    collectRemote(buocChanActiveRes, 'buff_buoc_chan');
+    collectRemote(buocChanCompRes, 'buff_buoc_chan');
 
     const matchedRemoteKeys = new Set();
     let newlyCompletedCount = 0;
@@ -7237,6 +7313,8 @@ app.get('/api/orders', requireAuth, async (req, res) => {
           summary = `Gói ${Number(rem.total_cnt || 0).toLocaleString('vi-VN')} lượt xem hồ sơ`;
         } else if (cat === 'buff_fan') {
           summary = `Gói ${Number(rem.total_cnt || 0).toLocaleString('vi-VN')} Fan`;
+        } else if (cat === 'buff_buoc_chan') {
+          summary = `Gói ${Number(rem.total_cnt || 0).toLocaleString('vi-VN')} Bước chân`;
         } else if (cat === 'guestbook') {
           summary = `Bài viết: "${String(rem.guest_book_message || '').slice(0, 28)}"`;
         } else if (cat === 'weather_buff') {
@@ -7372,6 +7450,7 @@ app.get('/api/orders', requireAuth, async (req, res) => {
           buff_sao: saoActiveRes?.summary || saoActiveRes?.data?.summary || null,
           buff_luot_xem: viewsActiveRes?.summary || viewsActiveRes?.data?.summary || null,
           buff_fan: fanActiveRes?.summary || fanActiveRes?.data?.summary || null,
+          buff_buoc_chan: buocChanActiveRes?.summary || buocChanActiveRes?.data?.summary || null,
           weather_buff: weatherRes?.summary || weatherRes?.data?.summary || null,
         }
         : undefined,
@@ -8942,7 +9021,7 @@ app.put(['/api/admin/settings', '/api/admin/ctv/:id/pricing'], requireAdmin, asy
     const upstreamEmail = sourceEmail !== undefined ? sourceEmail : hoanNguyenEmail;
     const upstreamPassword = sourcePassword !== undefined ? sourcePassword : hoanNguyenPassword;
 
-    const catKeyPattern = /^(fruit_coin|fruit_by_fruit|buff_tim|buff_luot_xem|buff_fan|buff_sao|guestbook|farm_gift|mail_gift|weather_buff)$/;
+    const catKeyPattern = /^(fruit_coin|fruit_by_fruit|buff_tim|buff_luot_xem|buff_fan|buff_buoc_chan|buff_sao|guestbook|farm_gift|mail_gift|weather_buff)$/;
     for (const value of [defaultMarkup, defaultFruitUnitMarkup]) {
       if (value !== undefined && !validMoney(value)) throw new Error('Mức cộng giá phải là số nguyên không âm và hữu hạn.');
     }
@@ -8973,7 +9052,7 @@ app.put(['/api/admin/settings', '/api/admin/ctv/:id/pricing'], requireAdmin, asy
     }
     for (const [label, values, keyPattern] of [
       ['categoryMarkups', categoryMarkups, catKeyPattern],
-      ['packagePriceOverrides', packagePriceOverrides, /^(fruit_coin|buff_tim|buff_luot_xem|buff_fan|buff_sao|guestbook|farm_gift|mail_gift|weather_buff):[1-9]\d*$/],
+      ['packagePriceOverrides', packagePriceOverrides, /^(fruit_coin|buff_tim|buff_luot_xem|buff_fan|buff_buoc_chan|buff_sao|guestbook|farm_gift|mail_gift|weather_buff):[1-9]\d*$/],
       ['fruitUnitPrices', fruitUnitPrices, /^[1-9]\d*$/],
       ['fruitMutationPrices', fruitMutationPrices, /^[1-9]\d*:(?:[1-9]|1\d)$/],
     ]) {

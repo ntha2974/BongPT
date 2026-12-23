@@ -277,7 +277,7 @@ test('empty CTV history skips source calls and concurrent admin reads share a pa
   const admin = (await server.login('owner', 'owner-test-password')).body.token;
   const reads = await Promise.all([1, 2].map(() => server.request('/api/orders', 'GET', admin)));
   assert.ok(reads.every(r => r.status === 200 && r.body.partial === true));
-  assert.equal(requests, 15);
+  assert.equal(requests, 17);
 });
 
 test('CTV navigation cannot render admin pages or preserve prior admin data', () => {
@@ -1110,7 +1110,7 @@ test('CTV category edits, inheritance and resets stay isolated through quotes an
   assert.equal((await server.request(url, 'PUT', token, { categoryRules: rules })).status, 403);
   assert.equal((await put({ categoryRules: rules, packagePriceOverrides: { 'buff_tim:7': 21000 } })).status, 200);
   const selected = await scoped();
-  assert.equal(Object.keys(selected.categoryPricing).length, 10);
+  assert.equal(Object.keys(selected.categoryPricing).length, 11);
   assert.equal(selected.categoryPricing.buff_tim.productCount, 1);
   assert.equal(selected.categoryPricing.buff_sao.personal, false);
   assert.equal(selected.catalog.buff_tim[0].total_price, 21000);
@@ -3689,4 +3689,129 @@ test('long-term hard-cap compaction rolls up excess settled orders and transacti
   // 650 * 10,000 + 15,000 = 6,515,000 total revenue (zero loss after compaction!)
   assert.equal(ov.stats.ctvRevenue, 6515000);
   assert.equal(ov.stats.ctvProfit, 650 * 3000 + 5000);
+});
+
+test('buff-buoc-chan packages, CTV pricing, checkout, order isolation, and bc_ tracking work end-to-end', async t => {
+  const category = 'buff_buoc_chan';
+  const sourceOrders = '/api/buff-buoc-chan-orders';
+  const standardSource = financeSource();
+  const creates = [];
+  let active = true;
+  const server = await startTestServer(t, async (url, options) => {
+    const { pathname, searchParams } = new URL(url);
+    let body;
+    if (pathname === '/api/settings') {
+      body = { data: { is_send_task: true, is_send_buffbuocchanorder: active && searchParams.get('keys').split(',').includes('is_send_buffbuocchanorder') } };
+    } else if (pathname === '/api/buff-buoc-chan-price-packages' && searchParams.get('active') === '1') {
+      body = { data: [
+        { id: 1, quantity: 1000, total_price: 50000, is_active: true },
+        { id: 3, quantity: 5000, total_price: 100000, is_active: true },
+      ] };
+    } else if (pathname === sourceOrders && options.method === 'POST') {
+      creates.push(JSON.parse(options.body));
+      body = { success: true, data: { id: 700 + creates.length, total_price: 50000 } };
+    } else if (pathname === sourceOrders) {
+      const rows = searchParams.get('status_group') === 'completed'
+        ? [{ id: 88, total_cnt: 5000, status: 'completed', completed_cnt: 5000, total_price: 100000 }]
+        : [{
+            id: 701,
+            total_cnt: 1000,
+            status: 'assigned',
+            is_active: true,
+            completed_cnt: 350,
+            sending_cnt: 12,
+            awaiting_visit_verify: true,
+            total_price: 50000,
+            customer: { id: 101, nickname: 'KhachBuocChan', suid: 'SUID-SECRET-BC' },
+            game_profile: { nickname: 'KhachBuocChan', region: 'vn1', achievement_level: 25, total_home_visit_count: 1450 },
+          }];
+      body = { success: true, data: { data: rows, total: rows.length, last_page: 1 }, summary: { total_orders: 2 } };
+    } else {
+      return standardSource(url, options);
+    }
+    return { ok: true, status: 200, json: async () => body };
+  }, { seed: data => { data.users[1].balance = 100000; } });
+
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+  const { token, payload } = await prepareBuyer(server);
+  const catalog = async auth => (await server.request('/api/catalog?scope=' + category, 'GET', auth)).body;
+  const initial = await catalog(token);
+  assert.equal(initial.systemStatus[category], true);
+  assert.equal(initial.catalog[category].length, 2);
+  assert.equal(initial.catalog[category][0].total_price, 55000);
+  assert.equal(initial.catalog[category][0]._admin, undefined);
+
+  const adminPackages = (await server.request('/api/catalog?paged=1&pricingTab=packages&pkgCat=' + category, 'GET', admin)).body;
+  assert.equal(adminPackages.packageCounts[category], 2);
+  assert.equal(adminPackages.catalog.pricing_packages[0].pkg._admin.cost_effective, 50000);
+
+  // Per-category percent + per-CTV override
+  const settings = { categoryMarkupModes: { [category]: 'percent' }, categoryMarkupPercents: { [category]: 10 } };
+  assert.equal((await server.request('/api/admin/settings', 'PUT', admin, settings)).status, 200);
+  assert.equal((await catalog(token)).catalog[category][0].total_price, 55000);
+  const override = { packagePriceOverrides: { 'buff_buoc_chan:1': 52000 } };
+  assert.equal((await server.request('/api/admin/ctv/seller/pricing', 'PUT', admin, override)).status, 200);
+  assert.equal((await catalog(token)).catalog[category][0].total_price, 52000);
+
+  // Checkout validation, inactive check, idempotency, balance debit, tracking URL generation
+  const order = { ...payload, category, price_package_id: 1, expected_price: 52000 };
+  const place = (auth, change) => server.request('/api/orders/place', 'POST', auth, { ...order, ...change });
+  assert.equal((await place(token, { expected_price: 55000 })).body.code, 'PRICE_CHANGED');
+  active = false;
+  assert.equal((await place(token)).status, 400);
+  active = true;
+
+  const placed = (await place(token)).body;
+  assert.equal(placed.success, true);
+  assert.equal(placed.order.totalCnt, 1000);
+  assert.equal(placed.userBalance, 48000);
+  assert.match(String(placed.order.customerTrackUrl || ''), /bc_701_[A-Za-z0-9_-]{32}/);
+  assert.equal((await place(token)).body.order.id, placed.order.id);
+  assert.deepEqual(creates, [{ customer_id: 101, price_package_id: 1, is_active: true, confirm_duplicate_customer: false }]);
+
+  // Order list isolation (CTV only sees own order, Admin sees remote + own)
+  const list = '/api/orders?paged=1&category=' + category;
+  const sellerOrders = (await server.request(list, 'GET', token)).body;
+  assert.equal(sellerOrders.orders.length, 1);
+  assert.equal(sellerOrders.orders[0].completedCnt, 350);
+  assert.match(String(sellerOrders.orders[0].customerTrackUrl || ''), /bc_701_/);
+  assert.equal(sellerOrders.remoteSummaries, undefined);
+  const adminOrders = (await server.request(list, 'GET', admin)).body;
+  assert.equal(adminOrders.orders.length, 2);
+  assert.equal(adminOrders.remoteSummaries[category].total_orders, 2);
+  assert.match(adminOrders.orders.find(o => o.remoteOrderId === 88).summary, /5\.000 Bước chân/);
+
+  // Public local tracking endpoint verifies HMAC, renders visits primaryStat + awaitingVerify, and strips secrets
+  const trackToken = String(placed.order.customerTrackUrl).split('/').pop().replace(/^#/, '');
+  const trackRes = await server.request('/api/public/order-track/' + trackToken, 'GET');
+  assert.equal(trackRes.status, 200);
+  assert.equal(trackRes.body.order.category, 'buff_buoc_chan');
+  assert.equal(trackRes.body.order.primaryStat, 'visits');
+  assert.equal(trackRes.body.order.details.awaitingVerify, true);
+  assert.match(trackRes.body.order.statusHint, /đối chiếu số bước chân/i);
+  assert.equal(trackRes.body.order.customer.stats.visits, 1450);
+  assert.equal(JSON.stringify(trackRes.body).includes('SUID-SECRET-BC'), false);
+});
+
+test('admin and CTV can open the buff-buoc-chan order form and see their quoted package price', async () => {
+  const category = 'buff_buoc_chan';
+  for (const [role, price] of [['admin', 55000], ['ctv', 52000]]) {
+    const { context, state, element } = createClient();
+    state.user = { role, balance: 100000 };
+    state.catalogData = {
+      systemStatus: { [category]: true },
+      catalog: { [category]: [{ id: 1, quantity: 1000, total_price: price }] },
+    };
+    context.loadCatalog = async () => true;
+    Object.assign(element('appModalBody'), { querySelectorAll: () => [], querySelector: () => null });
+    const page = context.renderOrderCategoryPageHtml(category);
+    assert.match(page, /Đơn Tăng Bước Chân/);
+    assert.match(page, /Tiến độ bước chân/);
+    assert.match(page, /id="btnViewCategoryPrices"/);
+    assert.match(page, /id="btnOpenAddOrderModal"/);
+    await context.openCreateOrderModal(category);
+    assert.equal(state.modalOrder.price_package_id, 1);
+    assert.equal(state.modalOrder.quotedPrice, price);
+    assert.match(element('appModalBody').innerHTML, /1\.000 Bước chân/);
+  }
 });
