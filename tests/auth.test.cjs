@@ -3815,3 +3815,213 @@ test('admin and CTV can open the buff-buoc-chan order form and see their quoted 
     assert.match(element('appModalBody').innerHTML, /1\.000 Bước chân/);
   }
 });
+
+test('WS attaches auth_token, caches lookups, handles search quota with exact fallback + Role ID/SUID auto-route, and isolates CTV recent customers', async t => {
+  const wsUrls = [];
+  let wsSearchCalls = 0;
+  let wsDetailCalls = 0;
+  let simulateQuotaExhausted = false;
+  let failGameProfiles = false;
+  const resolvedRolePayloads = [];
+
+  const server = await startTestServer(t, async (url, opts) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/api/customers' && opts?.method !== 'POST') {
+      const q = (parsed.searchParams.get('q') || '').toLowerCase();
+      const rows = [
+        { id: 51588, suid: '1080183256516430284', role_id: 'TL6Z-TS9L-LMYY', nickname: 'tn4ul' },
+        { id: 51589, suid: '1080183253343967556', role_id: 'ALEY-AAZL-LMYY', nickname: 'tn4ul_other' },
+      ].filter(c => c.nickname.toLowerCase().includes(q));
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { data: rows, total: rows.length } }) };
+    }
+    if (parsed.pathname === '/api/customers/resolve-by-role-id') {
+      const body = JSON.parse(opts.body);
+      resolvedRolePayloads.push(body.role_id);
+      if (body.role_id === 'TL6Z-TS9L-LMYY') {
+        return { ok: true, status: 200, json: async () => ({ success: true, data: { id: 51588, suid: '1080183256516430284', role_id: 'TL6Z-TS9L-LMYY', nickname: 'tn4ul' } }) };
+      }
+      return { ok: false, status: 404, json: async () => ({ success: false, message: 'Not found' }) };
+    }
+    if (parsed.pathname === '/api/game-profiles') {
+      if (failGameProfiles) {
+        return { ok: false, status: 422, json: async () => ({ success: false, message: 'Missing detail' }) };
+      }
+      const body = JSON.parse(opts.body);
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { id: 901, customer_id: 51588, nickname: body.nickname } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+  }, {
+    seed(data) {
+      data.settings.hoanNguyen.user = { id: 161 };
+      data.users.push({ id: 'seller2', username: 'seller2', password: 'seller2-test-password', role: 'ctv', name: 'Seller 2', balance: 50000 });
+      data.localOrders.push(
+        { id: 'ord-s1', category: 'buff_tim', remoteOrderId: 11, placedBy: { id: 'seller' }, customer: { customerId: 51588, gameProfileId: null, nickname: 'tn4ul', suid: '1080183256516430284' }, createdAt: new Date().toISOString() },
+        { id: 'ord-s2', category: 'buff_tim', remoteOrderId: 12, placedBy: { id: 'seller2' }, customer: { customerId: 77777, gameProfileId: null, nickname: 'SecretOtherBuyer', suid: '1070894579678792892' }, createdAt: new Date().toISOString() },
+      );
+    },
+  });
+
+  server.mockWebSocket((event, payload, ws) => {
+    if (event === 'open') {
+      wsUrls.push(ws.url);
+      ws.emitMessage({
+        type: 'connected',
+        message: 'ok',
+        quota: {
+          unlimited: false,
+          search_remaining: simulateQuotaExhausted ? 0 : 12,
+          detail_remaining: 76,
+          search_retry_after: simulateQuotaExhausted ? 52 : 0,
+          detail_retry_after: 0,
+        },
+      });
+      ws.emitMessage({ type: 'available_clients', available_clients: 6 });
+      return;
+    }
+    if (event === 'send') {
+      const msg = JSON.parse(payload);
+      if (msg.type === 'profile_search') {
+        wsSearchCalls += 1;
+        if (simulateQuotaExhausted) {
+          ws.emitMessage({
+            type: 'error',
+            message: 'Bạn đã hết lượt tìm kiếm trong giờ này. Vui lòng thử lại sau 52 giây.',
+            quota: { unlimited: false, search_remaining: 0, detail_remaining: 76, search_retry_after: 52, detail_retry_after: 0 },
+          });
+          return;
+        }
+        const profiles = msg.search_nickname === 'CachedHero' ? [{
+          suid: '1080183256516430284',
+          Nickname: 'CachedHero',
+          Region: 'vn1',
+          RegionName: 'Phố Việt',
+          AchievementLevel: 15,
+        }] : [];
+        ws.emitMessage({
+          type: 'profile_search_result',
+          search_token: msg.search_token,
+          profiles,
+          quota: { unlimited: false, search_remaining: 11, detail_remaining: 76, search_retry_after: 0, detail_retry_after: 0 },
+        });
+      } else if (msg.type === 'request_profile') {
+        wsDetailCalls += 1;
+        ws.emitMessage({
+          type: 'request_profile_result',
+          profile: {
+            UserSuid: String(msg.suid),
+            Profile: {
+              Nickname: 'tn4ul',
+              Region: 'vn1',
+              AchievementLevel: 19,
+              UserLikes: 500,
+              HomeLikes: 120,
+              FollowerCount: 20,
+              ProfileCount: { TodayProfileVisitCount: 2, TotalProfileVisitCount: 80, TotalHomeVisitCount: 15 },
+            },
+          },
+          quota: { unlimited: false, search_remaining: simulateQuotaExhausted ? 0 : 11, detail_remaining: 75, search_retry_after: simulateQuotaExhausted ? 52 : 0, detail_retry_after: 0 },
+        });
+      }
+    }
+  });
+
+  const admin = (await server.login('owner', 'owner-test-password')).body.token;
+  const seller = (await server.login('seller', 'seller-test-password')).body.token;
+  const seller2 = (await server.login('seller2', 'seller2-test-password')).body.token;
+
+  // 1. Game clients WS includes auth_token & surfaces quota
+  const clientsRes = await server.request('/api/tools/game-clients?refresh=1', 'GET', seller);
+  assert.equal(clientsRes.status, 200);
+  assert.equal(clientsRes.body.quota.searchRemaining, 12);
+  assert.equal(clientsRes.body.quota.detailRemaining, 76);
+  assert.match(wsUrls[0], /auth_token=test-upstream-token/);
+
+  // 2. Repeat profile_search hits server-side cache (1 WS call for 2 searches)
+  const firstSearch = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller, { nickname: 'CachedHero\u200B' });
+  const secondSearch = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller, { nickname: 'cachedhero' });
+  assert.equal(firstSearch.status, 200);
+  assert.equal(secondSearch.status, 200);
+  assert.equal(wsSearchCalls, 1);
+  assert.equal(firstSearch.body.profiles[0].roleId, 'TL6Z-TS9L-LMYY');
+
+  // 3. Pasting Role ID or SUID into search-ingame auto-resolves over HTTP with ZERO extra WS search calls
+  const autoRole = await server.request('/api/customer/search-ingame', 'POST', seller, { nickname: 'TL6Z-TS9L-LMYY' });
+  assert.equal(autoRole.status, 200);
+  assert.equal(autoRole.body.autoResolvedCustomer.customerId, 51588);
+  assert.equal(wsSearchCalls, 1);
+  const autoSuid = await server.request('/api/customer/search-ingame', 'POST', seller, { nickname: '1080183256516430284' });
+  assert.equal(autoSuid.status, 200);
+  assert.equal(autoSuid.body.autoResolvedCustomer.roleId, 'TL6Z-TS9L-LMYY');
+  assert.equal(wsSearchCalls, 1);
+
+  // 4. resolve-role-id normalizes spaced/compact Role IDs and SUIDs
+  const spaced = await server.request('/api/customer/resolve-role-id', 'POST', seller, { role_id: 'tl6z ts9l lmyy' });
+  const suidResolve = await server.request('/api/customer/resolve-role-id', 'POST', seller, { role_id: '1080183256516430284' });
+  assert.equal(spaced.status, 200);
+  assert.equal(suidResolve.status, 200);
+  assert.equal(spaced.body.customer.roleId, 'TL6Z-TS9L-LMYY');
+  assert.equal(suidResolve.body.customer.customerId, 51588);
+  assert.ok(resolvedRolePayloads.every(id => id === 'TL6Z-TS9L-LMYY'));
+
+  // 5. Under WS search quota exhaustion: exact returning nickname falls back cleanly (never returns partial matches!)
+  simulateQuotaExhausted = true;
+  const exactFallback = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller, { nickname: 'tn4ul' });
+  assert.equal(exactFallback.status, 200);
+  assert.equal(exactFallback.body.fallbackSource, 'exact_record');
+  assert.equal(exactFallback.body.profiles.length, 1);
+  assert.equal(exactFallback.body.profiles[0].Nickname, 'tn4ul');
+  assert.equal(wsDetailCalls, 1);
+
+  // select-ingame uses cached detail (no extra detail WS call!) and falls back to resolve-role-id if /api/game-profiles fails
+  failGameProfiles = true;
+  const selectedFallback = await server.request('/api/customer/select-ingame', 'POST', seller, { profile: exactFallback.body.profiles[0] });
+  assert.equal(selectedFallback.status, 200);
+  assert.equal(selectedFallback.body.customer.customerId, 51588);
+  assert.equal(wsDetailCalls, 1);
+
+  // Partial query under quota exhaustion does NOT enumerate saved customers; returns clean 429 UPSTREAM_SEARCH_QUOTA
+  // and does NOT falsely flag the innocent CTV as a rate_limit abuser in Admin Monitor
+  const partialBlocked = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller, { nickname: 'tn4' });
+  assert.equal(partialBlocked.status, 429);
+  assert.equal(partialBlocked.body.code, 'UPSTREAM_SEARCH_QUOTA');
+  assert.equal(partialBlocked.body.retryAfterSec, 52);
+  assert.match(partialBlocked.body.message, /Role ID/);
+  const monitor = (await server.request('/api/admin/monitor', 'GET', admin)).body;
+  assert.equal((monitor.suspicious || []).some(s => s.actorId === 'seller' && s.type === 'rate_limit'), false);
+
+  // 6. CTV recent customers strictly isolated per CTV (zero cross-CTV leak)
+  const s1Recent = await server.request('/api/customer/recent', 'GET', seller);
+  assert.equal(s1Recent.status, 200);
+  assert.equal(s1Recent.body.customers.some(c => c.customerId === 51588), true);
+  assert.equal(s1Recent.body.customers.some(c => c.customerId === 77777), false);
+
+  const s2Recent = await server.request('/api/customer/recent', 'GET', seller2);
+  assert.equal(s2Recent.body.customers.some(c => c.customerId === 77777), true);
+  assert.equal(s2Recent.body.customers.some(c => c.customerId === 51588), false);
+
+  assert.equal((await server.request('/api/customer/select-recent', 'POST', seller, { customerId: 77777 })).status, 403);
+  const okRecent = await server.request('/api/customer/select-recent', 'POST', seller, { customerId: 51588 });
+  assert.equal(okRecent.status, 200);
+  assert.equal(okRecent.body.customer.customerId, 51588);
+
+  // 7. Identity Tool renders quota pill & Role ID quick-switch button on UPSTREAM_SEARCH_QUOTA
+  const { context, state } = createClient();
+  state.identityTool = {
+    mode: 'name',
+    query: 'BrandNewPlayer',
+    loading: false,
+    error: partialBlocked.body.message,
+    errorCode: 'UPSTREAM_SEARCH_QUOTA',
+    quota: { unlimited: false, searchRemaining: 0, detailRemaining: 75 },
+    clientStatus: { loading: false, connected: true, availableClients: 6, checkedAt: new Date().toISOString(), error: '' },
+    lastResult: null,
+    selectedSuid: null,
+    selectedDetail: null,
+    detailLoadingSuid: null,
+    detailError: '',
+    history: [],
+  };
+  const rendered = vm.runInContext('renderIdentityToolsHtml()', context);
+  assert.match(rendered, /Tìm tên: 0 · Hồ sơ: 75/);
+  assert.match(rendered, /id="btnIdentitySwitchRoleId"/);
+});

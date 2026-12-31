@@ -431,6 +431,7 @@ async function apiFetch(url, method = 'GET', body = null, timeoutMs = 0) {
       code: data.code,
       status: res.status,
       retryAfterSec: data.retryAfterSec,
+      quota: data.quota,
     });
   }
   if (data.pageInfo) data.listUrl = data.nextPath || url;
@@ -736,8 +737,10 @@ function clearAuthState() {
   state.seenUpdateVersion = null;
   state.currentView = 'fruit_coin';
   state.modalOrder.customer = null;
+  state.modalOrder.customerTab = 'ingame';
   state.modalOrder.fruitSearch = '';
   state.modalOrder.fruit_preview_admin = null;
+  state.identityTool = null;
   clearSavedLocalSession();
   sessionStorage.removeItem('ebongiu_token');
   sessionStorage.removeItem('ebongiu_catalog_cache');
@@ -2662,7 +2665,10 @@ function renderCreateOrderModalBody() {
               Tìm theo Tên (Trong Game)
             </button>
             <button type="button" class="btn-frost ${state.modalOrder.customerTab === 'roleid' ? 'is-active' : ''}" data-mcust-tab="roleid" style="padding:4px 10px;font-size:11px;">
-              Theo Role ID
+              Theo Role ID / SUID
+            </button>
+            <button type="button" class="btn-frost ${state.modalOrder.customerTab === 'recent' ? 'is-active' : ''}" data-mcust-tab="recent" style="padding:4px 10px;font-size:11px;">
+              Khách gần đây
             </button>
             ${state.user.role === 'admin' ? `<button type="button" class="btn-frost ${state.modalOrder.customerTab === 'saved' ? 'is-active' : ''}" data-mcust-tab="saved" style="padding:4px 10px;font-size:11px;">
               Khách đã lưu
@@ -2676,7 +2682,9 @@ function renderCreateOrderModalBody() {
           <div class="detail-row" style="display:flex;align-items:center;justify-content:space-between;background:rgba(102,58,243,0.18);padding:10px 14px;border-radius:8px;box-shadow:rgba(156,127,249,0.5) 0 0 0 1px inset;">
             <div>
               <div style="font-weight:600;color:var(--color-pure-white);font-size:14px;">✓ ${escapeHtml(cust.nickname)}</div>
-              <div style="font-size:11px;color:var(--color-moon-mist);">SUID: ${escapeHtml(cust.suid || '—')} ${cust.region ? `· ${escapeHtml(cust.region)}` : ''}</div>
+              <div style="font-size:11px;color:var(--color-moon-mist);">
+                ${cust.roleId ? `ID: <strong>${escapeHtml(cust.roleId)}</strong> · ` : ''}SUID: ${escapeHtml(cust.suid || '—')}${cust.region ? ` · ${escapeHtml(cust.region)}` : ''}
+              </div>
             </div>
             <button type="button" class="btn-frost" id="btnModalClearCust" style="padding:4px 10px;font-size:11px;">Đổi khách</button>
           </div>
@@ -2689,14 +2697,21 @@ function renderCreateOrderModalBody() {
               class="input-box"
               placeholder="${
                 state.modalOrder.customerTab === 'ingame'
-                  ? 'Nhập tên nhân vật cần tìm trong game...'
+                  ? 'Nhập tên nhân vật (hoặc dán Role ID XXXX-XXXX-XXXX)...'
                   : state.modalOrder.customerTab === 'roleid'
-                  ? 'Nhập mã Role ID (XXXX-XXXX-XXXX)...'
+                  ? 'Nhập Role ID (XXXX-XXXX-XXXX) hoặc SUID (15-20 số)...'
+                  : state.modalOrder.customerTab === 'recent'
+                  ? 'Lọc theo tên, Role ID hoặc SUID khách gần đây...'
                   : 'Nhập tên hoặc SUID khách quen...'
               }"
             />
-            <button type="button" class="btn-violet" id="btnModalSearchCust">Tìm</button>
+            <button type="button" class="btn-violet" id="btnModalSearchCust">${state.modalOrder.customerTab === 'recent' ? 'Lọc' : 'Tìm'}</button>
           </div>
+          ${
+            state.modalOrder.customerTab === 'roleid'
+              ? `<div style="font-size:11.5px;color:var(--color-moon-mist);line-height:1.45;">💡 Tra cứu theo <strong>Role ID</strong> hoặc <strong>SUID</strong> không tốn lượt tìm theo tên và luôn hoạt động ổn định cả giờ cao điểm.</div>`
+              : ''
+          }
           <div id="modalCustSearchStatus" style="font-size:12px;color:var(--color-fog-veil);"></div>
           <div id="modalCustSearchResults" style="display:flex;flex-direction:column;gap:6px;max-height:190px;overflow-y:auto;"></div>
         `
@@ -2738,7 +2753,7 @@ function bindCreateOrderModalEvents() {
     btn.addEventListener('click', () => {
       state.modalOrder.customerTab = btn.dataset.mcustTab;
       renderCreateOrderModalBody();
-      if (state.modalOrder.customerTab === 'saved') {
+      if (state.modalOrder.customerTab === 'saved' || state.modalOrder.customerTab === 'recent') {
         runModalCustomerSearch();
       }
     });
@@ -3013,6 +3028,26 @@ function updateCreateOrderModalPrice() {
   state.modalOrder.quotedPrice = Number(price);
 }
 
+function renderCustomerSearchErrorBanner(statusEl, err, onSwitchTab) {
+  if (!statusEl) return;
+  if (err?.code === 'UPSTREAM_SEARCH_QUOTA') {
+    statusEl.innerHTML = `
+      <div style="padding:10px 12px;background:rgba(245,158,11,0.14);border:1px solid rgba(217,119,6,0.35);border-radius:10px;color:#805612;font-size:12.5px;line-height:1.5;display:flex;flex-direction:column;gap:8px;">
+        <div>⏳ <strong>${escapeHtml(err.message)}</strong></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn-violet" data-quota-switch="roleid" style="padding:5px 11px;font-size:11.5px;">🆔 Chuyển sang nhập Role ID / SUID ngay</button>
+          <button type="button" class="btn-frost" data-quota-switch="recent" style="padding:5px 11px;font-size:11.5px;">🕒 Chọn Khách gần đây</button>
+        </div>
+      </div>
+    `;
+    statusEl.querySelectorAll('[data-quota-switch]').forEach((b) => {
+      b.addEventListener('click', () => onSwitchTab(b.dataset.quotaSwitch));
+    });
+    return;
+  }
+  statusEl.textContent = `Lỗi: ${err?.message || 'Không thể tìm kiếm khách hàng.'}`;
+}
+
 async function runModalCustomerSearch() {
   const input = document.getElementById('modalCustSearchInput');
   const statusEl = document.getElementById('modalCustSearchStatus');
@@ -3031,10 +3066,23 @@ async function runModalCustomerSearch() {
     resultsEl.innerHTML = '';
     try {
       const r = await apiFetch('/api/customer/search-ingame?paged=1', 'POST', { nickname: q });
+      if (r.autoResolvedCustomer) {
+        state.modalOrder.customer = r.autoResolvedCustomer;
+        showToast('✓ Đã tự nhận diện Role ID / SUID — không tốn lượt tìm theo tên!');
+        renderCreateOrderModalBody();
+        return;
+      }
       const draw = () => {
         const list = r.profiles || [];
         const total = Number(r.pageInfo?.profiles?.total);
-        statusEl.textContent = Number.isFinite(total) && total > list.length ? `Hiển thị ${list.length}/${total} kết quả:` : `Tìm thấy ${list.length} kết quả:`;
+        const fallbackHint = r.fallbackSource === 'exact_record'
+          ? ' (khớp chính xác từ hồ sơ — không tốn lượt tìm game)'
+          : r.fallbackSource === 'recent_cache'
+          ? ' (từ bộ nhớ đệm gần đây)'
+          : '';
+        statusEl.textContent = Number.isFinite(total) && total > list.length
+          ? `Hiển thị ${list.length}/${total} kết quả${fallbackHint}:`
+          : `Tìm thấy ${list.length} kết quả${fallbackHint}:`;
         resultsEl.innerHTML = list
           .map(
             (p, i) => `
@@ -3042,7 +3090,7 @@ async function runModalCustomerSearch() {
               <div>
                 <strong style="color:var(--color-pure-white);">${escapeHtml(p.Nickname)}</strong>
                 <span class="badge-tag violet" style="margin-left:6px;">${escapeHtml(p.RegionName || p.Region || 'VN')}</span>
-                <div style="font-size:11px;color:var(--color-fog-veil);">SUID: ${escapeHtml(p.suid)} · ${escapeHtml(p.Online_Status || '')}</div>
+                <div style="font-size:11px;color:var(--color-fog-veil);">${p.roleId ? `ID: ${escapeHtml(p.roleId)} · ` : ''}SUID: ${escapeHtml(p.suid)}${p.Online_Status ? ` · ${escapeHtml(p.Online_Status)}` : ''}</div>
               </div>
               <button type="button" class="btn-violet" style="padding:5px 12px;font-size:11px;" data-pick-ingame="${i}">Chọn</button>
             </div>
@@ -3073,20 +3121,73 @@ async function runModalCustomerSearch() {
       };
       draw();
     } catch (err) {
-      statusEl.textContent = `Lỗi: ${err.message}`;
+      renderCustomerSearchErrorBanner(statusEl, err, (nextTab) => {
+        state.modalOrder.customerTab = nextTab;
+        renderCreateOrderModalBody();
+        if (nextTab === 'recent') runModalCustomerSearch();
+        else document.getElementById('modalCustSearchInput')?.focus();
+      });
     }
   } else if (mode === 'roleid') {
     if (!q) {
-      showToast('Vui lòng nhập Role ID.');
+      showToast('Vui lòng nhập Role ID hoặc SUID.');
       return;
     }
-    statusEl.textContent = '⏳ Đang kiểm tra Role ID...';
+    statusEl.textContent = '⏳ Đang kiểm tra Role ID / SUID...';
+    resultsEl.innerHTML = '';
     try {
       const r = await apiFetch('/api/customer/resolve-role-id', 'POST', { role_id: q });
       if (r.success && r.customer) {
         state.modalOrder.customer = r.customer;
         renderCreateOrderModalBody();
       }
+    } catch (err) {
+      statusEl.textContent = `Lỗi: ${err.message}`;
+    }
+  } else if (mode === 'recent') {
+    statusEl.textContent = '⏳ Đang tải khách hàng gần đây của bạn...';
+    resultsEl.innerHTML = '';
+    try {
+      const r = await apiFetch(`/api/customer/recent?q=${encodeURIComponent(q)}`);
+      const list = r.customers || [];
+      if (list.length === 0) {
+        statusEl.textContent = q
+          ? `Không có khách gần đây nào khớp "${q}".`
+          : 'Chưa có khách gần đây. Bạn có thể tìm theo Tên hoặc Role ID / SUID.';
+        resultsEl.innerHTML = '';
+        return;
+      }
+      statusEl.textContent = `Hiển thị ${list.length} khách gần đây (chọn ngay không tốn lượt tìm):`;
+      resultsEl.innerHTML = list
+        .map(
+          (c) => `
+          <div class="detail-row" style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:rgba(255,255,255,0.04);border-radius:8px;">
+            <div>
+              <strong style="color:var(--color-pure-white);">${escapeHtml(c.nickname || `Khách #${c.customerId}`)}</strong>
+              <div style="font-size:11px;color:var(--color-fog-veil);">${c.roleId ? `ID: ${escapeHtml(c.roleId)} · ` : ''}SUID: ${escapeHtml(c.suid || '—')}</div>
+            </div>
+            <button type="button" class="btn-violet" style="padding:5px 12px;font-size:11px;" data-pick-recent="${c.customerId}">Chọn</button>
+          </div>
+        `
+        )
+        .join('');
+      resultsEl.querySelectorAll('[data-pick-recent]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          btn.textContent = 'Đang chọn...';
+          try {
+            const sel = await apiFetch('/api/customer/select-recent', 'POST', { customerId: Number(btn.dataset.pickRecent) });
+            if (sel.success && sel.customer) {
+              state.modalOrder.customer = sel.customer;
+              renderCreateOrderModalBody();
+            }
+          } catch (err) {
+            showToast(err.message);
+            btn.disabled = false;
+            btn.textContent = 'Chọn';
+          }
+        });
+      });
     } catch (err) {
       statusEl.textContent = `Lỗi: ${err.message}`;
     }
@@ -3349,13 +3450,15 @@ function openWeatherSlotModal(order) {
       }
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
         <button type="button" class="btn-frost ${tab === 'ingame' ? 'is-active' : ''}" data-wb-cust-tab="ingame" style="padding:5px 11px;font-size:12px;">Tìm theo Tên (Trong Game)</button>
-        <button type="button" class="btn-frost ${tab === 'roleid' ? 'is-active' : ''}" data-wb-cust-tab="roleid" style="padding:5px 11px;font-size:12px;">Theo Role ID</button>
+        <button type="button" class="btn-frost ${tab === 'roleid' ? 'is-active' : ''}" data-wb-cust-tab="roleid" style="padding:5px 11px;font-size:12px;">Theo Role ID / SUID</button>
+        <button type="button" class="btn-frost ${tab === 'recent' ? 'is-active' : ''}" data-wb-cust-tab="recent" style="padding:5px 11px;font-size:12px;">Khách gần đây</button>
         ${state.user?.role === 'admin' ? `<button type="button" class="btn-frost ${tab === 'saved' ? 'is-active' : ''}" data-wb-cust-tab="saved" style="padding:5px 11px;font-size:12px;">Khách đã lưu</button>` : ''}
       </div>
       <div style="display:flex;gap:8px;">
-        <input type="text" id="wbCustSearchInput" class="input-box" placeholder="${tab === 'ingame' ? 'Nhập tên nhân vật trong game...' : tab === 'roleid' ? 'Nhập Role ID (XXXX-XXXX-XXXX)...' : 'Nhập tên hoặc SUID khách quen...'}" />
-        <button type="button" class="btn-violet" id="btnWbCustSearch">Tìm</button>
+        <input type="text" id="wbCustSearchInput" class="input-box" placeholder="${tab === 'ingame' ? 'Nhập tên nhân vật (hoặc dán Role ID XXXX-XXXX-XXXX)...' : tab === 'roleid' ? 'Nhập Role ID (XXXX-XXXX-XXXX) hoặc SUID (15-20 số)...' : tab === 'recent' ? 'Lọc khách gần đây theo tên / Role ID...' : 'Nhập tên hoặc SUID khách quen...'}" />
+        <button type="button" class="btn-violet" id="btnWbCustSearch">${tab === 'recent' ? 'Lọc' : 'Tìm'}</button>
       </div>
+      ${tab === 'roleid' ? `<div style="font-size:11.5px;color:var(--color-moon-mist);">💡 Tra cứu bằng Role ID / SUID không tốn lượt tìm theo tên.</div>` : ''}
       <div id="wbCustSearchStatus" style="font-size:12px;color:var(--color-fog-veil);"></div>
       <div id="wbCustSearchResults" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;"></div>
     `;
@@ -3389,16 +3492,21 @@ function openWeatherSlotModal(order) {
         resEl.innerHTML = '';
         try {
           const r = await apiFetch('/api/customer/search-ingame?paged=1', 'POST', { nickname: q });
+          if (r.autoResolvedCustomer?.customerId) {
+            await assignCustomerId(r.autoResolvedCustomer.customerId);
+            return;
+          }
           const draw = () => {
             const list = r.profiles || [];
             const total = Number(r.pageInfo?.profiles?.total);
-            stEl.textContent = Number.isFinite(total) && total > list.length ? `Hiển thị ${list.length}/${total} nhân vật:` : `Tìm thấy ${list.length} nhân vật:`;
+            const fallbackHint = r.fallbackSource === 'exact_record' ? ' (khớp chính xác từ hồ sơ)' : '';
+            stEl.textContent = Number.isFinite(total) && total > list.length ? `Hiển thị ${list.length}/${total} nhân vật${fallbackHint}:` : `Tìm thấy ${list.length} nhân vật${fallbackHint}:`;
             resEl.innerHTML = list.map((p, i) => `
               <div class="detail-row" style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:rgba(255,255,255,0.04);border-radius:8px;">
                 <div>
                   <strong style="color:var(--color-pure-white);">${escapeHtml(p.Nickname)}</strong>
                   <span class="badge-tag violet" style="margin-left:6px;">${escapeHtml(p.RegionName || p.Region || 'VN')}</span>
-                  <div style="font-size:11px;color:var(--color-fog-veil);">SUID: ${escapeHtml(p.suid)} · ${escapeHtml(p.Online_Status || '')}</div>
+                  <div style="font-size:11px;color:var(--color-fog-veil);">${p.roleId ? `ID: ${escapeHtml(p.roleId)} · ` : ''}SUID: ${escapeHtml(p.suid)}${p.Online_Status ? ` · ${escapeHtml(p.Online_Status)}` : ''}</div>
                 </div>
                 <button type="button" class="btn-violet" style="padding:5px 12px;font-size:11px;" data-wb-pick-ingame="${i}">Gán khách</button>
               </div>
@@ -3425,16 +3533,61 @@ function openWeatherSlotModal(order) {
           };
           draw();
         } catch (err) {
-          stEl.textContent = `Lỗi: ${err.message}`;
+          renderCustomerSearchErrorBanner(stEl, err, (nextTab) => {
+            tab = nextTab;
+            renderSlotBody();
+            if (nextTab === 'recent') runSearch();
+            else body.querySelector('#wbCustSearchInput')?.focus();
+          });
         }
       } else if (tab === 'roleid') {
-        if (!q) { showToast('Vui lòng nhập Role ID.'); return; }
-        stEl.textContent = '⏳ Đang kiểm tra Role ID...';
+        if (!q) { showToast('Vui lòng nhập Role ID hoặc SUID.'); return; }
+        stEl.textContent = '⏳ Đang kiểm tra Role ID / SUID...';
+        resEl.innerHTML = '';
         try {
           const r = await apiFetch('/api/customer/resolve-role-id', 'POST', { role_id: q });
           if (r.success && r.customer?.customerId) {
             await assignCustomerId(r.customer.customerId);
           }
+        } catch (err) {
+          stEl.textContent = `Lỗi: ${err.message}`;
+        }
+      } else if (tab === 'recent') {
+        stEl.textContent = '⏳ Đang tải khách hàng gần đây của bạn...';
+        resEl.innerHTML = '';
+        try {
+          const r = await apiFetch(`/api/customer/recent?q=${encodeURIComponent(q)}`);
+          const list = r.customers || [];
+          if (list.length === 0) {
+            stEl.textContent = q ? `Không có khách gần đây nào khớp "${q}".` : 'Chưa có khách gần đây.';
+            return;
+          }
+          stEl.textContent = `Hiển thị ${list.length} khách gần đây:`;
+          resEl.innerHTML = list.map((c) => `
+            <div class="detail-row" style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:rgba(255,255,255,0.04);border-radius:8px;">
+              <div>
+                <strong style="color:var(--color-pure-white);">${escapeHtml(c.nickname || `Khách #${c.customerId}`)}</strong>
+                <div style="font-size:11px;color:var(--color-fog-veil);">${c.roleId ? `ID: ${escapeHtml(c.roleId)} · ` : ''}SUID: ${escapeHtml(c.suid || '—')}</div>
+              </div>
+              <button type="button" class="btn-violet" style="padding:5px 12px;font-size:11px;" data-wb-pick-recent="${c.customerId}">Gán khách</button>
+            </div>
+          `).join('');
+          resEl.querySelectorAll('[data-wb-pick-recent]').forEach((b) => {
+            b.addEventListener('click', async () => {
+              b.disabled = true;
+              b.textContent = 'Đang gán...';
+              try {
+                const sel = await apiFetch('/api/customer/select-recent', 'POST', { customerId: Number(b.dataset.wbPickRecent) });
+                if (sel.success && sel.customer?.customerId) {
+                  await assignCustomerId(sel.customer.customerId);
+                }
+              } catch (err) {
+                showToast(err.message);
+                b.disabled = false;
+                b.textContent = 'Gán khách';
+              }
+            });
+          });
         } catch (err) {
           stEl.textContent = `Lỗi: ${err.message}`;
         }
@@ -3476,7 +3629,7 @@ function openWeatherSlotModal(order) {
       b.addEventListener('click', () => {
         tab = b.dataset.wbCustTab;
         renderSlotBody();
-        if (tab === 'saved') runSearch();
+        if (tab === 'saved' || tab === 'recent') runSearch();
       });
     });
     body.querySelector('#btnWbCustSearch')?.addEventListener('click', runSearch);

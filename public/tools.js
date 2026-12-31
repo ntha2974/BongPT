@@ -64,6 +64,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     if (/^POST \/orders\/weather_buff\/\d+\/share-link$/.test(a)) return '🔗 Lấy link theo dõi thời tiết';
     if (a === 'POST /customer/search-ingame') return '🔍 Tìm nhân vật trong game';
     if (a === 'POST /customer/select-ingame') return '✓ Chọn nhân vật khách hàng';
+    if (a === 'POST /customer/select-recent') return '🕒 Chọn lại khách gần đây';
     if (a === 'POST /customer/resolve-role-id') return '🆔 Tra cứu khách theo Role ID';
     if (/^POST \/admin\/ctv\/[^/]+\/balance$/.test(a)) return '💰 Admin nạp / trừ ví CTV';
     if (/^PUT \/admin\/ctv\/[^/]+$/.test(a)) return '⚙️ Admin cập nhật tài khoản CTV';
@@ -259,6 +260,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
         checkedAt: r.checkedAt || new Date().toISOString(),
         error: '',
       };
+      if (r.quota) idState.quota = r.quota;
     } catch (error) {
       idState.clientStatus = {
         loading: false,
@@ -267,6 +269,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
         checkedAt: new Date().toISOString(),
         error: error.message || 'Không thể lấy client từ nguồn.',
       };
+      if (error.quota) idState.quota = error.quota;
     }
     if (state.currentView === 'identity_tools') renderCurrentView();
   }
@@ -287,6 +290,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     if (state.currentView === 'identity_tools') renderCurrentView();
     try {
       const r = await apiFetch('/api/tools/identity/profile', 'POST', { suid });
+      if (r.quota) idState.quota = r.quota;
       if (r.availableClients !== undefined && r.availableClients !== null) {
         idState.clientStatus = {
           loading: false,
@@ -334,6 +338,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     }
     idState.loading = true;
     idState.error = '';
+    idState.errorCode = '';
     idState.detailError = '';
     idState.selectedSuid = null;
     idState.selectedDetail = null;
@@ -342,6 +347,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
 
     try {
       const r = await apiFetch('/api/tools/identity/lookup?paged=1', 'POST', { query: q, mode });
+      if (r.quota) idState.quota = r.quota;
       if (r.availableClients !== undefined && r.availableClients !== null) {
         idState.clientStatus = {
           loading: false,
@@ -356,6 +362,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
         query: q,
         mode: r.mode || mode,
         resolvedBy: r.resolvedBy || mode,
+        fallbackSource: r.fallbackSource || null,
         listUrl: r.listUrl,
         pageInfo: r.pageInfo,
         decoded: r.decoded || null,
@@ -377,6 +384,8 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     } catch (error) {
       idState.loading = false;
       idState.error = error.message || 'Lỗi khi trích xuất dữ liệu nhân vật.';
+      idState.errorCode = error.code || '';
+      if (error.quota) idState.quota = error.quota;
       showToast(idState.error);
     }
     if (state.currentView === 'identity_tools') renderCurrentView();
@@ -497,6 +506,18 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
       clientBadgeHtml = `<span class="badge-tag red">🔴 ${esc(cs.error)}</span>`;
     }
 
+    const quota = idState.quota;
+    let quotaBadgeHtml = '';
+    if (quota && !quota.unlimited && (quota.searchRemaining != null || quota.detailRemaining != null)) {
+      const sr = quota.searchRemaining;
+      const dr = quota.detailRemaining;
+      const cls = sr === 0 ? 'red' : sr != null && sr <= 3 ? 'amber' : 'violet';
+      const parts = [];
+      if (sr != null) parts.push(`Tìm tên: ${sr}`);
+      if (dr != null) parts.push(`Hồ sơ: ${dr}`);
+      quotaBadgeHtml = `<span class="badge-tag ${cls}" title="Hạn mức tra cứu theo giờ từ nguồn">⏱️ ${esc(parts.join(' · '))}</span>`;
+    }
+
     const modePillsHtml = IDENTITY_MODES.map((m) => `
       <button type="button" class="btn-frost id-tool-mode-btn ${idState.mode === m.key ? 'is-active' : ''}" data-identity-mode="${m.key}">
         ${m.label}
@@ -524,8 +545,9 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     } else if (idState.error) {
       resultsHtml = `
         <section class="glass-panel">
-          <div class="tool-warning" style="background:rgba(228,109,76,0.14);color:#a5364b;">
-            ⚠️ ${esc(idState.error)}
+          <div class="tool-warning" style="background:rgba(228,109,76,0.14);color:#a5364b;display:flex;flex-direction:column;gap:8px;">
+            <div>⚠️ ${esc(idState.error)}</div>
+            ${idState.errorCode === 'UPSTREAM_SEARCH_QUOTA' ? `<div><button type="button" class="btn-violet" id="btnIdentitySwitchRoleId" style="padding:6px 12px;font-size:12px;">🆔 Chuyển sang tra bằng ID Game (Role ID)</button></div>` : ''}
           </div>
         </section>
       `;
@@ -635,6 +657,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
           </div>
           <div class="action-row">
             ${clientBadgeHtml}
+            ${quotaBadgeHtml}
             <button type="button" class="btn-frost" id="btnIdentityRefreshClients" ${cs.loading ? 'disabled' : ''}>↻ Lấy lại client</button>
           </div>
         </div>
@@ -688,6 +711,14 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     const inputEl = document.getElementById('identityLookupInput');
     inputEl?.addEventListener('input', (e) => {
       idState.query = e.target.value;
+    });
+
+    document.getElementById('btnIdentitySwitchRoleId')?.addEventListener('click', () => {
+      idState.mode = 'role_id';
+      idState.error = '';
+      idState.errorCode = '';
+      renderCurrentView();
+      document.getElementById('identityLookupInput')?.focus();
     });
 
     document.getElementById('btnIdentityClearInput')?.addEventListener('click', () => {
