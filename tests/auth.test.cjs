@@ -3816,11 +3816,14 @@ test('admin and CTV can open the buff-buoc-chan order form and see their quoted 
   }
 });
 
-test('WS attaches auth_token, caches lookups, handles search quota with exact fallback + Role ID/SUID auto-route, and isolates CTV recent customers', async t => {
+test('WS persistent auth_token socket, shared cache, order quota reservation, monitor quota panel, exact fallback, Role ID/SUID auto-route, and CTV recent customers', async t => {
   const wsUrls = [];
   let wsSearchCalls = 0;
   let wsDetailCalls = 0;
-  let simulateQuotaExhausted = false;
+  let mockSearchRemaining = 8;
+  let mockDetailRemaining = 20;
+  let mockSearchRetry = 0;
+  let mockDetailRetry = 0;
   let failGameProfiles = false;
   const resolvedRolePayloads = [];
 
@@ -3855,8 +3858,9 @@ test('WS attaches auth_token, caches lookups, handles search quota with exact fa
       data.settings.hoanNguyen.user = { id: 161 };
       data.users.push({ id: 'seller2', username: 'seller2', password: 'seller2-test-password', role: 'ctv', name: 'Seller 2', balance: 50000 });
       data.localOrders.push(
-        { id: 'ord-s1', category: 'buff_tim', remoteOrderId: 11, placedBy: { id: 'seller' }, customer: { customerId: 51588, gameProfileId: null, nickname: 'tn4ul', suid: '1080183256516430284' }, createdAt: new Date().toISOString() },
-        { id: 'ord-s2', category: 'buff_tim', remoteOrderId: 12, placedBy: { id: 'seller2' }, customer: { customerId: 77777, gameProfileId: null, nickname: 'SecretOtherBuyer', suid: '1070894579678792892' }, createdAt: new Date().toISOString() },
+        { id: 'ord-s1', category: 'buff_tim', remoteOrderId: 11, placedBy: { id: 'seller' }, customer: { customerId: 51588, gameProfileId: null, nickname: 'tn4ul', suid: '1080183256516430284' }, createdAt: '2026-12-30T10:00:00.000Z' },
+        { id: 'ord-s1b', category: 'buff_sao', remoteOrderId: 13, placedBy: { id: 'seller' }, customer: { customerId: 51588, gameProfileId: null, nickname: 'tn4ul', suid: '1080183256516430284' }, createdAt: '2026-12-30T12:00:00.000Z' },
+        { id: 'ord-s2', category: 'buff_tim', remoteOrderId: 12, placedBy: { id: 'seller2' }, customer: { customerId: 77777, gameProfileId: null, nickname: 'SecretOtherBuyer', suid: '1070894579678792892' }, createdAt: '2026-12-30T11:00:00.000Z' },
       );
     },
   });
@@ -3869,10 +3873,10 @@ test('WS attaches auth_token, caches lookups, handles search quota with exact fa
         message: 'ok',
         quota: {
           unlimited: false,
-          search_remaining: simulateQuotaExhausted ? 0 : 12,
-          detail_remaining: 76,
-          search_retry_after: simulateQuotaExhausted ? 52 : 0,
-          detail_retry_after: 0,
+          search_remaining: mockSearchRemaining,
+          detail_remaining: mockDetailRemaining,
+          search_retry_after: mockSearchRetry,
+          detail_retry_after: mockDetailRetry,
         },
       });
       ws.emitMessage({ type: 'available_clients', available_clients: 6 });
@@ -3880,19 +3884,25 @@ test('WS attaches auth_token, caches lookups, handles search quota with exact fa
     }
     if (event === 'send') {
       const msg = JSON.parse(payload);
+      if (msg.type === 'ping') return;
       if (msg.type === 'profile_search') {
         wsSearchCalls += 1;
-        if (simulateQuotaExhausted) {
+        if (mockSearchRemaining <= 0) {
           ws.emitMessage({
             type: 'error',
+            request_context: 'profile_search',
+            retry_after: mockSearchRetry || 52,
             message: 'Bạn đã hết lượt tìm kiếm trong giờ này. Vui lòng thử lại sau 52 giây.',
-            quota: { unlimited: false, search_remaining: 0, detail_remaining: 76, search_retry_after: 52, detail_retry_after: 0 },
+            quota: { unlimited: false, search_remaining: 0, detail_remaining: mockDetailRemaining, search_retry_after: mockSearchRetry || 52, detail_retry_after: mockDetailRetry },
           });
           return;
         }
-        const profiles = msg.search_nickname === 'CachedHero' ? [{
-          suid: '1080183256516430284',
-          Nickname: 'CachedHero',
+        mockSearchRemaining = Math.max(0, mockSearchRemaining - 1);
+        const nick = String(msg.search_nickname || '');
+        const suid = nick === 'SkipDetailHero' ? '1080183253343967556' : '1080183256516430284';
+        const profiles = ['CachedHero', 'Burn1', 'Burn2', 'OrderOnlyHero', 'AdminToolHero', 'SkipDetailHero'].includes(nick) ? [{
+          suid,
+          Nickname: nick,
           Region: 'vn1',
           RegionName: 'Phố Việt',
           AchievementLevel: 15,
@@ -3901,10 +3911,11 @@ test('WS attaches auth_token, caches lookups, handles search quota with exact fa
           type: 'profile_search_result',
           search_token: msg.search_token,
           profiles,
-          quota: { unlimited: false, search_remaining: 11, detail_remaining: 76, search_retry_after: 0, detail_retry_after: 0 },
+          quota: { unlimited: false, search_remaining: mockSearchRemaining, detail_remaining: mockDetailRemaining, search_retry_after: 0, detail_retry_after: mockDetailRetry },
         });
       } else if (msg.type === 'request_profile') {
         wsDetailCalls += 1;
+        mockDetailRemaining = Math.max(0, mockDetailRemaining - 1);
         ws.emitMessage({
           type: 'request_profile_result',
           profile: {
@@ -3919,7 +3930,7 @@ test('WS attaches auth_token, caches lookups, handles search quota with exact fa
               ProfileCount: { TodayProfileVisitCount: 2, TotalProfileVisitCount: 80, TotalHomeVisitCount: 15 },
             },
           },
-          quota: { unlimited: false, search_remaining: simulateQuotaExhausted ? 0 : 11, detail_remaining: 75, search_retry_after: simulateQuotaExhausted ? 52 : 0, detail_retry_after: 0 },
+          quota: { unlimited: false, search_remaining: mockSearchRemaining, detail_remaining: mockDetailRemaining, search_retry_after: mockSearchRetry, detail_retry_after: mockDetailRetry },
         });
       }
     }
@@ -3929,20 +3940,26 @@ test('WS attaches auth_token, caches lookups, handles search quota with exact fa
   const seller = (await server.login('seller', 'seller-test-password')).body.token;
   const seller2 = (await server.login('seller2', 'seller2-test-password')).body.token;
 
-  // 1. Game clients WS includes auth_token & surfaces quota
-  const clientsRes = await server.request('/api/tools/game-clients?refresh=1', 'GET', seller);
-  assert.equal(clientsRes.status, 200);
-  assert.equal(clientsRes.body.quota.searchRemaining, 12);
-  assert.equal(clientsRes.body.quota.detailRemaining, 76);
+  // 1. Admin quota probe endpoint protects against CTV (403), opens WS with auth_token, and spends 0 quota
+  assert.equal((await server.request('/api/admin/source/quota?probe=1', 'GET', seller)).status, 403);
+  const probe = await server.request('/api/admin/source/quota?probe=1', 'GET', admin);
+  assert.equal(probe.status, 200);
+  assert.equal(probe.body.lookupQuota.searchRemaining, 8);
+  assert.equal(probe.body.lookupQuota.detailRemaining, 20);
+  assert.equal(wsSearchCalls, 0);
+  assert.equal(wsDetailCalls, 0);
   assert.match(wsUrls[0], /auth_token=test-upstream-token/);
 
-  // 2. Repeat profile_search hits server-side cache (1 WS call for 2 searches)
-  const firstSearch = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller, { nickname: 'CachedHero\u200B' });
-  const secondSearch = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller, { nickname: 'cachedhero' });
+  // 2. Shared search cache across endpoints & CTVs + persistent single WS reuse
+  const firstSearch = await server.request('/api/tools/identity/lookup?paged=1', 'POST', seller, { mode: 'name', query: 'CachedHero\u200B' });
+  const secondSearch = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller2, { nickname: 'cachedhero' });
   assert.equal(firstSearch.status, 200);
+  assert.equal(firstSearch.body.cached, false);
   assert.equal(secondSearch.status, 200);
+  assert.equal(secondSearch.body.cached, true);
   assert.equal(wsSearchCalls, 1);
-  assert.equal(firstSearch.body.profiles[0].roleId, 'TL6Z-TS9L-LMYY');
+  assert.equal(wsUrls.length, 1); // Reused single persistent WS!
+  assert.equal(secondSearch.body.profiles[0].roleId, 'TL6Z-TS9L-LMYY');
 
   // 3. Pasting Role ID or SUID into search-ingame auto-resolves over HTTP with ZERO extra WS search calls
   const autoRole = await server.request('/api/customer/search-ingame', 'POST', seller, { nickname: 'TL6Z-TS9L-LMYY' });
@@ -3963,13 +3980,33 @@ test('WS attaches auth_token, caches lookups, handles search quota with exact fa
   assert.equal(suidResolve.body.customer.customerId, 51588);
   assert.ok(resolvedRolePayloads.every(id => id === 'TL6Z-TS9L-LMYY'));
 
-  // 5. Under WS search quota exhaustion: exact returning nickname falls back cleanly (never returns partial matches!)
-  simulateQuotaExhausted = true;
+  // 5. Order reservation pool (reserve last 5 searches for order placement & Admin):
+  // Burn from 7 -> 6 -> 5 via CTV Identity Tool
+  assert.equal((await server.request('/api/tools/identity/lookup', 'POST', seller, { mode: 'name', query: 'Burn1' })).status, 200);
+  assert.equal((await server.request('/api/tools/identity/lookup', 'POST', seller, { mode: 'name', query: 'Burn2' })).status, 200);
+  const wsBeforeReserve = wsSearchCalls;
+  const blockedTool = await server.request('/api/tools/identity/lookup', 'POST', seller, { mode: 'name', query: 'BlockedByReserve' });
+  assert.equal(blockedTool.status, 429);
+  assert.equal(blockedTool.body.code, 'UPSTREAM_LOOKUP_RESERVED');
+  assert.equal(wsSearchCalls, wsBeforeReserve); // Blocked locally without touching WS!
+  // Order modal search & Admin tool STILL SUCCEED during reservation!
+  const allowedOrder = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller, { nickname: 'OrderOnlyHero' });
+  assert.equal(allowedOrder.status, 200);
+  const allowedAdmin = await server.request('/api/tools/identity/lookup', 'POST', admin, { mode: 'name', query: 'AdminToolHero' });
+  assert.equal(allowedAdmin.status, 200);
+
+  // 6. Under WS search quota exhaustion (0 remaining):
+  // Exact returning nickname falls back cleanly (never returns partial matches!)
+  mockSearchRemaining = 0;
+  mockSearchRetry = 52;
+  await server.request('/api/admin/source/quota?probe=1', 'GET', admin);
+  const wsBeforeZero = wsSearchCalls;
   const exactFallback = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller, { nickname: 'tn4ul' });
   assert.equal(exactFallback.status, 200);
   assert.equal(exactFallback.body.fallbackSource, 'exact_record');
   assert.equal(exactFallback.body.profiles.length, 1);
   assert.equal(exactFallback.body.profiles[0].Nickname, 'tn4ul');
+  assert.equal(wsSearchCalls, wsBeforeZero); // Pre-flight fast-fail avoided redundant WS search!
   assert.equal(wsDetailCalls, 1);
 
   // select-ingame uses cached detail (no extra detail WS call!) and falls back to resolve-role-id if /api/game-profiles fails
@@ -3979,20 +4016,45 @@ test('WS attaches auth_token, caches lookups, handles search quota with exact fa
   assert.equal(selectedFallback.body.customer.customerId, 51588);
   assert.equal(wsDetailCalls, 1);
 
-  // Partial query under quota exhaustion does NOT enumerate saved customers; returns clean 429 UPSTREAM_SEARCH_QUOTA
+  // Partial query under quota exhaustion does NOT enumerate saved customers; pre-flight fast-fails 429 UPSTREAM_LOOKUP_QUOTA
   // and does NOT falsely flag the innocent CTV as a rate_limit abuser in Admin Monitor
   const partialBlocked = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller, { nickname: 'tn4' });
   assert.equal(partialBlocked.status, 429);
-  assert.equal(partialBlocked.body.code, 'UPSTREAM_SEARCH_QUOTA');
-  assert.equal(partialBlocked.body.retryAfterSec, 52);
+  assert.equal(partialBlocked.body.code, 'UPSTREAM_LOOKUP_QUOTA');
+  assert.ok(partialBlocked.body.retryAfterSec > 0);
+  assert.ok(Number(partialBlocked.headers.get('retry-after')) > 0);
   assert.match(partialBlocked.body.message, /Role ID/);
-  const monitor = (await server.request('/api/admin/monitor', 'GET', admin)).body;
-  assert.equal((monitor.suspicious || []).some(s => s.actorId === 'seller' && s.type === 'rate_limit'), false);
+  assert.equal(wsSearchCalls, wsBeforeZero);
 
-  // 6. CTV recent customers strictly isolated per CTV (zero cross-CTV leak)
+  // 6b. When detail_remaining === 0, select-ingame skips WS detail immediately and still saves /api/game-profiles!
+  failGameProfiles = false;
+  mockSearchRemaining = 10;
+  mockSearchRetry = 0;
+  mockDetailRemaining = 0;
+  mockDetailRetry = 600;
+  await server.request('/api/admin/source/quota?probe=1', 'GET', admin);
+  const skipSearch = await server.request('/api/customer/search-ingame?paged=1', 'POST', seller, { nickname: 'SkipDetailHero' });
+  assert.equal(skipSearch.status, 200);
+  const detailBeforeSkip = wsDetailCalls;
+  const selSkip = await server.request('/api/customer/select-ingame', 'POST', seller, { profile: skipSearch.body.profiles[0] });
+  assert.equal(selSkip.status, 200);
+  assert.equal(wsDetailCalls, detailBeforeSkip); // Skipped WS detail cleanly!
+
+  // 7. Admin Monitor & Admin Overview expose lookupQuota + topCtvLookupUsage without false rate_limit alerts
+  const monitor = (await server.request('/api/admin/monitor', 'GET', admin)).body;
+  assert.equal(monitor.lookupQuota.detailRemaining, 0);
+  assert.ok(monitor.lookupQuota.searchCacheHits >= 1);
+  assert.ok(monitor.topCtvLookupUsage.some(u => u.userId === 'seller' && u.searchCount >= 3));
+  assert.equal((monitor.suspiciousActivities || []).some(s => s.actorId === 'seller' && s.type === 'rate_limit'), false);
+  const overview = (await server.request('/api/admin/overview', 'GET', admin)).body;
+  assert.equal(overview.settings.source.lookupQuota.detailRemaining, 0);
+
+  // 8. CTV recent customers strictly isolated per CTV (zero cross-CTV leak) + orderCount badge
   const s1Recent = await server.request('/api/customer/recent', 'GET', seller);
   assert.equal(s1Recent.status, 200);
-  assert.equal(s1Recent.body.customers.some(c => c.customerId === 51588), true);
+  const tn4Recent = s1Recent.body.customers.find(c => c.customerId === 51588);
+  assert.ok(tn4Recent);
+  assert.equal(tn4Recent.orderCount, 2);
   assert.equal(s1Recent.body.customers.some(c => c.customerId === 77777), false);
 
   const s2Recent = await server.request('/api/customer/recent', 'GET', seller2);
@@ -4004,14 +4066,38 @@ test('WS attaches auth_token, caches lookups, handles search quota with exact fa
   assert.equal(okRecent.status, 200);
   assert.equal(okRecent.body.customer.customerId, 51588);
 
-  // 7. Identity Tool renders quota pill & Role ID quick-switch button on UPSTREAM_SEARCH_QUOTA
+  // 9. UI renders Admin Monitor quota panel (XSS-escaped), Admin System quota box, Identity Tool quota alert, and removes auto-detail burn
   const { context, state } = createClient();
+  state.adminMonitor = {
+    storageHealthy: true,
+    ctvs: [],
+    events: [],
+    lookupQuota: { known: true, unlimited: false, availableClients: 6, searchRemaining: 0, detailRemaining: 50, searchRetryAfterSec: 600, searchCacheHits: 12, detailCacheHits: 7, searchCacheSize: 4, detailCacheSize: 3 },
+    topCtvLookupUsage: [{ userId: 'x', name: '<img src=x onerror=alert(1)>', searchCount: 9, detailCount: 2 }],
+  };
+  const monHtml = vm.runInContext('renderAdminMonitorHtml()', context);
+  assert.match(monHtml, /id="monitorLookupQuotaPanel"/);
+  assert.match(monHtml, /data-probe-monitor-quota/);
+  assert.match(monHtml, /19 hits/);
+  assert.doesNotMatch(monHtml, /<img src=x onerror=alert\(1\)>/);
+  assert.match(monHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
+
+  state.adminOverview = {
+    storage: { mode: 'json', persistent: false, isRender: false, healthy: true },
+    stats: { totalCtvCount: 2, totalCtvBalance: 100000, totalLocalOrders: 3, totalTransactions: 4 },
+    settings: { source: { connected: true, email: 'test@example.com', lookupQuota: state.adminMonitor.lookupQuota } },
+  };
+  const sysHtml = vm.runInContext('renderAdminSystemPageHtml()', context);
+  assert.match(sysHtml, /id="btnAdmProbeLookupQuota"/);
+  assert.match(sysHtml, /19 lần đỡ gọi WS/);
+
   state.identityTool = {
     mode: 'name',
     query: 'BrandNewPlayer',
     loading: false,
     error: partialBlocked.body.message,
-    errorCode: 'UPSTREAM_SEARCH_QUOTA',
+    errorCode: 'UPSTREAM_LOOKUP_QUOTA',
+    errorStatus: 429,
     quota: { unlimited: false, searchRemaining: 0, detailRemaining: 75 },
     clientStatus: { loading: false, connected: true, availableClients: 6, checkedAt: new Date().toISOString(), error: '' },
     lastResult: null,
@@ -4021,7 +4107,10 @@ test('WS attaches auth_token, caches lookups, handles search quota with exact fa
     detailError: '',
     history: [],
   };
-  const rendered = vm.runInContext('renderIdentityToolsHtml()', context);
-  assert.match(rendered, /Tìm tên: 0 · Hồ sơ: 75/);
-  assert.match(rendered, /id="btnIdentitySwitchRoleId"/);
+  const idHtml = vm.runInContext('renderIdentityToolsHtml()', context);
+  assert.match(idHtml, /Tìm tên: 0 · Hồ sơ: 75/);
+  assert.match(idHtml, /id="btnIdentitySwitchRoleId"/);
+  assert.match(idHtml, /lookup-quota-alert/);
+  // Confirm single name search no longer auto-fires detail lookup
+  assert.equal(toolsSource.includes('loadIdentityProfileDetail(players[0])'), false);
 });

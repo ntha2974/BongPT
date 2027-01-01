@@ -362,6 +362,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
         query: q,
         mode: r.mode || mode,
         resolvedBy: r.resolvedBy || mode,
+        cached: Boolean(r.cached),
         fallbackSource: r.fallbackSource || null,
         listUrl: r.listUrl,
         pageInfo: r.pageInfo,
@@ -372,19 +373,18 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
       idState.history = [q, ...idState.history.filter((item) => item.toLowerCase() !== q.toLowerCase())].slice(0, 6);
       idState.loading = false;
 
+      // Show single exact character passport immediately WITHOUT auto-firing request_profile (saves detail quota; user clicks button if they need full stats)
       if (players.length === 1 && !r.pageInfo?.players?.more) {
         idState.selectedSuid = players[0].suid;
         idState.selectedDetail = players[0];
         if (state.currentView === 'identity_tools') renderCurrentView();
-        if (!players[0].detailLoaded) {
-          loadIdentityProfileDetail(players[0]);
-        }
         return;
       }
     } catch (error) {
       idState.loading = false;
       idState.error = error.message || 'Lỗi khi trích xuất dữ liệu nhân vật.';
       idState.errorCode = error.code || '';
+      idState.errorStatus = Number(error.status) || 0;
       if (error.quota) idState.quota = error.quota;
       showToast(idState.error);
     }
@@ -543,14 +543,32 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
         </section>
       `;
     } else if (idState.error) {
-      resultsHtml = `
-        <section class="glass-panel">
-          <div class="tool-warning" style="background:rgba(228,109,76,0.14);color:#a5364b;display:flex;flex-direction:column;gap:8px;">
-            <div>⚠️ ${esc(idState.error)}</div>
-            ${idState.errorCode === 'UPSTREAM_SEARCH_QUOTA' ? `<div><button type="button" class="btn-violet" id="btnIdentitySwitchRoleId" style="padding:6px 12px;font-size:12px;">🆔 Chuyển sang tra bằng ID Game (Role ID)</button></div>` : ''}
-          </div>
-        </section>
-      `;
+      const isQuotaErr = idState.errorStatus === 429 ||
+        idState.errorCode === 'UPSTREAM_SEARCH_QUOTA' ||
+        idState.errorCode === 'UPSTREAM_LOOKUP_QUOTA' ||
+        idState.errorCode === 'UPSTREAM_LOOKUP_RESERVED' ||
+        idState.errorCode === 'CTV_LOOKUP_QUOTA';
+      resultsHtml = isQuotaErr
+        ? `
+          <section class="glass-panel">
+            <div class="lookup-quota-alert">
+              <div class="lookup-quota-alert-head">
+                <strong>⏱️ Tạm giới hạn tra cứu để bảo vệ hạn mức đặt đơn</strong>
+              </div>
+              <div class="lookup-quota-alert-msg">${esc(idState.error)}</div>
+              <div class="lookup-quota-actions">
+                <button type="button" class="btn-violet" id="btnIdentitySwitchRoleId" style="padding:6px 12px;font-size:12px;">🆔 Chuyển sang tra bằng ID Game (Role ID)</button>
+              </div>
+            </div>
+          </section>
+        `
+        : `
+          <section class="glass-panel">
+            <div class="tool-warning" style="background:rgba(228,109,76,0.14);color:#a5364b;">
+              ⚠️ ${esc(idState.error)}
+            </div>
+          </section>
+        `;
     } else if (res) {
       const players = Array.isArray(res.players) ? res.players : [];
       if (players.length === 0) {
@@ -580,7 +598,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
           ? `
             <section class="glass-panel">
               <div class="panel-title-row" style="flex-wrap:wrap;gap:8px;">
-                <span class="panel-title-text">📋 Kết quả trích xuất (${idState.lastResult?.pageInfo?.players?.total ?? players.length} nhân vật)</span>
+                <span class="panel-title-text">📋 Kết quả trích xuất (${idState.lastResult?.pageInfo?.players?.total ?? players.length} nhân vật${idState.lastResult?.cached ? ' · bộ nhớ đệm nhanh' : ''})</span>
                 <span class="tool-note">Nhấn nút sao chép nhanh hoặc bấm vào nhân vật để xem hồ sơ chi tiết</span>
               </div>
               <div class="id-tool-results-grid">
@@ -1401,6 +1419,58 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     `;
   }
 
+  function formatQuotaCountdownShort(sec) {
+    const s = Math.max(0, Math.ceil(Number(sec) || 0));
+    if (s <= 0) return 'sẵn sàng';
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    if (m >= 60) return `${Math.floor(m / 60)}g ${m % 60}p`;
+    if (m > 0) return r > 0 ? `${m}p ${r}s` : `${m}p`;
+    return `${r}s`;
+  }
+
+  function renderLookupQuotaMonitorPanelHtml(data) {
+    const lq = data?.lookupQuota;
+    if (!lq) return '';
+    const sRem = lq.unlimited ? 'Không giới hạn' : (lq.searchRemaining == null ? 'Chưa đo' : `${lq.searchRemaining} lượt`);
+    const dRem = lq.unlimited ? 'Không giới hạn' : (lq.detailRemaining == null ? 'Chưa đo' : `${lq.detailRemaining} lượt`);
+    const sTone = lq.unlimited ? 'green' : (lq.searchRemaining === 0 ? 'red' : (lq.searchRemaining != null && lq.searchRemaining <= (lq.reserveOrderSearchThreshold || 5) ? 'amber' : 'green'));
+    const dTone = lq.unlimited ? 'green' : (lq.detailRemaining === 0 ? 'red' : (lq.detailRemaining != null && lq.detailRemaining <= (lq.reserveOrderDetailThreshold || 10) ? 'amber' : 'green'));
+    const topUsage = Array.isArray(data.topCtvLookupUsage) ? data.topCtvLookupUsage : [];
+    const topHtml = topUsage.length > 0
+      ? `<div class="lookup-quota-top-list">${topUsage.slice(0, 6).map(u => `
+          <span class="lookup-quota-pill">
+            <strong>${esc(u.name || u.username)}</strong>
+            <span>${Number(u.searchCount || 0)} tìm · ${Number(u.detailCount || 0)} hồ sơ/giờ</span>
+          </span>`).join('')}</div>`
+      : `<div class="tool-note" style="margin-top:8px;">Chưa có CTV nào tiêu tốn lượt tra cứu trực tiếp trong 60 phút qua.</div>`;
+
+    return panel('⏱️ Hạn mức tra cứu nhân vật (WebSocket nguồn)', `
+      <div class="tool-actions" style="flex-wrap:wrap;">
+        ${button('↻ Đo hạn mức ngay (0 tốn lượt)', 'data-probe-monitor-quota', '', 'monitor-act-btn btn-frost')}
+        ${lq.availableClients != null ? `<span class="badge-tag ${lq.availableClients > 0 ? 'green' : 'amber'}">${lq.availableClients > 0 ? `🟢 ${Number(lq.availableClients)} client game hoạt động` : '🟡 0 client game'}</span>` : ''}
+      </div>
+      <div class="lookup-quota-grid">
+        <div class="stat-subcard lookup-quota-cell">
+          <div class="lookup-quota-label">Tìm theo tên còn lại</div>
+          <strong class="lookup-quota-val"><span class="badge-tag ${sTone}">${esc(sRem)}</span></strong>
+          <div class="lookup-quota-sub">${lq.searchRetryAfterSec > 0 ? `Mở lại sau ${esc(formatQuotaCountdownShort(lq.searchRetryAfterSec))}` : `Dự trữ ${Number(lq.reserveOrderSearchThreshold || 5)} lượt cuối cho đặt đơn`}</div>
+        </div>
+        <div class="stat-subcard lookup-quota-cell">
+          <div class="lookup-quota-label">Xem hồ sơ còn lại</div>
+          <strong class="lookup-quota-val"><span class="badge-tag ${dTone}">${esc(dRem)}</span></strong>
+          <div class="lookup-quota-sub">${lq.detailRetryAfterSec > 0 ? `Mở lại sau ${esc(formatQuotaCountdownShort(lq.detailRetryAfterSec))}` : `Giới hạn công cụ CTV: ${Number(lq.ctvHourlyToolSearchLimit || 15)} tìm / ${Number(lq.ctvHourlyToolDetailLimit || 30)} hồ sơ`}</div>
+        </div>
+        <div class="stat-subcard lookup-quota-cell">
+          <div class="lookup-quota-label">Bộ nhớ đệm (tiết kiệm WS)</div>
+          <strong class="lookup-quota-val">${Number(lq.searchCacheHits || 0) + Number(lq.detailCacheHits || 0)} hits</strong>
+          <div class="lookup-quota-sub">Đang lưu ${Number(lq.searchCacheSize || 0)} tên · ${Number(lq.detailCacheSize || 0)} hồ sơ</div>
+        </div>
+      </div>
+      ${topHtml}
+    `, 'id="monitorLookupQuotaPanel"');
+  }
+
   function renderAdminMonitorHtml() {
     const data = state.adminMonitor;
     if (!data) return panel('Giám sát & đối soát CTV', `<p class="tool-note">Đang tải nhật ký hoạt động...</p>${button('Tải dữ liệu', 'data-refresh-monitor', '')}`);
@@ -1486,6 +1556,7 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     </div>`;
 
     return panel('Tổng ví & Đối soát thanh toán', walletOverviewHtml, 'id="monitorWalletTotals"')
+      + renderLookupQuotaMonitorPanelHtml(data)
       + panel('Giám sát & đối soát từng CTV', `<div class="tool-actions" style="flex-wrap:wrap;"><span class="badge-tag ${data.storageHealthy ? 'green' : 'red'}">${data.storageHealthy ? 'Lưu trữ đang hoạt động' : 'Lỗi ghi dữ liệu: tạm dừng giao dịch'}</span>${ctvSelectHtml}${button('↻ Làm mới', 'data-refresh-monitor', '', 'monitor-act-btn btn-frost')}</div><p class="tool-note">Chọn CTV để xem đơn đã đặt, lịch sử nạp ví, biến động ví và nhật ký hoạt động. Dữ liệu tự cập nhật mỗi phút.</p>${monitorTable(['CTV', 'Ví CTV (Số dư / Đối soát)', 'Đơn đã đặt', 'Trạng thái', 'Hoạt động gần nhất', 'Quản lý'], presence, 'monitor-ctv-table')}${moreButton(data, 'ctvs')}`, 'id="monitorCtvListPanel"')
       + renderSelectedCtvDetailHtml()
       + renderSuspiciousPanelHtml(data)
@@ -1528,6 +1599,26 @@ export function createToolViews({ state, apiFetch, moreButton, bindMore, createR
     bindMore(document.getElementById('monitorCtvDetailPanel'), state.adminMonitorCtvDetail, expanded);
     bindMore(document.getElementById('mainViewContainer'), state.adminMonitor, expanded);
     document.querySelectorAll('[data-refresh-monitor]').forEach(control => control.addEventListener('click', () => loadAdminMonitor(false)));
+    document.querySelectorAll('[data-probe-monitor-quota]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (btn.disabled) return;
+        btn.disabled = true;
+        btn.textContent = '⏳ Đang đo…';
+        try {
+          const r = await apiFetch('/api/admin/source/quota?probe=1');
+          if (state.adminMonitor) {
+            if (r.lookupQuota) state.adminMonitor.lookupQuota = r.lookupQuota;
+            if (Array.isArray(r.topCtvLookupUsage)) state.adminMonitor.topCtvLookupUsage = r.topCtvLookupUsage;
+          }
+          showToast('Đã cập nhật hạn mức tra cứu mới nhất (không tốn lượt).');
+          renderCurrentView();
+        } catch (err) {
+          showToast(err.message || 'Chưa đo được hạn mức tra cứu.');
+          btn.disabled = false;
+          btn.textContent = '↻ Đo hạn mức ngay (0 tốn lượt)';
+        }
+      });
+    });
 
     const selectCtv = async (ctvId, initialTab = null) => {
       if (!ctvId) {

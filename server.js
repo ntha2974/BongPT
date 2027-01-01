@@ -2107,6 +2107,10 @@ function pruneMonitorRuntimeMaps(now = Date.now()) {
   for (const [k, v] of wsProfileDetailCache) {
     if (!v || v.until <= now) wsProfileDetailCache.delete(k);
   }
+  for (const [uid, b] of ctvWsQuotaUsage) {
+    pruneCtvWsUsageBucket(b, now);
+    if (b.search.length === 0 && b.detail.length === 0) ctvWsQuotaUsage.delete(uid);
+  }
   for (const [k, ts] of manualOrderRefreshAt) {
     if (now - ts > ORDER_MANUAL_REFRESH_WINDOW_MS) manualOrderRefreshAt.delete(k);
   }
@@ -2809,8 +2813,13 @@ function evaluateSuspiciousActivity(actor, action, statusCode, details = {}) {
     return;
   }
 
-  // 3. Rate limit exceeded (429) — exclude upstream shared search/detail quota so innocent CTVs aren't falsely flagged
-  if (statusCode === 429 && details.errorCode !== 'UPSTREAM_SEARCH_QUOTA' && details.errorCode !== 'UPSTREAM_DETAIL_QUOTA') {
+  // 3. Rate limit exceeded (429) — exclude upstream shared search/detail quota & tool reserve so innocent CTVs aren't falsely flagged
+  const isLookupQuotaCode = details.errorCode === 'UPSTREAM_SEARCH_QUOTA' ||
+    details.errorCode === 'UPSTREAM_DETAIL_QUOTA' ||
+    details.errorCode === 'UPSTREAM_LOOKUP_QUOTA' ||
+    details.errorCode === 'UPSTREAM_LOOKUP_RESERVED' ||
+    details.errorCode === 'CTV_LOOKUP_QUOTA';
+  if (statusCode === 429 && !isLookupQuotaCode) {
     recordSuspiciousIncident({
       type: 'rate_limit',
       severity: 'high',
@@ -3782,13 +3791,34 @@ let lastWsClientStatus = {
   checkedAt: 0,
 };
 
-let lastWsQuota = {
+const GAME_WS_PING_MS = 20000;
+const GAME_WS_IDLE_CLOSE_MS = 90000;
+const GAME_WS_CONNECT_TIMEOUT_MS = 8000;
+const ORDER_SEARCH_QUOTA_RESERVE = 5;
+const ORDER_DETAIL_QUOTA_RESERVE = 10;
+const CTV_HOURLY_TOOL_SEARCH_LIMIT = 15;
+const CTV_HOURLY_TOOL_DETAIL_LIMIT = 30;
+const CTV_WS_USAGE_WINDOW_MS = 60 * 60 * 1000;
+
+const upstreamLookupQuota = {
+  known: false,
   unlimited: false,
   searchRemaining: null,
   detailRemaining: null,
-  searchRetryAfter: 0,
-  detailRetryAfter: 0,
-  updatedAt: 0,
+  searchRetryAfterSec: 0,
+  detailRetryAfterSec: 0,
+  searchResetAt: 0,
+  detailResetAt: 0,
+  availableClients: null,
+  wsConnected: false,
+  updatedAt: null,
+};
+
+const lookupCacheStats = {
+  searchHits: 0,
+  searchMisses: 0,
+  detailHits: 0,
+  detailMisses: 0,
 };
 
 let wsSearchSeq = 0;
@@ -3796,7 +3826,8 @@ const wsProfileSearchCache = new Map();
 const wsProfileSearchInflight = new Map();
 const wsProfileDetailCache = new Map();
 const wsProfileDetailInflight = new Map();
-const WS_SEARCH_CACHE_MAX = 300;
+const ctvWsQuotaUsage = new Map(); // userId -> { search: number[], detail: number[] }
+const WS_SEARCH_CACHE_MAX = 400;
 const WS_SEARCH_FRESH_TTL_MS = 10 * 60 * 1000;
 const WS_SEARCH_EMPTY_TTL_MS = 2 * 60 * 1000;
 const WS_SEARCH_STALE_TTL_MS = 60 * 60 * 1000;
@@ -3805,17 +3836,31 @@ const WS_DETAIL_FRESH_TTL_MS = 10 * 60 * 1000;
 
 function sanitizeSearchNickname(raw) {
   let out = '';
-  for (const ch of String(raw || '')) {
+  for (const ch of String(raw || '').trim()) {
     const cp = ch.codePointAt(0);
     if (
-      cp < 32 || cp === 127 || cp === 65279 ||
-      (cp >= 8203 && cp <= 8207) ||
+      cp < 32 || cp === 127 || cp === 160 || cp === 65279 ||
+      (cp >= 8192 && cp <= 8207) ||
       (cp >= 8234 && cp <= 8238) ||
-      (cp >= 8294 && cp <= 8297)
+      (cp >= 8294 && cp <= 8297) ||
+      cp === 12288
     ) continue;
     out += ch;
   }
   return out.trim();
+}
+
+function formatRetryAfterVi(seconds) {
+  const sec = Math.max(1, Math.ceil(Number(seconds) || 0));
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remMin = mins % 60;
+    return remMin > 0 ? `${hrs} giờ ${remMin} phút` : `${hrs} giờ`;
+  }
+  if (mins > 0) return rem > 0 ? `${mins} phút ${rem} giây` : `${mins} phút`;
+  return `${rem} giây`;
 }
 
 function buildHoanNguyenWsUrl(token = '', view = 'seller-fruit-coin-orders') {
@@ -3828,32 +3873,17 @@ function buildHoanNguyenWsUrl(token = '', view = 'seller-fruit-coin-orders') {
   return `${wsBase}/api/ws/connect?${qs.toString()}`;
 }
 
-function recordWsQuota(payload) {
-  const q = payload?.quota ?? (payload && typeof payload === 'object' && payload.unlimited !== undefined ? payload : null);
-  if (!q || typeof q !== 'object' || q.unlimited === undefined) return null;
-  lastWsQuota = {
-    unlimited: Boolean(q.unlimited),
-    searchRemaining: q.search_remaining != null && Number.isFinite(Number(q.search_remaining)) ? Math.max(0, Math.floor(Number(q.search_remaining))) : null,
-    detailRemaining: q.detail_remaining != null && Number.isFinite(Number(q.detail_remaining)) ? Math.max(0, Math.floor(Number(q.detail_remaining))) : null,
-    searchRetryAfter: Math.max(0, Math.ceil(Number(q.search_retry_after) || 0)),
-    detailRetryAfter: Math.max(0, Math.ceil(Number(q.detail_retry_after) || 0)),
-    updatedAt: Date.now(),
+function recordWsClientCount(count) {
+  if (count === undefined || count === null) return;
+  const n = Number(count);
+  if (!Number.isFinite(n) || n < 0) return;
+  const clean = Math.floor(n);
+  lastWsClientStatus = {
+    connected: true,
+    availableClients: clean,
+    checkedAt: Date.now(),
   };
-  return lastWsQuota;
-}
-
-function getPublicWsQuota() {
-  if (!lastWsQuota.updatedAt) return null;
-  const elapsedSec = Math.floor((Date.now() - lastWsQuota.updatedAt) / 1000);
-  if (elapsedSec > 3600) return null;
-  return {
-    unlimited: lastWsQuota.unlimited,
-    searchRemaining: lastWsQuota.searchRemaining,
-    detailRemaining: lastWsQuota.detailRemaining,
-    searchRetryAfter: Math.max(0, lastWsQuota.searchRetryAfter - elapsedSec),
-    detailRetryAfter: Math.max(0, lastWsQuota.detailRetryAfter - elapsedSec),
-    updatedAt: new Date(lastWsQuota.updatedAt).toISOString(),
-  };
+  upstreamLookupQuota.availableClients = clean;
 }
 
 function parseRetryAfterSecFromMessage(message, quotaRetrySec = 0) {
@@ -3865,40 +3895,237 @@ function parseRetryAfterSecFromMessage(message, quotaRetrySec = 0) {
   return /phút|min/i.test(m[2]) ? val * 60 : val;
 }
 
+function recordWsQuota(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  if (payload.available_clients !== undefined) recordWsClientCount(payload.available_clients);
+  const q = payload.quota && typeof payload.quota === 'object'
+    ? payload.quota
+    : (payload.type === 'profile_lookup_quota' || payload.unlimited !== undefined ? payload : null);
+  const retryDirect = Number(payload.retry_after);
+  if (!q && !(Number.isFinite(retryDirect) && retryDirect > 0)) return null;
+  const now = Date.now();
+  if (q && q.unlimited !== undefined) {
+    upstreamLookupQuota.known = true;
+    upstreamLookupQuota.unlimited = Boolean(q.unlimited);
+    if (q.search_remaining !== undefined) {
+      upstreamLookupQuota.searchRemaining = q.search_remaining === null ? null : Math.max(0, Math.floor(Number(q.search_remaining) || 0));
+    }
+    if (q.detail_remaining !== undefined) {
+      upstreamLookupQuota.detailRemaining = q.detail_remaining === null ? null : Math.max(0, Math.floor(Number(q.detail_remaining) || 0));
+    }
+    const sRetry = Math.max(0, Math.ceil(Number(q.search_retry_after) || 0));
+    const dRetry = Math.max(0, Math.ceil(Number(q.detail_retry_after) || 0));
+    upstreamLookupQuota.searchRetryAfterSec = sRetry;
+    upstreamLookupQuota.detailRetryAfterSec = dRetry;
+    if (sRetry > 0) upstreamLookupQuota.searchResetAt = now + sRetry * 1000;
+    else if (upstreamLookupQuota.searchRemaining !== 0) upstreamLookupQuota.searchResetAt = 0;
+    if (dRetry > 0) upstreamLookupQuota.detailResetAt = now + dRetry * 1000;
+    else if (upstreamLookupQuota.detailRemaining !== 0) upstreamLookupQuota.detailResetAt = 0;
+  } else if (Number.isFinite(retryDirect) && retryDirect > 0) {
+    upstreamLookupQuota.known = true;
+    const sec = Math.ceil(retryDirect);
+    if (payload.request_context === 'request_profile') {
+      upstreamLookupQuota.detailRemaining = 0;
+      upstreamLookupQuota.detailRetryAfterSec = sec;
+      upstreamLookupQuota.detailResetAt = now + sec * 1000;
+    } else {
+      upstreamLookupQuota.searchRemaining = 0;
+      upstreamLookupQuota.searchRetryAfterSec = sec;
+      upstreamLookupQuota.searchResetAt = now + sec * 1000;
+    }
+  }
+  upstreamLookupQuota.updatedAt = new Date(now).toISOString();
+  return upstreamLookupQuota;
+}
+
+function getUpstreamLookupQuotaSnapshot() {
+  const now = Date.now();
+  const sRetry = upstreamLookupQuota.searchResetAt > now
+    ? Math.max(1, Math.ceil((upstreamLookupQuota.searchResetAt - now) / 1000))
+    : 0;
+  const dRetry = upstreamLookupQuota.detailResetAt > now
+    ? Math.max(1, Math.ceil((upstreamLookupQuota.detailResetAt - now) / 1000))
+    : 0;
+  const sRem = upstreamLookupQuota.searchRemaining === 0 && upstreamLookupQuota.searchResetAt > 0 && now >= upstreamLookupQuota.searchResetAt
+    ? null
+    : upstreamLookupQuota.searchRemaining;
+  const dRem = upstreamLookupQuota.detailRemaining === 0 && upstreamLookupQuota.detailResetAt > 0 && now >= upstreamLookupQuota.detailResetAt
+    ? null
+    : upstreamLookupQuota.detailRemaining;
+  return {
+    known: upstreamLookupQuota.known,
+    unlimited: upstreamLookupQuota.unlimited,
+    wsConnected: upstreamLookupQuota.wsConnected,
+    availableClients: upstreamLookupQuota.availableClients ?? lastWsClientStatus.availableClients,
+    searchRemaining: sRem,
+    detailRemaining: dRem,
+    searchRetryAfterSec: sRetry,
+    detailRetryAfterSec: dRetry,
+    searchRetryAfter: sRetry,
+    detailRetryAfter: dRetry,
+    updatedAt: upstreamLookupQuota.updatedAt,
+    searchCacheSize: wsProfileSearchCache.size,
+    detailCacheSize: wsProfileDetailCache.size,
+    searchCacheHits: lookupCacheStats.searchHits,
+    searchCacheMisses: lookupCacheStats.searchMisses,
+    detailCacheHits: lookupCacheStats.detailHits,
+    detailCacheMisses: lookupCacheStats.detailMisses,
+    reserveOrderSearchThreshold: ORDER_SEARCH_QUOTA_RESERVE,
+    reserveOrderDetailThreshold: ORDER_DETAIL_QUOTA_RESERVE,
+    ctvHourlyToolSearchLimit: CTV_HOURLY_TOOL_SEARCH_LIMIT,
+    ctvHourlyToolDetailLimit: CTV_HOURLY_TOOL_DETAIL_LIMIT,
+  };
+}
+
+function getPublicWsQuota() {
+  if (!upstreamLookupQuota.known || !upstreamLookupQuota.updatedAt) return null;
+  const snap = getUpstreamLookupQuotaSnapshot();
+  return {
+    unlimited: snap.unlimited,
+    searchRemaining: snap.searchRemaining,
+    detailRemaining: snap.detailRemaining,
+    searchRetryAfter: snap.searchRetryAfterSec,
+    detailRetryAfter: snap.detailRetryAfterSec,
+    searchRetryAfterSec: snap.searchRetryAfterSec,
+    detailRetryAfterSec: snap.detailRetryAfterSec,
+    updatedAt: snap.updatedAt,
+  };
+}
+
+function pruneCtvWsUsageBucket(entry, now) {
+  if (!entry) return { search: [], detail: [] };
+  const cutoff = now - CTV_WS_USAGE_WINDOW_MS;
+  entry.search = Array.isArray(entry.search) ? entry.search.filter(ts => ts > cutoff) : [];
+  entry.detail = Array.isArray(entry.detail) ? entry.detail.filter(ts => ts > cutoff) : [];
+  return entry;
+}
+
+function recordCtvWsQuotaUsage(user, kind) {
+  if (!user || user.role !== 'ctv' || !user.id) return;
+  const now = Date.now();
+  if (ctvWsQuotaUsage.size > 500) {
+    for (const [uid, b] of ctvWsQuotaUsage) {
+      pruneCtvWsUsageBucket(b, now);
+      if (b.search.length === 0 && b.detail.length === 0) ctvWsQuotaUsage.delete(uid);
+    }
+  }
+  const bucket = pruneCtvWsUsageBucket(ctvWsQuotaUsage.get(user.id) || { search: [], detail: [] }, now);
+  if (kind === 'detail') bucket.detail.push(now);
+  else bucket.search.push(now);
+  ctvWsQuotaUsage.set(user.id, bucket);
+}
+
+function getCtvWsUsageSummary(now = Date.now()) {
+  const rows = [];
+  for (const [uid, rawBucket] of ctvWsQuotaUsage) {
+    const b = pruneCtvWsUsageBucket(rawBucket, now);
+    if (b.search.length === 0 && b.detail.length === 0) {
+      ctvWsQuotaUsage.delete(uid);
+      continue;
+    }
+    const u = db.users.find(x => x.id === uid);
+    rows.push({
+      userId: uid,
+      name: u?.name || uid,
+      username: u?.username || '',
+      searchCount: b.search.length,
+      detailCount: b.detail.length,
+      totalCount: b.search.length + b.detail.length,
+      lastAt: new Date(Math.max(b.search[b.search.length - 1] || 0, b.detail[b.detail.length - 1] || 0)).toISOString(),
+    });
+  }
+  return rows.sort((a, b) => b.totalCount - a.totalCount || b.searchCount - a.searchCount).slice(0, 15);
+}
+
+function makeLookupQuotaError(kind, retryAfterSec = 0, { code = 'UPSTREAM_LOOKUP_QUOTA', message = '' } = {}) {
+  const sec = Math.max(0, Math.ceil(Number(retryAfterSec) || 0));
+  const waitStr = sec > 0 ? ` (mở lại sau ${formatRetryAfterVi(sec)})` : '';
+  const defaultMsg = kind === 'detail'
+    ? `Lượt tải chi tiết hồ sơ trong giờ tạm hết${waitStr}. Bạn vẫn có thể đặt đơn trực tiếp bằng tab "Theo Role ID / SUID" không giới hạn.`
+    : `Lượt tìm theo tên nhân vật trong giờ tạm hết${waitStr}. Bạn hãy chuyển sang tab "Theo Role ID / SUID" (nhập mã XXXX-XXXX-XXXX hoặc SUID) hoặc chọn "Khách gần đây" để đặt đơn ngay không giới hạn!`;
+  const err = new Error(message || defaultMsg);
+  err.status = 429;
+  err.code = code;
+  err.quotaKind = kind;
+  err.retryAfterSec = sec;
+  err.quota = getPublicWsQuota();
+  return err;
+}
+
+function enforceToolLookupGuard(req, kind) {
+  const user = req?.user;
+  if (!user || user.role === 'admin') return;
+  const now = Date.now();
+
+  // 1. Upstream quota reservation: keep last N lookups exclusively for order placement & Admin
+  if (upstreamLookupQuota.known && !upstreamLookupQuota.unlimited) {
+    if (kind === 'search') {
+      const resetActive = upstreamLookupQuota.searchResetAt > now;
+      if (upstreamLookupQuota.searchRemaining === 0 && resetActive) {
+        throw makeLookupQuotaError('search', Math.ceil((upstreamLookupQuota.searchResetAt - now) / 1000));
+      }
+      if (upstreamLookupQuota.searchRemaining !== null && upstreamLookupQuota.searchRemaining <= ORDER_SEARCH_QUOTA_RESERVE) {
+        const retrySec = resetActive ? Math.ceil((upstreamLookupQuota.searchResetAt - now) / 1000) : 180;
+        throw makeLookupQuotaError('search', retrySec, {
+          code: 'UPSTREAM_LOOKUP_RESERVED',
+          message: `Hệ thống đang ưu tiên giữ ${ORDER_SEARCH_QUOTA_RESERVE} lượt tìm theo tên cuối cùng cho việc đặt đơn hàng. Bạn có thể nhập trực tiếp ID Game (XXXX-XXXX-XXXX) / SUID hoặc thử lại sau ít phút.`,
+        });
+      }
+    } else if (kind === 'detail') {
+      const resetActive = upstreamLookupQuota.detailResetAt > now;
+      if (upstreamLookupQuota.detailRemaining === 0 && resetActive) {
+        throw makeLookupQuotaError('detail', Math.ceil((upstreamLookupQuota.detailResetAt - now) / 1000));
+      }
+      if (upstreamLookupQuota.detailRemaining !== null && upstreamLookupQuota.detailRemaining <= ORDER_DETAIL_QUOTA_RESERVE) {
+        const retrySec = resetActive ? Math.ceil((upstreamLookupQuota.detailResetAt - now) / 1000) : 180;
+        throw makeLookupQuotaError('detail', retrySec, {
+          code: 'UPSTREAM_LOOKUP_RESERVED',
+          message: `Hệ thống đang ưu tiên giữ ${ORDER_DETAIL_QUOTA_RESERVE} lượt xem hồ sơ cuối cùng cho việc đặt đơn hàng. Vui lòng thử lại sau ít phút.`,
+        });
+      }
+    }
+  }
+
+  // 2. Per-CTV hourly fair-share limit on the free Identity Extraction Tool (cache misses only)
+  const bucket = pruneCtvWsUsageBucket(ctvWsQuotaUsage.get(user.id) || { search: [], detail: [] }, now);
+  const list = kind === 'detail' ? bucket.detail : bucket.search;
+  const limit = kind === 'detail' ? CTV_HOURLY_TOOL_DETAIL_LIMIT : CTV_HOURLY_TOOL_SEARCH_LIMIT;
+  if (list.length >= limit) {
+    const oldest = list[0] || now;
+    const retrySec = Math.max(10, Math.ceil((oldest + CTV_WS_USAGE_WINDOW_MS - now) / 1000));
+    throw makeLookupQuotaError(kind, retrySec, {
+      code: 'CTV_LOOKUP_QUOTA',
+      message: kind === 'detail'
+        ? `Bạn đã dùng hết hạn mức xem hồ sơ chi tiết trên công cụ trong giờ (${limit} lượt/giờ). Vui lòng thử lại sau ${formatRetryAfterVi(retrySec)}.`
+        : `Bạn đã dùng hết hạn mức tìm tên trên công cụ trong giờ (${limit} lượt/giờ). Để đặt đơn, hãy nhập mã Role ID / SUID hoặc chọn Khách gần đây (không giới hạn), hoặc thử lại sau ${formatRetryAfterVi(retrySec)}.`,
+    });
+  }
+}
+
 function isWsSearchQuotaError(err) {
   if (!err) return false;
-  if (err.code === 'UPSTREAM_SEARCH_QUOTA') return true;
+  if (err.code === 'UPSTREAM_SEARCH_QUOTA' || (err.code === 'UPSTREAM_LOOKUP_QUOTA' && err.quotaKind !== 'detail')) return true;
   const msg = String(err.message || '');
   return /hết lượt tìm kiếm|quá nhiều lượt tìm kiếm|search.*quota|rate.?limit/i.test(msg);
 }
 
 function isWsDetailQuotaError(err) {
   if (!err) return false;
-  if (err.code === 'UPSTREAM_DETAIL_QUOTA') return true;
+  if (err.code === 'UPSTREAM_DETAIL_QUOTA' || (err.code === 'UPSTREAM_LOOKUP_QUOTA' && err.quotaKind === 'detail')) return true;
   const msg = String(err.message || '');
   return /hết lượt xem chi tiết|hết lượt xem hồ sơ|detail.*quota/i.test(msg);
 }
 
-function formatSearchQuotaGuidance(retryAfterSec = 0, originalMessage = '') {
-  const wait = retryAfterSec > 0
-    ? ` (thử lại sau ${retryAfterSec >= 60 ? `${Math.ceil(retryAfterSec / 60)} phút` : `${retryAfterSec} giây`})`
-    : '';
-  const isDetail = /xem chi tiết|xem hồ sơ/i.test(originalMessage);
-  if (isDetail) {
-    return `Lượt tải chi tiết hồ sơ tạm hết${wait}. Bạn vẫn có thể đặt đơn trực tiếp bằng tab "Theo Role ID" không bị giới hạn.`;
+function isQuotaErrorMsg(msg, kind) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (Number(msg.retry_after) > 0) return true;
+  if (msg.quota && !msg.quota.unlimited) {
+    if (kind === 'search' && (Number(msg.quota.search_remaining) === 0 || Number(msg.quota.search_retry_after) > 0)) return true;
+    if (kind === 'detail' && (Number(msg.quota.detail_remaining) === 0 || Number(msg.quota.detail_retry_after) > 0)) return true;
   }
-  return `Lượt tìm theo tên nhân vật tạm hết${wait}. Hãy chuyển sang tab "Theo Role ID" (nhập mã XXXX-XXXX-XXXX hoặc SUID) để tìm & đặt đơn ngay không giới hạn!`;
-}
-
-function recordWsClientCount(count) {
-  if (count === undefined || count === null) return;
-  const n = Number(count);
-  if (!Number.isFinite(n) || n < 0) return;
-  lastWsClientStatus = {
-    connected: true,
-    availableClients: Math.floor(n),
-    checkedAt: Date.now(),
-  };
+  const text = String(msg.message || '');
+  if (kind === 'detail') return /hết lượt xem chi tiết|hết lượt xem hồ sơ|detail.*quota|vượt quá giới hạn.*giờ/i.test(text);
+  return /hết lượt tìm kiếm|quá nhiều lượt tìm kiếm|vượt quá giới hạn.*giờ|search.*quota|rate.?limit/i.test(text);
 }
 
 function pruneBoundedMap(map, maxSize, isExpired) {
@@ -3921,83 +4148,411 @@ async function getWsAuthToken(timeoutMs = 2500) {
   }
 }
 
-async function checkGameClientsByWebSocket(timeoutMs = 4000) {
-  const token = await getWsAuthToken(Math.min(2500, timeoutMs));
-  return new Promise((resolve, reject) => {
-    const wsUrl = buildHoanNguyenWsUrl(token, 'seller-fruit-coin-orders');
+// Persistent multiplexed WebSocket state (reuses single auth_token socket, 20s ping, 90s idle close)
+const gameWsState = {
+  ws: null,
+  token: '',
+  open: false,
+  connectingPromise: null,
+  pingTimer: null,
+  idleTimer: null,
+  searchQueue: [],
+  activeSearch: null,
+  pendingDetails: new Map(), // suid -> Set<entry>
+  connectedWaiters: [],
+  clientsWaiters: [],
+};
+
+function clearGameWsTimers() {
+  if (gameWsState.pingTimer) {
+    if (typeof clearInterval === 'function') clearInterval(gameWsState.pingTimer);
+    gameWsState.pingTimer = null;
+  }
+  if (gameWsState.idleTimer) {
+    clearTimeout(gameWsState.idleTimer);
+    gameWsState.idleTimer = null;
+  }
+}
+
+function hasPendingGameWsWork() {
+  return Boolean(
+    gameWsState.activeSearch ||
+    gameWsState.searchQueue.length > 0 ||
+    gameWsState.pendingDetails.size > 0 ||
+    gameWsState.connectedWaiters.length > 0 ||
+    gameWsState.clientsWaiters.length > 0
+  );
+}
+
+function scheduleGameWsIdleClose() {
+  if (gameWsState.idleTimer) {
+    clearTimeout(gameWsState.idleTimer);
+    gameWsState.idleTimer = null;
+  }
+  if (!gameWsState.open || hasPendingGameWsWork()) return;
+  gameWsState.idleTimer = setTimeout(() => {
+    if (!hasPendingGameWsWork()) closePersistentGameSocket('idle');
+  }, GAME_WS_IDLE_CLOSE_MS);
+  gameWsState.idleTimer?.unref?.();
+}
+
+function failAllPendingGameWs(error) {
+  if (gameWsState.activeSearch) {
+    const cur = gameWsState.activeSearch;
+    gameWsState.activeSearch = null;
+    clearTimeout(cur.timer);
+    if (!cur.settled) {
+      cur.settled = true;
+      cur.reject(error);
+    }
+  }
+  while (gameWsState.searchQueue.length > 0) {
+    const item = gameWsState.searchQueue.shift();
+    clearTimeout(item.timer);
+    if (!item.settled) {
+      item.settled = true;
+      item.reject(error);
+    }
+  }
+  for (const [, set] of gameWsState.pendingDetails) {
+    for (const entry of set) {
+      clearTimeout(entry.timer);
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.reject(error);
+      }
+    }
+  }
+  gameWsState.pendingDetails.clear();
+  while (gameWsState.connectedWaiters.length > 0) {
+    const w = gameWsState.connectedWaiters.shift();
+    clearTimeout(w.timer);
+    w.resolve(false);
+  }
+  while (gameWsState.clientsWaiters.length > 0) {
+    const w = gameWsState.clientsWaiters.shift();
+    clearTimeout(w.timer);
+    w.resolve(false);
+  }
+}
+
+function closePersistentGameSocket(reason = 'reset') {
+  clearGameWsTimers();
+  const ws = gameWsState.ws;
+  gameWsState.ws = null;
+  gameWsState.open = false;
+  gameWsState.token = '';
+  gameWsState.connectingPromise = null;
+  upstreamLookupQuota.wsConnected = false;
+  if (ws) {
+    try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; } catch { }
+    try { ws.close(); } catch { }
+  }
+  if (reason !== 'idle') {
+    failAllPendingGameWs(new Error('Kết nối máy chủ tìm kiếm game bị gián đoạn. Vui lòng thử lại.'));
+  }
+}
+
+function pumpNextSearchOnSocket() {
+  if (gameWsState.activeSearch || !gameWsState.open || !gameWsState.ws) return;
+  if (gameWsState.searchQueue.length === 0) {
+    scheduleGameWsIdleClose();
+    return;
+  }
+  const next = gameWsState.searchQueue.shift();
+  if (next.settled) {
+    pumpNextSearchOnSocket();
+    return;
+  }
+  gameWsState.activeSearch = next;
+  if (gameWsState.idleTimer) {
+    clearTimeout(gameWsState.idleTimer);
+    gameWsState.idleTimer = null;
+  }
+  try {
+    gameWsState.ws.send(JSON.stringify(next.payload));
+  } catch {
+    gameWsState.activeSearch = null;
+    clearTimeout(next.timer);
+    next.settled = true;
+    next.reject(new Error('Không thể gửi yêu cầu tìm kiếm tới máy chủ game.'));
+    pumpNextSearchOnSocket();
+  }
+}
+
+function handleGameWsMessage(rawData) {
+  let msg;
+  try {
+    msg = JSON.parse(rawData, (key, value, context) =>
+      (key === 'suid' || key === 'UserSuid') && typeof value === 'number' && context && typeof context.source === 'string'
+        ? context.source
+        : value);
+  } catch { return; }
+  if (!msg || typeof msg !== 'object') return;
+
+  recordWsQuota(msg);
+
+  if (msg.available_clients !== undefined) {
+    while (gameWsState.clientsWaiters.length > 0) {
+      const w = gameWsState.clientsWaiters.shift();
+      clearTimeout(w.timer);
+      w.resolve(true);
+    }
+  }
+
+  if (msg.type === 'connected') {
+    lastWsClientStatus = {
+      connected: true,
+      availableClients: lastWsClientStatus.availableClients,
+      checkedAt: Date.now(),
+    };
+    while (gameWsState.connectedWaiters.length > 0) {
+      const w = gameWsState.connectedWaiters.shift();
+      clearTimeout(w.timer);
+      w.resolve(true);
+    }
+    return;
+  }
+
+  if (msg.type === 'profile_lookup_quota' || msg.type === 'available_clients' || msg.type === 'pong' || msg.type === 'is_alive_ack') {
+    return;
+  }
+
+  if (msg.type === 'profile_search_result') {
+    const cur = gameWsState.activeSearch;
+    if (!cur) return;
+    const tok = msg.search_token != null ? String(msg.search_token) : '';
+    if (tok !== '' && cur.searchToken && tok !== cur.searchToken) return;
+    gameWsState.activeSearch = null;
+    clearTimeout(cur.timer);
+    if (!cur.settled) {
+      cur.settled = true;
+      if (Array.isArray(msg.profiles)) cur.resolve(msg.profiles);
+      else cur.reject(new Error('Dữ liệu nhân vật trả về từ máy chủ game không hợp lệ.'));
+    }
+    pumpNextSearchOnSocket();
+    return;
+  }
+
+  if (msg.type === 'request_profile_result') {
+    const userSuid = msg.profile?.UserSuid != null ? String(msg.profile.UserSuid) : null;
+    const profSuid = msg.profile?.Profile?.suid != null ? String(msg.profile.Profile.suid) : null;
+    const matchedKey = (userSuid && gameWsState.pendingDetails.has(userSuid))
+      ? userSuid
+      : (profSuid && gameWsState.pendingDetails.has(profSuid))
+        ? profSuid
+        : (gameWsState.pendingDetails.size === 1 ? gameWsState.pendingDetails.keys().next().value : null);
+    if (!matchedKey) return;
+    const waiters = gameWsState.pendingDetails.get(matchedKey);
+    gameWsState.pendingDetails.delete(matchedKey);
+    for (const entry of waiters) {
+      clearTimeout(entry.timer);
+      if (entry.settled) continue;
+      entry.settled = true;
+      if (msg.profile) entry.resolve(msg.profile);
+      else entry.reject(new Error('Không nhận được chi tiết hồ sơ từ máy chủ game.'));
+    }
+    scheduleGameWsIdleClose();
+    return;
+  }
+
+  if (msg.type === 'error') {
+    const ctx = String(msg.request_context || '');
+    if (ctx === 'request_profile') {
+      const targetSuid = msg.suid != null ? String(msg.suid) : null;
+      const keysToReject = targetSuid && gameWsState.pendingDetails.has(targetSuid)
+        ? [targetSuid]
+        : (isQuotaErrorMsg(msg, 'detail') ? [...gameWsState.pendingDetails.keys()] : (gameWsState.pendingDetails.size === 1 ? [gameWsState.pendingDetails.keys().next().value] : []));
+      const retrySec = parseRetryAfterSecFromMessage(msg.message, msg.retry_after || msg.quota?.detail_retry_after || upstreamLookupQuota.detailRetryAfterSec);
+      const err = isQuotaErrorMsg(msg, 'detail')
+        ? makeLookupQuotaError('detail', retrySec)
+        : new Error(sanitizeUpstreamText(msg.message) || 'Không thể lấy thông tin chi tiết nhân vật.');
+      for (const k of keysToReject) {
+        const waiters = gameWsState.pendingDetails.get(k);
+        gameWsState.pendingDetails.delete(k);
+        if (!waiters) continue;
+        for (const entry of waiters) {
+          clearTimeout(entry.timer);
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.reject(err);
+          }
+        }
+      }
+      scheduleGameWsIdleClose();
+      return;
+    }
+
+    if (!ctx || ctx === 'profile_search') {
+      const cur = gameWsState.activeSearch;
+      if (cur) {
+        gameWsState.activeSearch = null;
+        clearTimeout(cur.timer);
+        if (!cur.settled) {
+          cur.settled = true;
+          const retrySec = parseRetryAfterSecFromMessage(msg.message, msg.retry_after || msg.quota?.search_retry_after || upstreamLookupQuota.searchRetryAfterSec);
+          const err = isQuotaErrorMsg(msg, 'search')
+            ? makeLookupQuotaError('search', retrySec)
+            : new Error(sanitizeUpstreamText(msg.message) || 'Lỗi khi tìm kiếm nhân vật trong game.');
+          cur.reject(err);
+        }
+        pumpNextSearchOnSocket();
+        return;
+      }
+      if (!ctx && gameWsState.pendingDetails.size === 1) {
+        const onlyKey = gameWsState.pendingDetails.keys().next().value;
+        const waiters = gameWsState.pendingDetails.get(onlyKey);
+        gameWsState.pendingDetails.delete(onlyKey);
+        const retrySec = parseRetryAfterSecFromMessage(msg.message, msg.retry_after || msg.quota?.detail_retry_after || upstreamLookupQuota.detailRetryAfterSec);
+        const err = isQuotaErrorMsg(msg, 'detail')
+          ? makeLookupQuotaError('detail', retrySec)
+          : new Error(sanitizeUpstreamText(msg.message) || 'Không thể lấy thông tin chi tiết nhân vật.');
+        for (const entry of waiters) {
+          clearTimeout(entry.timer);
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.reject(err);
+          }
+        }
+        scheduleGameWsIdleClose();
+      }
+    }
+  }
+}
+
+async function ensurePersistentGameSocket(token) {
+  const cleanToken = typeof token === 'string' ? token.trim() : '';
+  const socketReady = gameWsState.ws && gameWsState.open &&
+    (typeof gameWsState.ws.readyState !== 'number' || gameWsState.ws.readyState === 1);
+  if (socketReady && gameWsState.token === cleanToken) {
+    return gameWsState.ws;
+  }
+  if (gameWsState.ws && gameWsState.token !== cleanToken) {
+    closePersistentGameSocket('token_changed');
+  }
+  if (gameWsState.connectingPromise && gameWsState.token === cleanToken) {
+    return gameWsState.connectingPromise;
+  }
+  if (typeof WebSocket !== 'function') {
+    throw new Error('Máy chủ chưa hỗ trợ kết nối tìm kiếm game.');
+  }
+
+  gameWsState.token = cleanToken;
+  const connectJob = new Promise((resolve, reject) => {
+    let settled = false;
+    const wsUrl = buildHoanNguyenWsUrl(cleanToken, 'seller-fruit-coin-orders');
     let ws;
     try {
       ws = new WebSocket(wsUrl);
     } catch {
-      reject(new Error('Không thể kết nối máy chủ client game từ nguồn.'));
-      return;
+      gameWsState.connectingPromise = null;
+      return reject(new Error('Không thể kết nối máy chủ tìm kiếm game.'));
     }
-    let settled = false;
-    let sawConnected = false;
-    let clientCount = null;
-    let connectedDelayTimer = null;
-
-    const finish = (ok, errMsg) => {
+    gameWsState.ws = ws;
+    const connectTimer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      if (connectedDelayTimer) clearTimeout(connectedDelayTimer);
-      ws.onmessage = ws.onerror = ws.onclose = ws.onopen = null;
-      try { ws.close(); } catch { }
-      if (ok) {
-        if (clientCount !== null) recordWsClientCount(clientCount);
-        else {
-          lastWsClientStatus = {
-            connected: true,
-            availableClients: lastWsClientStatus.availableClients,
-            checkedAt: Date.now(),
-          };
-        }
-        resolve({
-          connected: true,
-          availableClients: clientCount,
-          quota: getPublicWsQuota(),
-          checkedAt: new Date().toISOString(),
-        });
-      } else {
-        reject(new Error(errMsg || 'Không thể kết nối máy chủ client game từ nguồn.'));
-      }
-    };
+      if (gameWsState.ws === ws) closePersistentGameSocket('connect_timeout');
+      reject(new Error('Kết nối máy chủ tìm kiếm game quá thời gian chờ.'));
+    }, GAME_WS_CONNECT_TIMEOUT_MS);
+    connectTimer?.unref?.();
 
-    const timer = setTimeout(() => {
-      if (sawConnected || clientCount !== null) finish(true);
-      else finish(false, 'Kết nối kiểm tra client nguồn quá thời gian chờ.');
-    }, timeoutMs);
+    ws.onopen = () => {
+      if (gameWsState.ws !== ws) return;
+      clearTimeout(connectTimer);
+      gameWsState.open = true;
+      gameWsState.connectingPromise = null;
+      upstreamLookupQuota.wsConnected = true;
+      if (typeof setInterval === 'function' && !gameWsState.pingTimer) {
+        gameWsState.pingTimer = setInterval(() => {
+          if (gameWsState.ws === ws && gameWsState.open) {
+            try { ws.send(JSON.stringify({ type: 'ping' })); } catch { }
+          }
+        }, GAME_WS_PING_MS);
+        gameWsState.pingTimer?.unref?.();
+      }
+      if (!settled) {
+        settled = true;
+        resolve(ws);
+      }
+      pumpNextSearchOnSocket();
+    };
 
     ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        recordWsQuota(msg);
-        if (msg.available_clients !== undefined) {
-          clientCount = Math.max(0, Number(msg.available_clients) || 0);
-          recordWsClientCount(clientCount);
-          if (sawConnected) finish(true);
-        } else if (msg.type === 'connected') {
-          sawConnected = true;
-          if (clientCount !== null) finish(true);
-          else if (!connectedDelayTimer) {
-            // Wait briefly for available_clients right after connected
-            connectedDelayTimer = setTimeout(() => { if (!settled) finish(true); }, 450);
-          }
-        } else if (msg.type === 'error') {
-          finish(false, msg.message || 'Nguồn báo lỗi khi lấy trạng thái client.');
-        }
-      } catch { }
+      if (gameWsState.ws !== ws) return;
+      handleGameWsMessage(ev.data);
     };
 
-    ws.onerror = () => finish(false, 'Không thể kết nối máy chủ client game từ nguồn.');
-    ws.onclose = () => {
+    const handleDrop = () => {
+      clearTimeout(connectTimer);
+      if (gameWsState.ws === ws) {
+        clearGameWsTimers();
+        gameWsState.ws = null;
+        gameWsState.open = false;
+        gameWsState.connectingPromise = null;
+        upstreamLookupQuota.wsConnected = false;
+        failAllPendingGameWs(new Error('Kết nối máy chủ tìm kiếm game bị gián đoạn.'));
+      }
       if (!settled) {
-        if (sawConnected || clientCount !== null) finish(true);
-        else finish(false, 'Kết nối máy chủ client nguồn bị gián đoạn.');
+        settled = true;
+        reject(new Error('Không thể kết nối máy chủ tìm kiếm game.'));
       }
     };
+    ws.onerror = handleDrop;
+    ws.onclose = handleDrop;
   });
+
+  gameWsState.connectingPromise = connectJob;
+  return connectJob;
+}
+
+async function probeUpstreamLookupQuota(timeoutMs = 5000, { forceReconnect = true, waitForClients = false } = {}) {
+  const token = await getWsAuthToken(Math.min(3000, timeoutMs));
+  const prevUpdated = upstreamLookupQuota.updatedAt;
+  if (forceReconnect && gameWsState.ws && gameWsState.open && !hasPendingGameWsWork()) {
+    // Brief reconnect gets a fresh connected.quota frame at 0 quota cost
+    closePersistentGameSocket('quota_probe');
+  }
+  const waitConnected = new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      const idx = gameWsState.connectedWaiters.findIndex(w => w.resolve === resolve);
+      if (idx >= 0) gameWsState.connectedWaiters.splice(idx, 1);
+      resolve(false);
+    }, timeoutMs);
+    timer?.unref?.();
+    gameWsState.connectedWaiters.push({ resolve, timer });
+  });
+  const waitClients = waitForClients ? new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      const idx = gameWsState.clientsWaiters.findIndex(w => w.resolve === resolve);
+      if (idx >= 0) gameWsState.clientsWaiters.splice(idx, 1);
+      resolve(false);
+    }, Math.min(timeoutMs, 1500));
+    timer?.unref?.();
+    gameWsState.clientsWaiters.push({ resolve, timer });
+  }) : Promise.resolve(true);
+
+  await ensurePersistentGameSocket(token);
+  await waitConnected;
+  if (waitForClients && lastWsClientStatus.availableClients === null) {
+    await waitClients;
+  } else {
+    // Clean up unused client waiter if already resolved
+    await Promise.race([waitClients, new Promise(r => setTimeout(r, 80).unref?.())]);
+  }
+  scheduleGameWsIdleClose();
+  if (!upstreamLookupQuota.updatedAt && prevUpdated) upstreamLookupQuota.updatedAt = prevUpdated;
+  return getUpstreamLookupQuotaSnapshot();
+}
+
+async function checkGameClientsByWebSocket(timeoutMs = 4000) {
+  const snap = await probeUpstreamLookupQuota(timeoutMs, { forceReconnect: true, waitForClients: true });
+  return {
+    connected: true,
+    availableClients: snap.availableClients ?? lastWsClientStatus.availableClients,
+    quota: getPublicWsQuota(),
+    checkedAt: new Date().toISOString(),
+  };
 }
 
 async function withWsSlot(userId, fn) {
@@ -4018,69 +4573,41 @@ async function withWsSlot(userId, fn) {
   }
 }
 
-function runSingleProfileSearchWs(cleanNick, userId, token, timeoutMs) {
+async function runSingleProfileSearchWs(cleanNick, userId, token, timeoutMs) {
+  const now = Date.now();
+  if (upstreamLookupQuota.known && !upstreamLookupQuota.unlimited &&
+    upstreamLookupQuota.searchRemaining === 0 && upstreamLookupQuota.searchResetAt > now) {
+    throw makeLookupQuotaError('search', Math.ceil((upstreamLookupQuota.searchResetAt - now) / 1000));
+  }
+  await ensurePersistentGameSocket(token);
+  if (gameWsState.idleTimer) {
+    clearTimeout(gameWsState.idleTimer);
+    gameWsState.idleTimer = null;
+  }
+  const reqToken = String(++wsSearchSeq);
+  const payload = {
+    type: 'profile_search',
+    search_nickname: cleanNick,
+    search_token: reqToken,
+    user_id: userId,
+  };
   return new Promise((resolve, reject) => {
-    const wsUrl = buildHoanNguyenWsUrl(token, 'seller-fruit-coin-orders');
-    let ws;
-    try {
-      ws = new WebSocket(wsUrl);
-    } catch {
-      reject(new Error('Không thể kết nối máy chủ tìm kiếm game'));
-      return;
-    }
-    let settled = false;
-    const reqToken = String(++wsSearchSeq);
-    const done = (fn, val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
-      try { ws.close(); } catch { }
-      fn(val);
-    };
-
-    const timer = setTimeout(() => {
-      done(reject, new Error('Tìm kiếm nhân vật quá thời gian chờ, vui lòng thử lại.'));
+    const entry = { payload, searchToken: reqToken, settled: false, resolve, reject, timer: null };
+    entry.timer = setTimeout(() => {
+      if (entry.settled) return;
+      entry.settled = true;
+      if (gameWsState.activeSearch === entry) {
+        gameWsState.activeSearch = null;
+        pumpNextSearchOnSocket();
+      } else {
+        const idx = gameWsState.searchQueue.indexOf(entry);
+        if (idx >= 0) gameWsState.searchQueue.splice(idx, 1);
+      }
+      reject(new Error('Tìm kiếm nhân vật quá thời gian chờ, vui lòng thử lại.'));
     }, timeoutMs);
-
-    ws.onopen = () => {
-      ws.send(JSON.stringify({
-        type: 'profile_search',
-        search_nickname: cleanNick,
-        search_token: reqToken,
-        user_id: userId,
-      }));
-    };
-
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        recordWsQuota(msg);
-        if (msg.available_clients !== undefined) recordWsClientCount(msg.available_clients);
-        if (msg.type === 'profile_search_result') {
-          if (msg.search_token != null && String(msg.search_token) !== '' && String(msg.search_token) !== reqToken) return;
-          done(resolve, Array.isArray(msg.profiles) ? msg.profiles : []);
-        } else if (msg.type === 'error') {
-          const message = String(msg.message || 'Lỗi khi tìm kiếm nhân vật trong game');
-          const err = new Error(message);
-          const quotaObj = msg.quota || null;
-          const isQuota = Boolean(
-            (quotaObj && !quotaObj.unlimited && (Number(quotaObj.search_remaining) === 0 || Number(quotaObj.search_retry_after) > 0)) ||
-            /hết lượt tìm kiếm|quá nhiều lượt tìm kiếm|search.*quota|rate.?limit/i.test(message)
-          );
-          if (isQuota) {
-            err.code = 'UPSTREAM_SEARCH_QUOTA';
-            err.status = 429;
-            err.retryAfterSec = parseRetryAfterSecFromMessage(message, quotaObj?.search_retry_after);
-            err.quota = getPublicWsQuota();
-          }
-          done(reject, err);
-        }
-      } catch { }
-    };
-
-    ws.onerror = () => done(reject, new Error('Không thể kết nối máy chủ tìm kiếm game'));
-    ws.onclose = () => done(reject, new Error('Kết nối máy chủ tìm kiếm game bị gián đoạn'));
+    entry.timer?.unref?.();
+    gameWsState.searchQueue.push(entry);
+    pumpNextSearchOnSocket();
   });
 }
 
@@ -4096,12 +4623,13 @@ async function searchInGameByWebSocket(nickname, timeoutMs = 6000) {
   try {
     return await runSingleProfileSearchWs(cleanNick, userId, prevToken, timeoutMs);
   } catch (err) {
-    // If saved HoanNguyen token may have expired before any HTTP call refreshed it,
-    // an unauthenticated WS silently drops to guest quota (~5/hr). Refresh once and retry if token changed.
     if (isWsSearchQuotaError(err) && !upstreamStatus.connected && db.settings.hoanNguyen.email && db.settings.hoanNguyen.password) {
       try {
         const refreshedToken = String(await loginToHoanNguyen(true, 4000) || '').trim();
         if (refreshedToken && refreshedToken !== prevToken) {
+          closePersistentGameSocket('token_refreshed');
+          upstreamLookupQuota.searchResetAt = 0;
+          upstreamLookupQuota.searchRemaining = null;
           const freshUserId = db.settings.hoanNguyen.user?.id || userId;
           return await runSingleProfileSearchWs(cleanNick, freshUserId, refreshedToken, timeoutMs);
         }
@@ -4112,78 +4640,79 @@ async function searchInGameByWebSocket(nickname, timeoutMs = 6000) {
 }
 
 async function requestProfileDetailByWebSocket(suid, timeoutMs = 3500) {
+  const now = Date.now();
+  if (upstreamLookupQuota.known && !upstreamLookupQuota.unlimited &&
+    upstreamLookupQuota.detailRemaining === 0 && upstreamLookupQuota.detailResetAt > now) {
+    throw makeLookupQuotaError('detail', Math.ceil((upstreamLookupQuota.detailResetAt - now) / 1000));
+  }
   const token = await getWsAuthToken(Math.min(2500, timeoutMs));
+  const ws = await ensurePersistentGameSocket(token);
+  if (gameWsState.idleTimer) {
+    clearTimeout(gameWsState.idleTimer);
+    gameWsState.idleTimer = null;
+  }
+  const key = String(suid);
+  const userId = db?.settings?.hoanNguyen?.user?.id;
+  const payload = {
+    type: 'request_profile',
+    suid: key,
+    ...(userId ? { user_id: userId } : {}),
+  };
   return new Promise((resolve, reject) => {
-    const wsUrl = buildHoanNguyenWsUrl(token, 'seller-fruit-coin-orders');
-    let ws;
-    try {
-      ws = new WebSocket(wsUrl);
-    } catch {
-      reject(new Error('Lỗi kết nối khi lấy chi tiết hồ sơ'));
-      return;
-    }
-    let settled = false;
-    const done = (fn, val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
-      try { ws.close(); } catch { }
-      fn(val);
-    };
-
-    const timer = setTimeout(() => {
-      done(reject, new Error('Không nhận được chi tiết hồ sơ từ máy chủ game'));
+    const entry = { suid: key, settled: false, resolve, reject, timer: null };
+    entry.timer = setTimeout(() => {
+      if (entry.settled) return;
+      entry.settled = true;
+      const set = gameWsState.pendingDetails.get(key);
+      if (set) {
+        set.delete(entry);
+        if (set.size === 0) gameWsState.pendingDetails.delete(key);
+      }
+      scheduleGameWsIdleClose();
+      reject(new Error('Không nhận được chi tiết hồ sơ từ máy chủ game'));
     }, timeoutMs);
+    entry.timer?.unref?.();
 
-    ws.onopen = () => {
-      ws.send(JSON.stringify({
-        type: 'request_profile',
-        suid: String(suid),
-      }));
-    };
-
-    ws.onmessage = (ev) => {
+    let set = gameWsState.pendingDetails.get(key);
+    const alreadyInFlight = Boolean(set && set.size > 0);
+    if (!set) {
+      set = new Set();
+      gameWsState.pendingDetails.set(key, set);
+    }
+    set.add(entry);
+    if (!alreadyInFlight) {
       try {
-        const msg = JSON.parse(ev.data);
-        recordWsQuota(msg);
-        if (msg.available_clients !== undefined) recordWsClientCount(msg.available_clients);
-        if (msg.type === 'request_profile_result' && msg.profile) {
-          done(resolve, msg.profile);
-        } else if (msg.type === 'error' && (!msg.request_context || msg.request_context === 'request_profile')) {
-          const message = String(msg.message || 'Không thể lấy thông tin chi tiết nhân vật');
-          const err = new Error(message);
-          const quotaObj = msg.quota || null;
-          if (
-            (quotaObj && !quotaObj.unlimited && (Number(quotaObj.detail_remaining) === 0 || Number(quotaObj.detail_retry_after) > 0)) ||
-            /hết lượt xem chi tiết|hết lượt xem hồ sơ|detail.*quota/i.test(message)
-          ) {
-            err.code = 'UPSTREAM_DETAIL_QUOTA';
-            err.status = 429;
-            err.retryAfterSec = parseRetryAfterSecFromMessage(message, quotaObj?.detail_retry_after);
-            err.quota = getPublicWsQuota();
-          }
-          done(reject, err);
-        }
-      } catch { }
-    };
-
-    ws.onerror = () => done(reject, new Error('Lỗi kết nối khi lấy chi tiết hồ sơ'));
-    ws.onclose = () => done(reject, new Error('Kết nối hồ sơ game bị gián đoạn'));
+        ws.send(JSON.stringify(payload));
+      } catch {
+        clearTimeout(entry.timer);
+        set.delete(entry);
+        if (set.size === 0) gameWsState.pendingDetails.delete(key);
+        entry.settled = true;
+        reject(new Error('Lỗi kết nối khi lấy chi tiết hồ sơ'));
+      }
+    }
   });
 }
 
-async function cachedSearchInGame(userId, nickname, timeoutMs = 6000) {
+async function cachedSearchInGame(userOrId, nickname, timeoutMs = 6000, { req = null, isTool = false } = {}) {
+  const userId = typeof userOrId === 'object' ? userOrId?.id : userOrId;
+  const actor = req?.user || (typeof userOrId === 'object' ? userOrId : null);
   const cleanNick = sanitizeSearchNickname(nickname);
   const key = cleanNick.toLowerCase();
   const now = Date.now();
   const cached = wsProfileSearchCache.get(key);
   if (cached && cached.until > now) {
+    lookupCacheStats.searchHits += 1;
     return { profiles: cached.profiles.map(p => ({ ...p })), cached: true, fallbackSource: null };
   }
 
   let inflight = wsProfileSearchInflight.get(key);
-  if (!inflight) {
+  if (inflight) {
+    lookupCacheStats.searchHits += 1;
+  } else {
+    if (isTool) enforceToolLookupGuard(req || { user: actor }, 'search');
+    lookupCacheStats.searchMisses += 1;
+    recordCtvWsQuotaUsage(actor, 'search');
     inflight = withWsSlot(userId, () => searchInGameByWebSocket(cleanNick, timeoutMs))
       .then((rawProfiles) => {
         const list = Array.isArray(rawProfiles) ? rawProfiles.slice(0, 100) : [];
@@ -4214,31 +4743,61 @@ async function cachedSearchInGame(userId, nickname, timeoutMs = 6000) {
   }
 }
 
-async function cachedRequestProfileDetail(userId, suid, timeoutMs = 3500) {
+async function cachedRequestProfileDetail(userOrId, suid, timeoutMs = 3500, { req = null, isTool = false } = {}) {
+  const userId = typeof userOrId === 'object' ? userOrId?.id : userOrId;
+  const actor = req?.user || (typeof userOrId === 'object' ? userOrId : null);
   const key = String(suid || '').trim();
   if (!key) throw new Error('SUID không hợp lệ.');
   const now = Date.now();
   const cached = wsProfileDetailCache.get(key);
   if (cached && cached.until > now) {
+    lookupCacheStats.detailHits += 1;
     return cached.detail;
   }
   let inflight = wsProfileDetailInflight.get(key);
-  if (!inflight) {
-    inflight = withWsSlot(userId, () => requestProfileDetailByWebSocket(key, timeoutMs))
-      .then((detail) => {
-        if (detail) {
-          const ts = Date.now();
-          pruneBoundedMap(wsProfileDetailCache, WS_DETAIL_CACHE_MAX, (v, t) => !v || v.until <= t);
-          wsProfileDetailCache.set(key, { detail, cachedAt: ts, until: ts + WS_DETAIL_FRESH_TTL_MS });
-        }
-        return detail;
-      })
-      .finally(() => {
-        wsProfileDetailInflight.delete(key);
-      });
-    wsProfileDetailInflight.set(key, inflight);
+  if (inflight) {
+    lookupCacheStats.detailHits += 1;
+    return inflight;
   }
+  if (isTool) enforceToolLookupGuard(req || { user: actor }, 'detail');
+  lookupCacheStats.detailMisses += 1;
+  recordCtvWsQuotaUsage(actor, 'detail');
+  inflight = withWsSlot(userId, () => requestProfileDetailByWebSocket(key, timeoutMs))
+    .then((detail) => {
+      if (detail) {
+        const ts = Date.now();
+        pruneBoundedMap(wsProfileDetailCache, WS_DETAIL_CACHE_MAX, (v, t) => !v || v.until <= t);
+        wsProfileDetailCache.set(key, { detail, cachedAt: ts, until: ts + WS_DETAIL_FRESH_TTL_MS });
+      }
+      return detail;
+    })
+    .finally(() => {
+      wsProfileDetailInflight.delete(key);
+    });
+  wsProfileDetailInflight.set(key, inflight);
   return inflight;
+}
+
+function sendLookupError(req, res, err, fallbackMsg, defaultStatus = 400) {
+  if (err?.status === 429) {
+    const retryAfterSec = Math.max(1, Math.ceil(Number(err.retryAfterSec) || 60));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    return res.status(429).json({
+      success: false,
+      code: err.code || 'UPSTREAM_LOOKUP_QUOTA',
+      quotaKind: err.quotaKind || null,
+      retryAfterSec,
+      quota: getPublicWsQuota(),
+      message: err.message || fallbackMsg,
+    });
+  }
+  const status = err?.status === 503 ? 503 : (err?.status === 404 ? 404 : defaultStatus);
+  return res.status(status).json({
+    success: false,
+    ...(err?.code ? { code: err.code } : {}),
+    quota: getPublicWsQuota(),
+    message: publicError(req, err, fallbackMsg),
+  });
 }
 
 function normalizeRoleIdOrSuidInput(raw) {
@@ -4353,12 +4912,12 @@ async function lookupExactCustomerFallback(cleanNick, user) {
   const results = [...matchesBySuid.values()];
   if (results.length === 0) return [];
 
-  // Enrich with live profile detail when detail quota is available (separate ~76/hr bucket)
-  const canTryDetail = lastWsQuota.unlimited || lastWsQuota.detailRemaining === null || lastWsQuota.detailRemaining > 0;
+  // Enrich with live profile detail when detail quota is available (separate ~80/hr bucket)
+  const canTryDetail = upstreamLookupQuota.unlimited || upstreamLookupQuota.detailRemaining === null || upstreamLookupQuota.detailRemaining > 0;
   if (canTryDetail) {
     await Promise.all(results.map(async (item) => {
       try {
-        const detail = await cachedRequestProfileDetail(user?.id, item.suid, 2500);
+        const detail = await cachedRequestProfileDetail(user, item.suid, 2500, { isTool: false });
         const prof = detail?.Profile || detail;
         if (prof) {
           if (prof.Nickname) item.Nickname = String(prof.Nickname).slice(0, 100);
@@ -4385,18 +4944,28 @@ function getRecentCustomersForUser(user, query = '') {
   const isAdmin = user.role === 'admin';
   const now = Date.now();
   const qLower = String(query || '').trim().toLowerCase();
+  const compactQ = qLower.replace(/[-\s]/g, '');
   const byId = new Map();
 
-  const pushEntry = (c, ts = 0) => {
+  const upsertEntry = (c, ts = 0, { fromOrder = false } = {}) => {
     const cid = Number(c?.customerId || 0);
     if (!Number.isSafeInteger(cid) || cid <= 0) return;
-    if (byId.has(cid)) return;
     const suid = String(c?.suid || '').trim();
     const roleId = String(c?.roleId || (suid ? encodeSuidToRoleId(suid) : '') || '').trim();
     const nickname = String(c?.nickname || (roleId ? `Role ID: ${roleId}` : `Khách #${cid}`)).slice(0, 100);
-    if (qLower) {
-      const hay = `${nickname} ${suid} ${roleId}`.toLowerCase();
-      if (!hay.includes(qLower)) return;
+    if (!nickname || nickname === 'Chưa gán khách') return;
+    const existing = byId.get(cid);
+    if (existing) {
+      if (fromOrder) existing.orderCount += 1;
+      if (!existing.suid && suid) existing.suid = suid;
+      if (!existing.roleId && roleId) existing.roleId = roleId;
+      if (!existing.region && c?.region) existing.region = String(c.region).slice(0, 64);
+      if (!existing.photoUrl && c?.photoUrl) existing.photoUrl = c.photoUrl;
+      if (ts && (!existing._ts || ts > existing._ts)) {
+        existing._ts = ts;
+        existing.lastUsedAt = new Date(ts).toISOString();
+      }
+      return;
     }
     byId.set(cid, {
       customerId: cid,
@@ -4404,9 +4973,11 @@ function getRecentCustomersForUser(user, query = '') {
       nickname,
       suid,
       roleId,
-      region: c?.region || '',
+      region: c?.region ? String(c.region).slice(0, 64) : '',
       photoUrl: c?.photoUrl || null,
       lastUsedAt: ts ? new Date(ts).toISOString() : null,
+      orderCount: fromOrder ? 1 : 0,
+      _ts: ts || 0,
     });
   };
 
@@ -4419,23 +4990,29 @@ function getRecentCustomersForUser(user, query = '') {
   }
   chosenList.sort((a, b) => (b.until || 0) - (a.until || 0));
   for (const entry of chosenList) {
-    pushEntry(entry.customer, (entry.until || now) - 30 * 60000);
-    if (byId.size >= 15) break;
+    upsertEntry(entry.customer, (entry.until || now) - 30 * 60000, { fromOrder: false });
   }
 
   // 2. Customers from THIS user's own past orders (strict CTV isolation!)
-  if (byId.size < 15 && Array.isArray(db?.localOrders)) {
-    for (const o of db.localOrders) {
-      if (!isAdmin && o?.placedBy?.id !== user.id) continue;
-      const cid = Number(o?.customer?.customerId || 0);
-      if (!cid) continue;
+  if (Array.isArray(db?.localOrders)) {
+    const ownedOrders = db.localOrders
+      .filter(o => o && (isAdmin || o?.placedBy?.id === user.id) && Number(o?.customer?.customerId || 0) > 0)
+      .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
+    for (const o of ownedOrders) {
       const ts = o?.createdAt ? Date.parse(o.createdAt) : 0;
-      pushEntry(o.customer, Number.isFinite(ts) ? ts : 0);
-      if (byId.size >= 15) break;
+      upsertEntry(o.customer, Number.isFinite(ts) ? ts : 0, { fromOrder: true });
     }
   }
 
-  return [...byId.values()].slice(0, 12);
+  let list = [...byId.values()].sort((a, b) => (b._ts || 0) - (a._ts || 0));
+  if (qLower) {
+    list = list.filter(c =>
+      c.nickname.toLowerCase().includes(qLower) ||
+      (c.suid && c.suid.toLowerCase().includes(qLower)) ||
+      (c.roleId && (c.roleId.toLowerCase().includes(qLower) || c.roleId.replace(/[-\s]/g, '').toLowerCase().includes(compactQ)))
+    );
+  }
+  return list.slice(0, 20).map(({ _ts, ...rest }) => rest);
 }
 
 // ============================================================================
@@ -5776,10 +6353,12 @@ app.post('/api/customer/search-ingame', requireAuth, limitInteractive, async (re
 
     let rawProfiles = [];
     let fallbackSource = null;
+    let cached = false;
     try {
-      const searchRes = await cachedSearchInGame(req.user.id, cleanNick, 6000);
+      const searchRes = await cachedSearchInGame(req.user, cleanNick, 6000, { req, isTool: false });
       rawProfiles = searchRes.profiles;
       fallbackSource = searchRes.fallbackSource;
+      cached = Boolean(searchRes.cached);
     } catch (searchErr) {
       if (isWsSearchQuotaError(searchErr)) {
         const fallbackRows = await lookupExactCustomerFallback(cleanNick, req.user);
@@ -5788,14 +6367,7 @@ app.post('/api/customer/search-ingame', requireAuth, limitInteractive, async (re
           fallbackSource = 'exact_record';
         } else {
           const retryAfterSec = searchErr.retryAfterSec || parseRetryAfterSecFromMessage(searchErr.message);
-          if (retryAfterSec > 0) res.setHeader('Retry-After', String(retryAfterSec));
-          return res.status(429).json({
-            success: false,
-            code: 'UPSTREAM_SEARCH_QUOTA',
-            retryAfterSec,
-            quota: getPublicWsQuota(),
-            message: formatSearchQuotaGuidance(retryAfterSec, searchErr.message),
-          });
+          return sendLookupError(req, res, makeLookupQuotaError('search', retryAfterSec), 'Lỗi khi tìm kiếm nhân vật trong game.', 400);
         }
       } else {
         throw searchErr;
@@ -5824,22 +6396,16 @@ app.post('/api/customer/search-ingame', requireAuth, limitInteractive, async (re
       if (searchResults.size > 250) searchResults.delete(searchResults.keys().next().value);
     }
     searchResults.set(req.user.id, { profiles, until: Date.now() + 10 * 60000 });
-    req.auditDetails = { nickname: cleanNick, resultCount: profiles.length, ...(fallbackSource ? { fallbackSource } : {}) };
+    req.auditDetails = { nickname: cleanNick, resultCount: profiles.length, cached, ...(fallbackSource ? { fallbackSource } : {}) };
     res.json({
       success: true,
+      cached,
       ...(fallbackSource ? { fallbackSource } : {}),
       quota: getPublicWsQuota(),
       ...lookupPage(req, 'profiles', profiles),
     });
   } catch (err) {
-    const status = err?.status === 429 ? 429 : (err?.status === 404 ? 404 : 400);
-    res.status(status).json({
-      success: false,
-      ...(err?.code ? { code: err.code } : {}),
-      ...(err?.retryAfterSec ? { retryAfterSec: err.retryAfterSec } : {}),
-      quota: getPublicWsQuota(),
-      message: publicError(req, err, 'Lỗi khi tìm kiếm nhân vật trong game.'),
-    });
+    return sendLookupError(req, res, err, 'Lỗi khi tìm kiếm nhân vật trong game.', 400);
   }
 });
 
@@ -5861,9 +6427,21 @@ app.post('/api/customer/select-ingame', requireAuth, limitInteractive, async (re
     }
 
     let detail = null;
-    try {
-      detail = await cachedRequestProfileDetail(req.user.id, profile.suid, 3500);
-    } catch { }
+    const now = Date.now();
+    const cachedDet = wsProfileDetailCache.get(String(profile.suid));
+    if (cachedDet && cachedDet.until > now && cachedDet.detail) {
+      lookupCacheStats.detailHits += 1;
+      detail = cachedDet.detail;
+    } else {
+      const detailExhausted = upstreamLookupQuota.known && !upstreamLookupQuota.unlimited &&
+        upstreamLookupQuota.detailRemaining === 0 &&
+        (upstreamLookupQuota.detailResetAt > now || (upstreamLookupQuota.detailResetAt === 0 && upstreamLookupQuota.updatedAt && now - Date.parse(upstreamLookupQuota.updatedAt) < 60000));
+      if (!detailExhausted) {
+        try {
+          detail = await cachedRequestProfileDetail(req.user, profile.suid, 3500, { req, isTool: false });
+        } catch { }
+      }
+    }
 
     const counts = detail?.Profile?.ProfileCount || {};
     const payload = {
@@ -6684,17 +7262,20 @@ app.post('/api/tools/identity/lookup', requireAuth, limitInteractive, async (req
 
     const resolveBySuid = async (suid, canonicalRoleId, resolvedBy) => {
       try {
-        const detail = await cachedRequestProfileDetail(req.user.id, suid, 6000);
+        const wasCached = Boolean(wsProfileDetailCache.get(String(suid))?.until > Date.now());
+        const detail = await cachedRequestProfileDetail(req.user, suid, 6000, { req, isTool: true });
         const player = normalizeIdentityPlayerFromDetail(detail, suid);
         if (!player.suid) {
           return {
             found: false,
+            cached: wasCached,
             decoded: { suid, roleId: canonicalRoleId || encodeSuidToRoleId(suid) },
             players: [],
           };
         }
         return {
           found: true,
+          cached: wasCached,
           resolvedBy,
           decoded: { suid: player.suid, roleId: player.roleId },
           players: [player],
@@ -6704,6 +7285,7 @@ app.post('/api/tools/identity/lookup', requireAuth, limitInteractive, async (req
         if (/không nhận được hồ sơ|not found|không tìm thấy/i.test(msg)) {
           return {
             found: false,
+            cached: false,
             decoded: { suid, roleId: canonicalRoleId || encodeSuidToRoleId(suid) },
             players: [],
             notFoundMessage: msg,
@@ -6716,10 +7298,12 @@ app.post('/api/tools/identity/lookup', requireAuth, limitInteractive, async (req
     const searchByName = async (nickname) => {
       let profiles = [];
       let fallbackSource = null;
+      let cached = false;
       try {
-        const searchRes = await cachedSearchInGame(req.user.id, nickname, 7000);
+        const searchRes = await cachedSearchInGame(req.user, nickname, 7000, { req, isTool: true });
         profiles = searchRes.profiles.slice(0, 100);
         fallbackSource = searchRes.fallbackSource;
+        cached = Boolean(searchRes.cached);
       } catch (searchErr) {
         if (isWsSearchQuotaError(searchErr)) {
           const fallbackRows = await lookupExactCustomerFallback(nickname, req.user);
@@ -6738,6 +7322,7 @@ app.post('/api/tools/identity/lookup', requireAuth, limitInteractive, async (req
         .filter((p) => p.suid);
       return {
         resolvedBy: 'name',
+        cached,
         fallbackSource,
         players,
       };
@@ -6760,6 +7345,7 @@ app.post('/api/tools/identity/lookup', requireAuth, limitInteractive, async (req
         query: rawQuery,
         mode: 'role_id',
         resolvedBy: 'role_id',
+        cached: Boolean(result.cached),
         decoded: result.decoded,
         notFoundInGame: !result.found,
         availableClients: lastWsClientStatus.availableClients,
@@ -6783,6 +7369,7 @@ app.post('/api/tools/identity/lookup', requireAuth, limitInteractive, async (req
         query: rawQuery,
         mode: 'suid',
         resolvedBy: 'suid',
+        cached: Boolean(result.cached),
         decoded: result.decoded,
         notFoundInGame: !result.found,
         availableClients: lastWsClientStatus.availableClients,
@@ -6799,6 +7386,7 @@ app.post('/api/tools/identity/lookup', requireAuth, limitInteractive, async (req
         query: rawQuery,
         mode: 'name',
         resolvedBy: 'name',
+        cached: Boolean(result.cached),
         ...(result.fallbackSource ? { fallbackSource: result.fallbackSource } : {}),
         availableClients: lastWsClientStatus.availableClients,
         quota: getPublicWsQuota(),
@@ -6910,36 +7498,20 @@ app.post('/api/tools/identity/lookup', requireAuth, limitInteractive, async (req
     }
 
     result = await searchByName(rawQuery);
-    req.auditDetails = { nickname: rawQuery, mode: 'name', resultCount: result.players.length };
+    req.auditDetails = { nickname: rawQuery, mode: 'name', cached: Boolean(result.cached), resultCount: result.players.length };
     res.json({
       success: true,
       query: rawQuery,
       mode: 'auto',
       resolvedBy: 'name',
+      cached: Boolean(result.cached),
       ...(result.fallbackSource ? { fallbackSource: result.fallbackSource } : {}),
       availableClients: lastWsClientStatus.availableClients,
       quota: getPublicWsQuota(),
       ...lookupPage(req, 'players', result.players),
     });
   } catch (err) {
-    if (isWsSearchQuotaError(err)) {
-      const retryAfterSec = err.retryAfterSec || parseRetryAfterSecFromMessage(err.message);
-      if (retryAfterSec > 0) res.setHeader('Retry-After', String(retryAfterSec));
-      return res.status(429).json({
-        success: false,
-        code: 'UPSTREAM_SEARCH_QUOTA',
-        retryAfterSec,
-        quota: getPublicWsQuota(),
-        message: formatSearchQuotaGuidance(retryAfterSec, err.message),
-      });
-    }
-    res.status(err?.status === 429 ? 429 : 400).json({
-      success: false,
-      ...(err?.code ? { code: err.code } : {}),
-      ...(err?.retryAfterSec ? { retryAfterSec: err.retryAfterSec } : {}),
-      quota: getPublicWsQuota(),
-      message: publicError(req, err, 'Lỗi khi trích xuất dữ liệu nhân vật từ client nguồn.'),
-    });
+    return sendLookupError(req, res, err, 'Lỗi khi trích xuất dữ liệu nhân vật từ client nguồn.', 400);
   }
 });
 
@@ -6951,32 +7523,19 @@ app.post('/api/tools/identity/profile', requireAuth, limitInteractive, async (re
     if (!suid) {
       return res.status(400).json({ success: false, message: 'SUID hoặc Role ID không hợp lệ.' });
     }
-    const detail = await cachedRequestProfileDetail(req.user.id, suid, 6000);
+    const wasCached = Boolean(wsProfileDetailCache.get(String(suid))?.until > Date.now());
+    const detail = await cachedRequestProfileDetail(req.user, suid, 6000, { req, isTool: true });
     const player = normalizeIdentityPlayerFromDetail(detail, suid);
-    req.auditDetails = { suid: player.suid, roleId: player.roleId };
+    req.auditDetails = { suid: player.suid, roleId: player.roleId, cached: wasCached };
     res.json({
       success: true,
+      cached: wasCached,
       availableClients: lastWsClientStatus.availableClients,
       quota: getPublicWsQuota(),
       player,
     });
   } catch (err) {
-    if (isWsDetailQuotaError(err)) {
-      const retryAfterSec = err.retryAfterSec || parseRetryAfterSecFromMessage(err.message);
-      if (retryAfterSec > 0) res.setHeader('Retry-After', String(retryAfterSec));
-      return res.status(429).json({
-        success: false,
-        code: 'UPSTREAM_DETAIL_QUOTA',
-        retryAfterSec,
-        quota: getPublicWsQuota(),
-        message: formatSearchQuotaGuidance(retryAfterSec, err.message),
-      });
-    }
-    res.status(err?.status === 429 ? 429 : 400).json({
-      success: false,
-      quota: getPublicWsQuota(),
-      message: publicError(req, err, 'Không thể tải hồ sơ chi tiết của nhân vật này.'),
-    });
+    return sendLookupError(req, res, err, 'Không thể tải hồ sơ chi tiết của nhân vật này.', 400);
   }
 });
 
@@ -8884,6 +9443,8 @@ app.get('/api/admin/monitor', asyncRoute(async (req, res) => {
     ctvActivitySummary,
     sharedIpGroups,
     blockedIps: getBlockedIpsSummary(),
+    lookupQuota: getUpstreamLookupQuotaSnapshot(),
+    topCtvLookupUsage: getCtvWsUsageSummary(),
     suspiciousActivities: suspicious.items,
     suspiciousMeta: suspicious.meta,
     ...listPage(req, {
@@ -9425,11 +9986,13 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
         ...upstreamStatus,
         user: db.settings.hoanNguyen.user,
         lastLoginAt: db.settings.hoanNguyen.lastLoginAt,
+        lookupQuota: getUpstreamLookupQuotaSnapshot(),
       },
       source: {
         email: db.settings.hoanNguyen.email,
         ...upstreamStatus,
         lastLoginAt: db.settings.hoanNguyen.lastLoginAt,
+        lookupQuota: getUpstreamLookupQuotaSnapshot(),
       },
     },
     stats: {
@@ -9765,6 +10328,7 @@ app.put(['/api/admin/settings', '/api/admin/ctv/:id/pricing'], requireAdmin, asy
     settingsVersion += 1;
     catalogResponseCache.clear();
     if (needRelogin) {
+      closePersistentGameSocket('relogin');
       db.settings.hoanNguyen.token = '';
       orderCache = {};
       catalogCache = { timestamp: 0, raw: null };
@@ -9789,8 +10353,10 @@ app.put(['/api/admin/settings', '/api/admin/ctv/:id/pricing'], requireAdmin, asy
 
 async function handleReconnectSource(req, res) {
   try {
+    closePersistentGameSocket('reconnect');
     await loginToHoanNguyen(true);
     await fetchRawCatalogFromHoanNguyen(true);
+    await probeUpstreamLookupQuota(2000).catch(() => null);
     res.json({
       success: true,
       message: 'Đã kết nối lại và đồng bộ dữ liệu mới nhất từ hệ thống nguồn!',
@@ -9799,6 +10365,7 @@ async function handleReconnectSource(req, res) {
         ...upstreamStatus,
         user: db.settings.hoanNguyen.user,
         lastLoginAt: db.settings.hoanNguyen.lastLoginAt,
+        lookupQuota: getUpstreamLookupQuotaSnapshot(),
       },
     });
   } catch (err) {
@@ -9810,6 +10377,27 @@ async function handleReconnectSource(req, res) {
 }
 app.post('/api/admin/hoannguyen/reconnect', requireAdmin, handleReconnectSource);
 app.post('/api/admin/source/reconnect', requireAdmin, handleReconnectSource);
+
+async function handleAdminSourceQuota(req, res) {
+  try {
+    const wantProbe = req.query.probe === '1' || !upstreamLookupQuota.known;
+    const quota = wantProbe ? await probeUpstreamLookupQuota(5500) : getUpstreamLookupQuotaSnapshot();
+    res.json({
+      success: true,
+      lookupQuota: quota,
+      topCtvLookupUsage: getCtvWsUsageSummary(),
+    });
+  } catch (err) {
+    res.status(502).json({
+      success: false,
+      message: publicError(req, err, 'Chưa kiểm tra được hạn mức tra cứu từ hệ thống nguồn.'),
+      lookupQuota: getUpstreamLookupQuotaSnapshot(),
+      topCtvLookupUsage: getCtvWsUsageSummary(),
+    });
+  }
+}
+app.get('/api/admin/source/quota', requireAdmin, asyncRoute(handleAdminSourceQuota));
+app.get('/api/admin/hoannguyen/quota', requireAdmin, asyncRoute(handleAdminSourceQuota));
 
 // Create CTV Account
 app.post('/api/admin/ctv', requireAdmin, asyncRoute(async (req, res) => {
@@ -10034,6 +10622,7 @@ const httpServer = app.listen(PORT, HOST, async () => {
   try {
     await hnApiCall('/api/settings?keys=is_send_task', 'GET', null, true, 5500);
     console.log('HoanNguyen API verified via HTTPS.');
+    probeUpstreamLookupQuota(5000).catch(() => { });
   } catch (err) {
     console.warn('Initial HoanNguyen login warning:', err.message);
   }
@@ -10060,6 +10649,7 @@ async function gracefulShutdown() {
     clearInterval(runtimeCleanupTimer);
     runtimeCleanupTimer = null;
   }
+  closePersistentGameSocket('shutdown');
   try {
     if (httpServer && typeof httpServer.close === 'function') {
       httpServer.closeIdleConnections?.();

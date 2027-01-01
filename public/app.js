@@ -430,8 +430,9 @@ async function apiFetch(url, method = 'GET', body = null, timeoutMs = 0) {
     throw Object.assign(new Error(data.message || `Lỗi kết nối (${res.status})`), {
       code: data.code,
       status: res.status,
-      retryAfterSec: data.retryAfterSec,
-      quota: data.quota,
+      retryAfterSec: Number(data.retryAfterSec) || 0,
+      quotaKind: data.quotaKind || null,
+      quota: data.quota || null,
     });
   }
   if (data.pageInfo) data.listUrl = data.nextPath || url;
@@ -3028,13 +3029,45 @@ function updateCreateOrderModalPrice() {
   state.modalOrder.quotedPrice = Number(price);
 }
 
+function formatLookupCountdownVi(seconds) {
+  const sec = Math.max(0, Math.ceil(Number(seconds) || 0));
+  if (sec <= 0) return 'sẵn sàng ngay bây giờ';
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remMin = mins % 60;
+    return remMin > 0 ? `${hrs} giờ ${remMin} phút` : `${hrs} giờ`;
+  }
+  if (mins > 0) return rem > 0 ? `${mins} phút ${rem} giây` : `${mins} phút`;
+  return `${rem} giây`;
+}
+
+function isLookupQuotaError(err) {
+  return Boolean(
+    err && (
+      err.status === 429 ||
+      err.code === 'UPSTREAM_LOOKUP_QUOTA' ||
+      err.code === 'UPSTREAM_SEARCH_QUOTA' ||
+      err.code === 'UPSTREAM_LOOKUP_RESERVED' ||
+      err.code === 'CTV_LOOKUP_QUOTA'
+    )
+  );
+}
+
 function renderCustomerSearchErrorBanner(statusEl, err, onSwitchTab) {
   if (!statusEl) return;
-  if (err?.code === 'UPSTREAM_SEARCH_QUOTA') {
+  if (isLookupQuotaError(err)) {
+    const retrySec = Math.max(0, Math.ceil(Number(err?.retryAfterSec) || 0));
+    const endAt = retrySec > 0 ? Date.now() + retrySec * 1000 : 0;
     statusEl.innerHTML = `
-      <div style="padding:10px 12px;background:rgba(245,158,11,0.14);border:1px solid rgba(217,119,6,0.35);border-radius:10px;color:#805612;font-size:12.5px;line-height:1.5;display:flex;flex-direction:column;gap:8px;">
-        <div>⏳ <strong>${escapeHtml(err.message)}</strong></div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      <div class="lookup-quota-alert">
+        <div class="lookup-quota-alert-head">
+          <strong>⏱️ Tạm hết lượt tìm theo tên trong giờ</strong>
+          ${retrySec > 0 ? `<span class="badge-tag amber" data-lq-countdown>Mở lại sau ${escapeHtml(formatLookupCountdownVi(retrySec))}</span>` : ''}
+        </div>
+        <div class="lookup-quota-alert-msg">${escapeHtml(err?.message || 'Hạn mức tìm tên theo giờ đã tạm hết. Bạn vẫn có thể đặt đơn ngay bằng Role ID / SUID hoặc chọn Khách gần đây (không giới hạn).')}</div>
+        <div class="lookup-quota-actions">
           <button type="button" class="btn-violet" data-quota-switch="roleid" style="padding:5px 11px;font-size:11.5px;">🆔 Chuyển sang nhập Role ID / SUID ngay</button>
           <button type="button" class="btn-frost" data-quota-switch="recent" style="padding:5px 11px;font-size:11.5px;">🕒 Chọn Khách gần đây</button>
         </div>
@@ -3043,6 +3076,23 @@ function renderCustomerSearchErrorBanner(statusEl, err, onSwitchTab) {
     statusEl.querySelectorAll('[data-quota-switch]').forEach((b) => {
       b.addEventListener('click', () => onSwitchTab(b.dataset.quotaSwitch));
     });
+    const cdEl = statusEl.querySelector('[data-lq-countdown]');
+    if (cdEl && endAt > Date.now() && typeof setInterval === 'function') {
+      const timer = setInterval(() => {
+        if (!cdEl.isConnected) {
+          clearInterval(timer);
+          return;
+        }
+        const rem = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
+        if (rem <= 0) {
+          cdEl.textContent = 'Đã mở lại — bấm Tìm lại';
+          cdEl.className = 'badge-tag green';
+          clearInterval(timer);
+        } else {
+          cdEl.textContent = `Mở lại sau ${formatLookupCountdownVi(rem)}`;
+        }
+      }, 1000);
+    }
     return;
   }
   statusEl.textContent = `Lỗi: ${err?.message || 'Không thể tìm kiếm khách hàng.'}`;
@@ -3077,8 +3127,8 @@ async function runModalCustomerSearch() {
         const total = Number(r.pageInfo?.profiles?.total);
         const fallbackHint = r.fallbackSource === 'exact_record'
           ? ' (khớp chính xác từ hồ sơ — không tốn lượt tìm game)'
-          : r.fallbackSource === 'recent_cache'
-          ? ' (từ bộ nhớ đệm gần đây)'
+          : r.fallbackSource === 'recent_cache' || r.cached
+          ? ' (từ bộ nhớ đệm nhanh)'
           : '';
         statusEl.textContent = Number.isFinite(total) && total > list.length
           ? `Hiển thị ${list.length}/${total} kết quả${fallbackHint}:`
@@ -3164,6 +3214,7 @@ async function runModalCustomerSearch() {
           <div class="detail-row" style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:rgba(255,255,255,0.04);border-radius:8px;">
             <div>
               <strong style="color:var(--color-pure-white);">${escapeHtml(c.nickname || `Khách #${c.customerId}`)}</strong>
+              ${c.orderCount > 1 ? `<span class="badge-tag green" style="margin-left:6px;">${Number(c.orderCount)} đơn</span>` : ''}
               <div style="font-size:11px;color:var(--color-fog-veil);">${c.roleId ? `ID: ${escapeHtml(c.roleId)} · ` : ''}SUID: ${escapeHtml(c.suid || '—')}</div>
             </div>
             <button type="button" class="btn-violet" style="padding:5px 12px;font-size:11px;" data-pick-recent="${c.customerId}">Chọn</button>
@@ -3499,7 +3550,11 @@ function openWeatherSlotModal(order) {
           const draw = () => {
             const list = r.profiles || [];
             const total = Number(r.pageInfo?.profiles?.total);
-            const fallbackHint = r.fallbackSource === 'exact_record' ? ' (khớp chính xác từ hồ sơ)' : '';
+            const fallbackHint = r.fallbackSource === 'exact_record'
+              ? ' (khớp chính xác từ hồ sơ)'
+              : r.cached
+              ? ' (từ bộ nhớ đệm nhanh)'
+              : '';
             stEl.textContent = Number.isFinite(total) && total > list.length ? `Hiển thị ${list.length}/${total} nhân vật${fallbackHint}:` : `Tìm thấy ${list.length} nhân vật${fallbackHint}:`;
             resEl.innerHTML = list.map((p, i) => `
               <div class="detail-row" style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:rgba(255,255,255,0.04);border-radius:8px;">
@@ -6164,6 +6219,39 @@ function renderAdminSystemPageHtml() {
         </span>
       </div>
       ${srcCfg.lastError ? `<div style="color:#ab334a;font-size:12px;">${escapeHtml(srcCfg.lastError)}</div>` : ''}
+      ${(() => {
+        const lq = srcCfg.lookupQuota || null;
+        if (!lq) return '';
+        const sRem = lq.unlimited ? 'Không giới hạn' : (lq.searchRemaining == null ? 'Chưa đo' : `${lq.searchRemaining} lượt`);
+        const dRem = lq.unlimited ? 'Không giới hạn' : (lq.detailRemaining == null ? 'Chưa đo' : `${lq.detailRemaining} lượt`);
+        const sTone = lq.unlimited ? 'green' : (lq.searchRemaining === 0 ? 'red' : (lq.searchRemaining != null && lq.searchRemaining <= (lq.reserveOrderSearchThreshold || 5) ? 'amber' : 'green'));
+        const dTone = lq.unlimited ? 'green' : (lq.detailRemaining === 0 ? 'red' : (lq.detailRemaining != null && lq.detailRemaining <= (lq.reserveOrderDetailThreshold || 10) ? 'amber' : 'green'));
+        return `
+          <div class="lookup-quota-box">
+            <div class="lookup-quota-box-head">
+              <span class="lookup-quota-title">⏱️ Hạn mức tra cứu nhân vật theo giờ (WebSocket nguồn)</span>
+              <button type="button" class="btn-frost" id="btnAdmProbeLookupQuota" style="padding:4px 10px;font-size:11px;">↻ Kiểm tra hạn mức</button>
+            </div>
+            <div class="lookup-quota-grid">
+              <div class="stat-subcard lookup-quota-cell">
+                <div class="lookup-quota-label">Tìm theo tên còn lại</div>
+                <strong class="lookup-quota-val"><span class="badge-tag ${sTone}">${escapeHtml(sRem)}</span></strong>
+                <div class="lookup-quota-sub">${lq.searchRetryAfterSec > 0 ? `Mở lại sau ${escapeHtml(formatLookupCountdownVi(lq.searchRetryAfterSec))}` : `Giữ ${Number(lq.reserveOrderSearchThreshold || 5)} lượt cuối cho đặt đơn`}</div>
+              </div>
+              <div class="stat-subcard lookup-quota-cell">
+                <div class="lookup-quota-label">Xem hồ sơ còn lại</div>
+                <strong class="lookup-quota-val"><span class="badge-tag ${dTone}">${escapeHtml(dRem)}</span></strong>
+                <div class="lookup-quota-sub">${lq.detailRetryAfterSec > 0 ? `Mở lại sau ${escapeHtml(formatLookupCountdownVi(lq.detailRetryAfterSec))}` : `CTV công cụ: tối đa ${Number(lq.ctvHourlyToolSearchLimit || 15)} tìm/giờ`}</div>
+              </div>
+              <div class="stat-subcard lookup-quota-cell">
+                <div class="lookup-quota-label">Bộ nhớ đệm tiết kiệm</div>
+                <strong class="lookup-quota-val">${Number(lq.searchCacheHits || 0) + Number(lq.detailCacheHits || 0)} lần đỡ gọi WS</strong>
+                <div class="lookup-quota-sub">Cache: ${Number(lq.searchCacheSize || 0)} tên · ${Number(lq.detailCacheSize || 0)} hồ sơ</div>
+              </div>
+            </div>
+          </div>
+        `;
+      })()}
       <div style="display:flex;flex-direction:column;gap:14px;">
         <div>
           <label style="font-size:12px;color:var(--color-moon-mist);display:block;margin-bottom:6px;">Email tài khoản nguồn API:</label>
@@ -6264,6 +6352,25 @@ function bindAdminSystemEvents() {
       button.disabled = false;
     }
   });
+  document.getElementById('btnAdmProbeLookupQuota')?.addEventListener('click', async () => {
+    const button = document.getElementById('btnAdmProbeLookupQuota');
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    button.textContent = '⏳ Đang đo...';
+    try {
+      const r = await apiFetch('/api/admin/source/quota?probe=1');
+      if (state.adminOverview?.settings?.source && r.lookupQuota) {
+        state.adminOverview.settings.source.lookupQuota = r.lookupQuota;
+      }
+      showToast('Đã cập nhật hạn mức tra cứu mới nhất (không tốn lượt).');
+      renderCurrentView();
+    } catch (err) {
+      showToast(err.message || 'Chưa đo được hạn mức tra cứu.');
+      button.disabled = false;
+      button.textContent = '↻ Kiểm tra hạn mức';
+    }
+  });
+
   document.getElementById('btnAdmReconnectSrc')?.addEventListener('click', async () => {
     const button = document.getElementById('btnAdmReconnectSrc');
     if (button.disabled) return;
